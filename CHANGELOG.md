@@ -94,10 +94,17 @@ change the public API; such changes are listed under **Changed** and **Removed**
   client is built with it, and an auth declaring one where `CassetteFilter(auths=)` is built. The first five name the
   client, the body or the format it wants, never a caller: httpx2 sets `User-Agent`, `Accept` and `Accept-Encoding`
   before an auth does, so a `StaticHeaderAuth`'s was never sent, and any of them, declared, was dropped from what the
-  cache compares, so requests that differed only in it could be served one another's entry. Every request carries
-  the last four when an auth runs, so a `SigningAuth` declaring one (a SigV4 signer's `host`) took every request for
-  one its caller had signed, and signed none. A hook may set any of them without declaring it; a fixed value goes in
-  `HttpOptions(headers=...)` or a call's `headers=`, and a `User-Agent` in `HttpOptions(user_agent=...)`.
+  cache compares, so requests that differed only in it could be served one another's entry. The last four frame the
+  request, and httpx2 sets them before an auth runs (`Host` and `Connection` on every request, the others on one with
+  a body), so a `SigningAuth` declaring one (a SigV4 signer's `host`) took each such request for one its caller had
+  signed, and signed none. A hook may set the first five without declaring them; one that sets or changes a header
+  that frames the request raises `TypeError` before anything is sent (a `Host` of its own sent the credential to
+  another name on the vetted address). A fixed value goes in `HttpOptions(headers=...)` or a call's `headers=`, and a
+  `User-Agent` in `HttpOptions(user_agent=...)`.
+- An auth that declares `Cookie` raises `ValueError` beside `HttpOptions(cookies=True)`, where the client is built:
+  the jar set the cookie on a request before the auth ran, so once a response set one (a load balancer's, say), every
+  request carried it as the caller's own credential, and the auth sent none of its own; a 401 was not sent again.
+  Keep `cookies=False` for an auth that stamps a cookie.
 - `Client(auth=)` takes a `headgate.Auth`. A plain `httpx2.Auth`, `httpx2.BasicAuth` and `httpx2.DigestAuth` included,
   raises `TypeError` when the client is built, since it declares nothing the guard could withhold from another origin:
   subclass `headgate.Auth` and declare what it stamps, or write `StaticHeaderAuth({"Authorization": ...})` for a fixed
@@ -850,6 +857,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
   without their `Accept`, and their answers were stored where a call that sends it never looked: each such call
   fetched again and stored another entry. They are now left out of what curl is handed only, so
   `response.request.headers` shows them as the request had them, while curl's profile sends its own in their place.
+- The credential guard sends the headers that frame a request (`Host`, `Connection`, `Content-Length`,
+  `Transfer-Encoding`) to an origin it does not trust, as it sends `User-Agent` and the `Accept` headers: a call that
+  set one (a `Content-Length` for a streamed `Raw` body) and was redirected to another origin had it withheld, so
+  over HTTP/2 its body went out empty, and over HTTP/1.1 h11 raised its own error, unwrapped. Nothing to write
+  differently.
 - `HttpOptions(proxy=)` refuses a URL that names no host, with `ValueError` where it is built:
   `"http:user:pw@proxy.example:8080"`, missing its `//`, or `"socks5://:1080"` was taken, and each call then failed
   with `TransportError` ("All connection attempts failed"). Write `"http://user:pw@proxy.example:8080"`.
@@ -897,8 +909,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
   header or query parameter it does not declare raises `TypeError` naming it, before the request is sent: the guard
   withholds only declared names, so a signer that also set `X-Api-Key` sent that long-lived key along a cross-origin
   redirect. Add every name the hook sets to `credential_headers` or `credential_params` (headers compared
-  case-insensitively); a name the request already carried is not counted, and `User-Agent`, `Content-Type`, the
-  `Accept` headers and those httpx2 sets itself (`Host`, `Connection`, ...) need no declaration, and take none.
+  case-insensitively); a name the request already carried is not counted, and `User-Agent`, `Content-Type` and the
+  `Accept` headers need no declaration, and take none. The headers that frame a request are httpx2's.
 - A query parameter a middleware declares in `credential_params`, and one an auth of your own declares there, is
   redacted from every URL headgate shows, httpx2's own `HTTP Request:` log line included: the client registers the
   names its auth and middleware declare when it is built. Only `QueryParamAuth`, `SigningAuth` and `CachedTokenAuth`

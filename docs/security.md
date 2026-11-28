@@ -42,9 +42,10 @@ first request, each redirect, and each request an auth flow sends. On any hop ad
   since the jar scopes them to their domains; a `Cookie` header you set yourself, client-wide or on a call, is not the
   jar's and stays off;
 - every header set in `HttpOptions(headers=...)`, where a static key is often configured, except `User-Agent`,
-  `Content-Type` and the content negotiation headers `Accept`, `Accept-Encoding` and `Accept-Language`: those name the
-  client, the body and the format it wants, never a caller, so they go everywhere, and no auth or middleware may declare
-  one (`ValueError`), though a hook may set one without declaring it. Any other
+  `Content-Type` and the content negotiation headers `Accept`, `Accept-Encoding` and `Accept-Language`, which name the
+  client, the body and the format it wants, never a caller, and the headers that frame the request (`Host`,
+  `Connection`, `Content-Length`, `Transfer-Encoding`): those go everywhere, and no auth or middleware may declare one
+  (`ValueError`); a hook may set one of the first five without declaring it. Any other
   name is withheld, whatever it holds; a client-wide header another origin needs (a tracing or tenant header, say)
   needs that origin in `trusted_origins`;
 - the same, for every header a view sets (`with_options(headers=...)`), and for every header a call sets itself

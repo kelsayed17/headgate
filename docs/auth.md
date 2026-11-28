@@ -47,10 +47,12 @@ names are all one character long (`frozenset("x-api-key")` is a set of its lette
 class is defined (or, for a property, when the client is built). A base class of your own whose `__init_subclass__`
 skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A
 declaration of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way, since each names the
-client, the body or the format it wants, never a credential; so does one httpx2 sets itself (`Host`, `Connection`,
-`Content-Length`, `Transfer-Encoding`), which every request already carries when an auth runs, so a signer that
-declared one signed nothing. A hook may set such a header without declaring it; a fixed value goes in
-`HttpOptions(headers=...)` or a call's `headers=` (a `User-Agent` in `HttpOptions(user_agent=...)`). The
+client, the body or the format it wants, never a credential; so does one that frames the request (`Host`,
+`Connection`, `Content-Length`, `Transfer-Encoding`), which httpx2 sets before an auth runs (the first two on every
+request, the others on one with a body), so a signer that declared one signed none of those. A hook may set
+`User-Agent`, `Content-Type` or an `Accept` header without declaring it, and leaves the ones that frame the request to
+httpx2; a fixed value goes in `HttpOptions(headers=...)` or a call's `headers=` (a `User-Agent` in
+`HttpOptions(user_agent=...)`). The
 declared query parameters are registered as secret when a client is built with the auth, so every URL headgate shows
 redacts them, httpx2's own log line included. A fixed header needs no class: `StaticHeaderAuth`. Every auth class
 headgate ships may be subclassed too, as `BearerAuth` subclasses `StaticHeaderAuth`: the client calls an auth through
@@ -165,7 +167,9 @@ class ExchangeAuth(SigningAuth):
   them out of storage. A subclass that declares neither fails when it is defined. Signed parameters are registered as
   secret, so error messages redact them. A `sign` that sets a header or parameter it does not declare raises
   `TypeError` naming it, before the request is sent; the same holds for a `CachedTokenAuth`'s `attach`. A header that
-  is never a credential (`User-Agent`, `Content-Type`, the `Accept` headers) needs no declaration.
+  is never a credential (`User-Agent`, `Content-Type`, the `Accept` headers) needs no declaration, and one that frames
+  the request (`Host`, `Connection`, `Content-Length`, `Transfer-Encoding`) is httpx2's: setting or changing it raises
+  `TypeError`.
 - `skips(request)` says a request is sent unsigned: by default, one already carrying a signed header or parameter.
   Override it for requests that need no signature, such as a provider's public reads.
 - `sign` and `skips` are the hooks. The flow, `async_auth_flow`, is final: it holds the guarantees above, so a subclass

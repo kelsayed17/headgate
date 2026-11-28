@@ -30,6 +30,7 @@ from headgate._core._events import (
 )
 from headgate._core._home import rehome
 from headgate._core._kinds import (
+    FRAMING,
     NEVER_CREDENTIALS,
     UNDECLARABLE,
     check_callable,
@@ -85,6 +86,7 @@ from headgate._core._time import (
 __all__ = [
     "BREAKER_GATE",
     "EXPLICIT_HEADERS",
+    "FRAMING",
     "NEVER_CREDENTIALS",
     "OBSERVER_FAILURES",
     "SENDING",

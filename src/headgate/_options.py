@@ -676,7 +676,8 @@ class HttpOptions:
       HTTP/2 ``httpx2.AsyncHTTPTransport``. The client closes the transport when it closes; a curl transport that
       several clients share is closed with the last of them, and ``Client()`` raises ``ValueError`` on a closed one.
     * ``headers``: sent on every request to ``base_url``'s origin and the ``trusted_origins``; any other origin gets
-      only ``User-Agent``, ``Content-Type`` and the ``Accept`` headers among them. A call's ``headers=`` wins a clash.
+      only ``User-Agent``, ``Content-Type``, the ``Accept`` headers and the ones that frame the request among them. A
+      call's ``headers=`` wins a clash.
       They are merged by name, so each is named once: one named twice, in any case, raises ``ValueError``, as does a
       name that is not an HTTP token and a value holding CR, LF or NUL, which no request can carry. ``Client()``
       raises ``ValueError`` for one its auth sets itself, since the auth would take it as the caller's credential.

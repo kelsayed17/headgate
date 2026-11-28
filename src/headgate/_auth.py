@@ -38,7 +38,8 @@ import httpx2
 
 from headgate._body import read_capped
 from headgate._core import (
-    UNDECLARABLE,
+    FRAMING,
+    NEVER_CREDENTIALS,
     CallContext,
     Clock,
     Slot,
@@ -79,6 +80,7 @@ __all__ = [
     "hold_timing",
     "mint_hop_failure",
     "refuse_auth_headers",
+    "refuse_jar_cookie",
     "refuse_undeclared",
     "stamped_names",
     "was_checked",
@@ -445,12 +447,16 @@ def _check_mint(cls: type[CachedTokenAuth[Any]]) -> None:
 
 
 #: What a request carries before a hook stamps it: its header names (lower case, as httpx2 keys them) and its raw query.
-type Stamped = tuple[frozenset[str], bytes]
+type Stamped = tuple[frozenset[str], bytes, tuple[tuple[str, ...], ...]]
+
+#: The headers that frame a request, in one order, so a hook's change to any of them is seen.
+_FRAMING_ORDER: Final = tuple(sorted(FRAMING))
 
 
 def stamped_names(request: httpx2.Request) -> Stamped:
     """Return what :func:`refuse_undeclared` compares *request* against after a hook stamps it."""
-    return frozenset(request.headers.keys()), request.url.query
+    framing = tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)
+    return frozenset(request.headers.keys()), request.url.query, framing
 
 
 def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: Stamped) -> None:
@@ -461,9 +467,16 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
     are compared case-insensitively. The query is parsed only when the hook changed it, since this runs on every
     attempt.
     """
-    headers, query = before
-    # A header that is never a credential (and httpx2's own) is one a hook may set without declaring it.
-    added = frozenset(request.headers.keys()) - headers - UNDECLARABLE
+    headers, query, framing = before
+    if framing != (now := tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)):
+        changed = [name for name, was, is_ in zip(_FRAMING_ORDER, framing, now, strict=True) if was != is_]
+        msg = (
+            f"{type(auth).__name__}.{hook} set {', '.join(changed)}, which frames the request: httpx2 sets it, so a "
+            "hook leaves it alone (a Host of its own would send the credential to another name on the same address)"
+        )
+        raise TypeError(msg)
+    # A header that is never a credential is one a hook may set without declaring it.
+    added = frozenset(request.headers.keys()) - headers - NEVER_CREDENTIALS
     undeclared = set(added - {name.lower() for name in auth.credential_headers}) if added else set[str]()
     if request.url.query != query:
         params = frozenset(request.url.params) - frozenset(httpx2.QueryParams(query))
@@ -499,6 +512,25 @@ def _carries(auth: Auth, request: httpx2.Request) -> bool:
     return any(name in request.headers for name in auth.credential_headers) or any(
         name in params for name in auth.credential_params
     )
+
+
+def refuse_jar_cookie(auth: Auth | None, *, cookies: bool) -> None:
+    """Refuse an *auth* that declares ``Cookie`` beside a cookie jar (``HttpOptions(cookies=True)``).
+
+    The jar sets ``Cookie`` on a request before the auth runs, so once a response set a cookie (a load balancer's, say),
+    every request carried one as the caller's own credential, and the auth never sent its own: no mint, no signature,
+    and a 401 was not sent again.
+
+    :raises ValueError: naming the auth's class and what to write instead.
+    """
+    if auth is not None and cookies and "cookie" in {name.lower() for name in auth.credential_headers}:
+        kind = type(auth).__name__
+        msg = (
+            f"{kind} declares Cookie, which HttpOptions(cookies=True)'s jar sets on requests before {kind} runs: a "
+            f"request with a stored cookie would carry it as the caller's own, so {kind} would never send its own; "
+            "keep cookies=False for an auth that stamps a cookie"
+        )
+        raise ValueError(msg)
 
 
 def refuse_auth_headers(auth: Auth | None, headers: Iterable[str], *, option: str) -> None:
@@ -727,7 +759,8 @@ class SigningAuth(Auth):
         ``time.time()``. It
         runs once per attempt, so it may run several times on one request. The body is read (``request.content``). Set
         only the headers and parameters this class declares, but for ``User-Agent``, ``Content-Type`` and the
-        ``Accept`` headers, which are never a credential and need no declaration.
+        ``Accept`` headers, which are never a credential and need no declaration; leave the ones that frame the
+        request (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2.
         """
 
     def skips(self, request: httpx2.Request) -> bool:

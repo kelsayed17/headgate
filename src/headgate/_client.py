@@ -48,6 +48,7 @@ from headgate._auth import (
     hold_timing,
     mint_hop_failure,
     refuse_auth_headers,
+    refuse_jar_cookie,
     was_checked,
 )
 from headgate._body import read_capped, read_head
@@ -385,7 +386,8 @@ class Client:
             whose ``notify`` is, and a *base_url*, *policy* or *http* that is not the kind it names.
         :raises ValueError: for a *base_url* a call's path cannot be joined onto: one with no scheme or host
             (``"api.example.com"``), a scheme other than http and https, a query or fragment, or a user or password;
-            for an ``HttpOptions(headers=)`` header the *auth* sets itself, which would turn the auth off; and for an
+            for an ``HttpOptions(headers=)`` header the *auth* sets itself, which would turn the auth off, and an
+            *auth* that declares ``Cookie`` beside ``HttpOptions(cookies=True)``, whose jar would; and for an
             *auth* or a middleware that declares ``User-Agent``, ``Content-Type``, an ``Accept`` header or one httpx2
             sets itself (``Host``, ``Connection``, ...) as a credential, which it never is.
         """
@@ -420,6 +422,7 @@ class Client:
         # Credentials.of checks the auth's declarations, which the refusal of a default header it sets reads.
         credentials = Credentials.of(base_url=base_url, auth=auth, http=http, middleware=middleware)
         refuse_auth_headers(auth, http.headers, option="HttpOptions(headers=)")
+        refuse_jar_cookie(auth, cookies=http.cookies)
         lanes = [Lane(route.fragment, *_route_rate(route)) for route in policy.routes]
         self._budgets = budgets = PathBudgets(
             default=policy.rate, lanes=lanes, timing=self._timing, origin=httpx2.URL(base_url).origin

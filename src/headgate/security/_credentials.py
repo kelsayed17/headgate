@@ -18,8 +18,9 @@ auth flow yields. On any of them addressed elsewhere it removes:
   (client-wide or on the call) is not the jar's, and stays off.
 * every header the client sets on all its requests (``HttpOptions.headers``), where a static key is often configured,
   except ``User-Agent``, ``Content-Type`` and the content negotiation headers (``Accept``, ``Accept-Encoding``,
-  ``Accept-Language``): those name the client, the body and the format it wants, never a caller, and the request would
-  be malformed without them.
+  ``Accept-Language``), which name the client, the body and the format it wants, never a caller, and the headers that
+  frame the request (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``): the request would be
+  malformed without them.
 * the same, for every header a view sets (``with_options(headers=...)``), and for every header the call set itself
   (``headers=``) on a hop addressed to another origin than the one the call named: a redirect, or a later page of a
   walk, whose URL the server chose (:class:`~headgate._core.ExplicitHeaders`). A call that names another origin's URL
@@ -52,7 +53,7 @@ import httpx2
 
 from headgate._core import (
     EXPLICIT_HEADERS,
-    NEVER_CREDENTIALS,
+    UNDECLARABLE,
     ExplicitHeaders,
     check_not_letters,
     origin_text,
@@ -126,7 +127,7 @@ class CredentialGuard:
         :raises ValueError: for an *auth* that declares a header that is never a credential.
         """
         headers = set(_ALWAYS_WITHHELD)
-        headers.update({name.lower() for name in http.headers} - NEVER_CREDENTIALS)
+        headers.update({name.lower() for name in http.headers} - UNDECLARABLE)
         params = frozenset[str]()
         if auth is not None:
             check_declarations(
@@ -176,7 +177,7 @@ class CredentialGuard:
             _remove(request, self._headers, self._params)
             explicit = request.extensions.get(EXPLICIT_HEADERS)
             if isinstance(explicit, ExplicitHeaders):
-                _remove(request, explicit.withheld_at(origin) - NEVER_CREDENTIALS, frozenset())
+                _remove(request, explicit.withheld_at(origin) - UNDECLARABLE, frozenset())
             if self._cookie_jar is not None:
                 httpx2.Cookies(self._cookie_jar).set_cookie_header(request)
 

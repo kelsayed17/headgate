@@ -19,7 +19,8 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast, override
 import httpx2
 import pytest
 
-from headgate import Auth, CachedTokenAuth, Client, HttpOptions, Minted, SigningAuth, StaticHeaderAuth
+from headgate import Auth, CachedTokenAuth, Client, HttpOptions, Minted, Raw, SigningAuth, StaticHeaderAuth
+from headgate.testing import FakeTransport, Respond
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from headgate import Next
 
 #: What every refusal says to do instead.
-_INSTEAD = r"never a credential: declare only what carries one; a hook may set it without declaring it"
+_INSTEAD = r"never a credential: declare only what carries one \(a hook may set User-Agent, Content-Type"
 
 
 @pytest.mark.parametrize(
@@ -167,3 +168,73 @@ async def test_a_hook_sets_one_without_declaring_it(auth: Auth, header: str, val
 
     (request,) = sent
     assert request.headers[header] == value
+
+
+class _Framing(SigningAuth):
+    """A signer that also writes a header httpx2 frames the request with."""
+
+    credential_headers: ClassVar = frozenset({"x-signature"})
+
+    def __init__(self, name: str, value: str) -> None:
+        """Set *name* to *value* when signing."""
+        super().__init__()
+        self._name, self._value = name, value
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        request.headers[self._name] = self._value
+        request.headers["X-Signature"] = "sig"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("Host", "tenant-b.cdn.example"), ("Content-Length", "0"), ("Transfer-Encoding", "chunked")],
+    ids=["host", "content-length", "transfer-encoding"],
+)
+async def test_a_hook_that_sets_a_header_that_frames_the_request_is_refused(name: str, value: str) -> None:
+    """Refuse a ``sign`` that sets or changes one, before anything is sent: httpx2 frames the request.
+
+    A ``Host`` of its own sent the signature to another name on the vetted address, and a ``Transfer-Encoding`` beside
+    the ``Content-Length`` sent a request with both, which HTTP forbids.
+    """
+    sent: list[httpx2.Request] = []
+    transport = httpx2.MockTransport(lambda request: sent.append(request) or httpx2.Response(200))
+    client = Client(base_url="https://api.example", auth=_Framing(name, value), http=HttpOptions(transport=transport))
+    async with client:
+        with pytest.raises(TypeError, match=rf"^_Framing\.sign set {name.lower()}, which frames the request"):
+            await client.get("x", expect=RESPONSE)
+    assert sent == []
+
+
+async def test_a_calls_framing_header_survives_a_redirect_to_another_origin() -> None:
+    """Send a call's own ``Content-Length`` to the origin a 307 redirects to, as every header that frames a request.
+
+    The guard withheld it there, as a header the call set, so over HTTP/2 the body went out empty and over HTTP/1.1
+    h11 raised its own error, unwrapped.
+    """
+    fake = (
+        FakeTransport()
+        .reply("PUT", "/upload", Respond(307, headers={"Location": "https://files.example/upload"}))
+        .reply("PUT", "https://files.example/upload", 201)
+    )
+    client = Client(base_url="https://api.example", http=HttpOptions(transport=fake))
+    async with client:
+        await client.put("upload", body=Raw(b"hello world"), headers={"Content-Length": "11"}, expect=RESPONSE)
+
+    (moved,) = fake.calls_to("PUT", "https://files.example/upload")
+    assert moved.headers["Content-Length"] == "11"
+    assert moved.content == b"hello world"
+
+
+def test_an_auth_that_stamps_a_cookie_is_refused_beside_a_cookie_jar() -> None:
+    """Refuse an auth declaring ``Cookie`` beside ``HttpOptions(cookies=True)``, whose jar sets it before the auth runs.
+
+    Once a response set a cookie, every request carried one as the caller's own, so the auth sent none of its own and
+    a 401 was not sent again.
+    """
+    with pytest.raises(ValueError, match=r"^StaticHeaderAuth declares Cookie, which HttpOptions\(cookies=True\)'s jar"):
+        Client(
+            base_url="https://api.example",
+            auth=StaticHeaderAuth({"Cookie": "session=s3cret"}),
+            http=HttpOptions(cookies=True),
+        )
