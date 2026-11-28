@@ -38,17 +38,16 @@ request, before the auth runs, which of its declared names the call set. A heade
 client nor the call's view sets on all its requests (one call's ``X-Api-Key``) labels nothing: only a response's
 ``Vary`` tells such requests apart.
 
-The key is drawn when headgate is imported, so credential-partitioned entries in a persistent storage are not found
-again after a restart, nor is an entry whose response varies on a request header (``Vary``); they expire by their TTL
-like any other. Processes forked after the import share the key, and so find each other's entries of a credential told
-by its value (a static key's); an auth that is its own identity (a ``CachedTokenAuth``'s or a ``SigningAuth``'s by
-default) shares them only when it was made before the fork.
+The key is drawn when headgate is imported, and every header a stored request keeps is a digest under it, ``Accept``
+included, which every lookup compares: no entry in a persistent storage is found again after a restart, and each expires
+by its TTL. Processes forked after the import share the key, and so find each other's entries: of a credential told by
+its value (a static key's) whenever their clients were built, and of an auth that is its own identity (a
+``CachedTokenAuth``'s or a ``SigningAuth``'s by default) only when a client was built on it before the fork.
 """
 
 import functools
 import hashlib
 import hmac
-import platform
 import secrets
 import sys
 import threading
@@ -60,7 +59,6 @@ import httpx2
 
 from headgate._core import EXPLICIT_HEADERS, CredentialCarrier, CredentialStamper, ExplicitHeaders
 from headgate._url import is_secret_param
-from headgate._user_agent import headgate_version
 from headgate.cache._policy import Partition
 from headgate.security._addresses import deciders, forbidden_reason
 
@@ -305,19 +303,19 @@ def _is_immortal(value: object) -> bool:
     return value is None or value is True or value is False
 
 
-#: The label of the default guard's entries (the default check and resolver), the same in every process on one headgate
-#: and one Python, whose ``ipaddress`` the check's verdicts come from: such processes share its entries, as in 0.12.1.
-_DEFAULT_GUARD: Final = f"default:{headgate_version()}:{platform.python_version()}".encode()
+#: The label of the default guard's entries (the default check and resolver), one in every process: those forked from
+#: one that imported headgate share the partition key, and so its entries, whenever their clients were built.
+_DEFAULT_GUARD: Final = b"default"
 
 
 def _guard_label(guard: Guard) -> bytes:
     """Return the label of *guard*'s entries: one per guard, so two guards that differ never share one.
 
-    The default guard's label is fixed by headgate's and Python's versions and the pinning, so every process on them
-    shares its entries. Any other guard's is drawn at random, when its first client is built, so no two guards ever
-    share one, in one process or across processes that share a storage (workers forked from one that imported
-    headgate, which share only the labels drawn before the fork). A guard is told by the identities of the objects
-    that decide it,
+    The default guard's label is fixed (one for each pinning), so processes forked from one that imported headgate,
+    which share its partition key, share its entries whenever their clients were built; processes started apart share
+    no entry at all. Any other guard's is drawn at random, when its first client is built, so no two guards ever share
+    one, in one process or across forked ones (which share only the labels drawn before the fork). A guard is told by
+    the identities of the objects that decide it,
     not by equality: a check or a resolver need not be hashable, and two that compare equal may still decide
     differently. A Python method counts as its object and its function, so ``tenant.resolve`` read for each client is
     one resolver; separate objects, however equal, are separate guards. An entry is taken only while each of its weak

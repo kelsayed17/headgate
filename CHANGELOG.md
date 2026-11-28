@@ -44,11 +44,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
   are given the same check and resolver objects, and two equal but separate ones (or a C extension's method, read
   twice) keep apart: build each once, and pass that object. A check or a resolver that takes no weak reference (a
   slotted object, or a method of one) gets entries shared with no other client. A guard that reaches its own client,
-  an SDK's own method as the check, does not keep the client alive. The default guard's entries are labeled by
-  headgate's and Python's versions and the pinning, so every process on those versions shares them, as all shared
-  0.12.1's one label. Any other guard's label is drawn at random where its first client is built, so the workers of
-  a server that forks them (a preloaded app) never take each other's, and share that guard's entries only when its
-  first client was built before the fork.
+  an SDK's own method as the check, does not keep the client alive. The default guard has one label for each
+  pinning, so the workers of a server that forks them after importing headgate (a preloaded app) share its entries
+  whenever their clients were built, as they shared 0.12.1's one label. Any other guard's label is drawn at random
+  where its first client is built, so such workers never take each other's, and share that guard's entries only when
+  its first client was built before the fork.
 - `headgate.CallUrl`, `headgate.RawContent`, `headgate.UploadFiles` and `headgate.UploadFile`, the types of a verb's
   URL, of `Raw(content)`, of `Multipart(files)` and of one file in it, which their signatures named but nothing
   exported: a wrapper writes
@@ -827,6 +827,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - A key an `IdempotencyKeys(factory=)` returns that is not a `str` raises `TypeError` naming `factory=`, before
   anything is sent: `None` or an `int` failed with a bare `AttributeError` (`'int' object has no attribute 'strip'`),
   and `bytes` were sent as the key. Return the key as text, as the default `str(uuid.uuid4())` does.
+- The caching guide said an entry for a request with no credential and no client-wide header is found again after a
+  restart, in a persistent storage: none is, since every header a stored request keeps, `Accept` included, which
+  every lookup compares, is a digest under a key drawn in each process. It now says so; an entry expires by its TTL.
 - `HttpOptions(proxy=)` refuses a URL that names no host, with `ValueError` where it is built:
   `"http:user:pw@proxy.example:8080"`, missing its `//`, or `"socks5://:1080"` was taken, and each call then failed
   with `TransportError` ("All connection attempts failed"). Write `"http://user:pw@proxy.example:8080"`.

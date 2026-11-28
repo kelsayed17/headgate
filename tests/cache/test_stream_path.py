@@ -17,7 +17,6 @@ import dataclasses
 import gc
 import math
 import os
-import platform
 import sys
 import weakref
 from dataclasses import dataclass
@@ -28,7 +27,6 @@ import pytest
 
 from headgate import CallPolicy, Client, HttpCache, HttpOptions, Method, SecurityOptions, as_bytes
 from headgate._core import CallContext, CallInfo
-from headgate._user_agent import headgate_version
 from headgate.cache import Partition
 from headgate.cache._credentials import _GUARD_LABELS, CredentialScope, _guard_label, _GuardEntry
 from headgate.errors import ForbiddenDestinationError
@@ -587,8 +585,8 @@ async def test_a_forked_process_draws_labels_of_its_own_but_the_default_guards()
 
     Labels were counted from 0 in each process, so the first guard built in each worker forked after the import (by a
     server that preloads its app) drew the label of every sibling's first, whatever its check: a strict worker's
-    client was served, from a storage they shared, what a laxer worker's had fetched. The default guard decides alike
-    in every process on one headgate and one Python, so its workers share its entries, as in 0.12.1.
+    client was served, from a storage they shared, what a laxer worker's had fetched. The default guard has one
+    label, so forked workers share its entries whenever their clients were built, as in 0.12.1.
     """
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-c", _FORKED_LABELS, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -600,18 +598,15 @@ async def test_a_forked_process_draws_labels_of_its_own_but_the_default_guards()
     assert stdout.decode().split() == ["True", "True"]
 
 
-def test_the_default_guard_has_one_label_on_one_headgate_and_python_for_each_pinning() -> None:
-    """Label the default guard's entries by headgate's and Python's versions and the pinning, the same in each process.
+def test_the_default_guard_has_one_label_for_each_pinning() -> None:
+    """Give the default guard's entries one label, so a client whose transport pins keeps apart from one that does not.
 
-    The default check's verdicts come from headgate's code and Python's ``ipaddress``, so processes on other versions
-    keep apart, and a client whose transport looks names up again keeps apart from one whose transport pins.
+    A transport that looks a name up again after the guard's look reaches what the guard never vetted.
     """
     pinned = _guard_label((forbidden_reason, None, True))
 
     assert pinned == _guard_label((forbidden_reason, None, True))
     assert pinned != _guard_label((forbidden_reason, None, False))
-    assert headgate_version().encode() in pinned
-    assert platform.python_version().encode() in pinned
 
 
 class _Rebinding:

@@ -88,12 +88,12 @@ view (`with_options(headers=...)`), whatever it is, since a static key, or one t
 it sent too. A key a call sends in a header nothing declares and neither the client nor its view sets (one call's `X-Api-Key`) is
 not part of the partition: declare it in an auth, or have the response name it in `Vary`. A middleware whose
 credential changes on every request implements `credential_identity()` too, and is then partitioned by that, as an
-auth is. Labels can be neither reversed nor compared across processes, so credential-partitioned entries in a
-persistent storage are not found again after a restart; they expire by their TTL. That holds for a client-wide header
-that is no credential too (`Accept-Language`, say): only a request with no credential and no client-wide header is
-unpartitioned, and found again after a restart. Processes forked from one that had imported headgate share its key,
-though, so they find each other's entries of a credential told by its value (a static key); an auth that is its own
-identity (a `CachedTokenAuth` or a `SigningAuth`, by default) shares them only when it was made before the fork.
+auth is. Labels can be neither reversed nor compared across processes, and every header a stored request keeps is a
+digest under the same per-process key, `Accept` included, which every lookup compares, so no entry in a persistent
+storage is found again after a restart: each expires by its TTL. Processes forked from one that had imported headgate
+share its key, though, so they find each other's entries: of a credential told by its value (a static key) whenever
+their clients were built, and of an auth that is its own identity (a `CachedTokenAuth` or a `SigningAuth`, by default)
+only when a client was built on it before the fork.
 
 A `CachedTokenAuth` partitions by the long-lived credential, not the short-lived token, so a refresh keeps its entries.
 By default each instance is its own identity; override `credential_identity()` to return the credential's secret
@@ -111,10 +111,10 @@ over transports that alike pin each connection to the addresses the guard vetted
 object and its function, so `resolver=dns.resolve` given to two clients is one resolver; two equal but separate
 objects (two `functools.partial` built alike, or a C extension's method read twice) keep apart, so build each once and
 pass that object to every client. A check or a resolver that takes no weak reference (a slotted object, or a method
-of one) gets entries of its own, shared with no other client. The default guard (the default check and resolver) is
-the same in every process on one headgate and one Python, so its entries are shared across processes, forked or not;
-any other guard's label is drawn at random where its first client is built, so processes share its entries only when
-they were forked after that.
+of one) gets entries of its own, shared with no other client. The default guard (the default check and resolver) has
+one label, so processes forked from one that had imported headgate share its entries whenever their clients were
+built; any other guard's label is drawn at random where its first client is built, so they share its entries only when
+that was before the fork. Processes started apart share no entry.
 
 ## Credentials are never stored
 
@@ -123,7 +123,7 @@ hishel persists the request with each entry, so it is handed a view of the reque
 secret query parameter, and the URL's userinfo. Every other header is stored as a keyed digest of its value, so a key
 in a header nothing declares (a client-wide one, a call's own) is not
 stored either, while a response's `Vary` still matches only requests with the same values. The digest key is per
-process too, so an entry that varies on a request header is not found again after a restart. The real request goes to
+process too, and every lookup compares `Accept`, so no entry is found again after a restart. The real request goes to
 the network unchanged. A response's `Set-Cookie` is never stored either; the request that fetched it still receives
 it.
 
