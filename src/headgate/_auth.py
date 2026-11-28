@@ -49,6 +49,7 @@ from headgate._core import (
     current_timing,
     named,
     origin_text,
+    refuse_never_credentials,
     sealed,
     type_text,
 )
@@ -543,10 +544,12 @@ class StaticHeaderAuth(Auth):
 
         :raises TypeError: for *headers* that do not map names to ``str`` values, such as a list of pairs.
         :raises ValueError: for no headers, which would stamp nothing: pass ``auth=None`` for a client without a key;
-            for a header named more than once, in any case; and for a name that is not an HTTP token, or a value holding
-            CR, LF or NUL, which no request can carry.
+            for a header named more than once, in any case; for a name that is not an HTTP token, or a value holding
+            CR, LF or NUL, which no request can carry; and for ``User-Agent``, ``Content-Type`` or an ``Accept``
+            header, which name the client, the body or the format it wants, never a credential.
         """
         check_default_headers("headers", headers)
+        refuse_never_credentials("StaticHeaderAuth(headers=)", headers)
         _refuse_empty(self, headers, "header")
         self._headers = dict(headers)
 

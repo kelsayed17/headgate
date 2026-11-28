@@ -43,8 +43,9 @@ first request, each redirect, and each request an auth flow sends. On any hop ad
   jar's and stays off;
 - every header set in `HttpOptions(headers=...)`, where a static key is often configured, except `User-Agent` and the
   content negotiation headers `Accept`, `Accept-Encoding` and `Accept-Language`: those name the client and the format it
-  wants, never a caller, so they go everywhere. Any other name is withheld, whatever it holds; a client-wide header
-  another origin needs (a tracing or tenant header, say) needs that origin in `trusted_origins`;
+  wants, never a caller, so they go everywhere, and no auth or middleware may declare one (`ValueError`). Any other
+  name is withheld, whatever it holds; a client-wide header another origin needs (a tracing or tenant header, say)
+  needs that origin in `trusted_origins`;
 - the same, for every header a view sets (`with_options(headers=...)`), and for every header a call sets itself
   (`headers=`) on a hop to another origin than the one the call named: a redirect, or a later page of a walk, whose URL
   the server chose. A call that names another origin's URL itself still sends it its own headers.

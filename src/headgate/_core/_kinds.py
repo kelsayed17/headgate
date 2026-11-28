@@ -11,6 +11,7 @@ from typing import Any, Final, NewType, NoReturn, TypeAliasType, cast, get_origi
 import httpx2
 
 __all__ = [
+    "NEVER_CREDENTIALS",
     "check_callable",
     "check_collection",
     "check_default_headers",
@@ -30,6 +31,7 @@ __all__ = [
     "is_type",
     "named",
     "option_text",
+    "refuse_never_credentials",
     "refuse_pickle",
     "refuse_subclass",
     "sealed",
@@ -353,6 +355,28 @@ def check_names(option: str, value: object, wanted: str, *, kind: type | tuple[t
         if not isinstance(name, kind):
             msg = f"{option_text(option)} takes {wanted} (got {named(name)} among them)"
             raise TypeError(msg)
+
+
+#: The headers that name the client, the body or the format it wants, never a caller: a client sends them to every
+#: origin, and none is a credential an auth or a middleware may declare. Lower case.
+NEVER_CREDENTIALS: Final = frozenset({"user-agent", "content-type", "accept", "accept-encoding", "accept-language"})
+
+
+def refuse_never_credentials(where: str, names: Collection[str]) -> None:
+    """Refuse declared credential header *names* that are among :data:`NEVER_CREDENTIALS`, naming *where*.
+
+    Such a header goes to every origin and keeps no cache entry apart; httpx2 sets three of them before an auth does,
+    so an auth's never replaced those. Declared, one was dropped from what the cache compares, which hid a variant.
+
+    :raises ValueError: naming *where*, the headers, and where to set them instead.
+    """
+    if named := sorted({name.lower() for name in names} & NEVER_CREDENTIALS):
+        msg = (
+            f"{where} declares {', '.join(named)}, which names the client, the body or the format it wants, never a "
+            "credential: set it with HttpOptions(headers=...) or a call's headers= (a User-Agent with "
+            "HttpOptions(user_agent=...)), and declare only what carries a credential"
+        )
+        raise ValueError(msg)
 
 
 def check_not_letters(where: str, names: Collection[str]) -> None:

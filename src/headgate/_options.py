@@ -45,6 +45,7 @@ from headgate._core import (
     origin_of,
     origin_text,
     path_has_fragment,
+    refuse_never_credentials,
     sealed,
 )
 from headgate._failures import DEFAULT_REQUEST_ID_HEADERS, shorten
@@ -585,6 +586,8 @@ def check_middleware(middleware: Iterable[object]) -> None:
                 )
                 raise TypeError(msg)
             check_not_letters(f"{name}.{attribute}", names)
+            if attribute == "credential_headers":
+                refuse_never_credentials(f"{name}.{attribute}", names)
         # A function or partial is asked itself; an object, through its bound __call__.
         if not (inspect.iscoroutinefunction(item) or (callable(item) and inspect.iscoroutinefunction(item.__call__))):
             msg = (

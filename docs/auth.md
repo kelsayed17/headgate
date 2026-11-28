@@ -45,7 +45,10 @@ class KeyAuth(Auth):
 A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or whose
 names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
 class is defined (or, for a property, when the client is built). A base class of your own whose `__init_subclass__`
-skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. The
+skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A
+declaration of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way: each names the
+client, the body or the format it wants, never a credential, so set it with `HttpOptions(headers=...)` or a call's
+`headers=` (a `User-Agent` with `HttpOptions(user_agent=...)`). The
 declared query parameters are registered as secret when a client is built with the auth, so every URL headgate shows
 redacts them, httpx2's own log line included. A fixed header needs no class: `StaticHeaderAuth`. Every auth class
 headgate ships may be subclassed too, as `BearerAuth` subclasses `StaticHeaderAuth`: the client calls an auth through

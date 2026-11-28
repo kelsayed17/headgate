@@ -50,7 +50,14 @@ from typing import TYPE_CHECKING, Final
 
 import httpx2
 
-from headgate._core import EXPLICIT_HEADERS, ExplicitHeaders, check_not_letters, origin_text
+from headgate._core import (
+    EXPLICIT_HEADERS,
+    NEVER_CREDENTIALS,
+    ExplicitHeaders,
+    check_not_letters,
+    origin_text,
+    refuse_never_credentials,
+)
 from headgate._url import register_secret_params
 from headgate.errors import ForbiddenDestinationError
 
@@ -72,10 +79,6 @@ CHAIN_ORIGIN: Final = "headgate.chain_origin"
 #: The headers withheld from an untrusted origin whatever the client's auth declares.
 _ALWAYS_WITHHELD: Final = frozenset({"authorization", "proxy-authorization", "cookie"})
 
-#: The client-wide headers still sent to an untrusted origin: they name the client, the body and the format it wants,
-#: never a caller. Lower case.
-_NEVER_CREDENTIALS: Final = frozenset({"user-agent", "content-type", "accept", "accept-encoding", "accept-language"})
-
 
 def check_declarations(owner: str, **declared: object) -> None:
     """Raise ``TypeError`` unless every value in *declared* is a frozenset of names (``str``), naming *owner*.
@@ -88,6 +91,8 @@ def check_declarations(owner: str, **declared: object) -> None:
             msg = f"{owner}.{attribute} must be a frozenset of names, not {type(names).__name__}"
             raise TypeError(msg)
         check_not_letters(f"{owner}.{attribute}", names)
+        if attribute == "credential_headers":
+            refuse_never_credentials(f"{owner}.{attribute}", names)
 
 
 class CredentialGuard:
@@ -119,7 +124,7 @@ class CredentialGuard:
         :raises TypeError: for an *auth* whose declarations are not frozensets of names.
         """
         headers = set(_ALWAYS_WITHHELD)
-        headers.update({name.lower() for name in http.headers} - _NEVER_CREDENTIALS)
+        headers.update({name.lower() for name in http.headers} - NEVER_CREDENTIALS)
         params = frozenset[str]()
         if auth is not None:
             check_declarations(
@@ -169,7 +174,7 @@ class CredentialGuard:
             _remove(request, self._headers, self._params)
             explicit = request.extensions.get(EXPLICIT_HEADERS)
             if isinstance(explicit, ExplicitHeaders):
-                _remove(request, explicit.withheld_at(origin) - _NEVER_CREDENTIALS, frozenset())
+                _remove(request, explicit.withheld_at(origin) - NEVER_CREDENTIALS, frozenset())
             if self._cookie_jar is not None:
                 httpx2.Cookies(self._cookie_jar).set_cookie_header(request)
 

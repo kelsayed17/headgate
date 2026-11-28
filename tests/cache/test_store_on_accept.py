@@ -15,9 +15,8 @@ from typing import TYPE_CHECKING, override
 import httpx2
 import pytest
 
-from headgate import ClientError, HttpCache, Reader, StaticHeaderAuth, as_bytes
+from headgate import ClientError, HttpCache, Reader, as_bytes
 from headgate.cache import Partition
-from headgate.cache._credentials import CredentialScope
 from headgate.cache._transport import ResilientCacheTransport
 from headgate.errors import RefusedError
 from tests.cache._helpers import GENEROUS_CAP, FaultyStorage, accept, cache_transport, every_get_rules, stub_client
@@ -173,23 +172,6 @@ async def test_a_variant_no_later_request_could_be_matched_to_is_never_stored(
     await accept(await transport.handle_async_request(httpx2.Request("GET", "https://x/reading", headers=sent)))
 
     assert counting.created == created
-
-
-async def test_a_shared_variant_on_an_accept_a_credential_declares_is_never_stored(storage: AsyncSqliteStorage) -> None:
-    """Write nothing for a shared entry varying on an ``Accept`` an auth declares, which the view drops as a credential.
-
-    No view tells two such values apart, so a later request sending another ``Accept`` would be served this one's
-    variant: the cache knows the header was dropped by its absence from the view, which nothing may stand in for.
-    """
-    counting = _CountingStorage(storage)
-    cache = HttpCache(storage=counting, ttl=None, partition=Partition.SHARED)
-    scope = CredentialScope(StaticHeaderAuth({"Accept": "application/json"}), partition=Partition.SHARED)
-    transport = ResilientCacheTransport(_Varying("Accept"), cache, max_body_bytes=GENEROUS_CAP, scope=scope)
-    request = httpx2.Request("GET", "https://x/reading", headers={"Accept": "application/json"})
-
-    await accept(await transport.handle_async_request(request))
-
-    assert counting.created == 0
 
 
 async def test_a_miss_reports_itself_not_yet_stored(storage: AsyncSqliteStorage) -> None:

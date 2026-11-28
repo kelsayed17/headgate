@@ -39,9 +39,8 @@ client nor the call's view sets on all its requests (one call's ``X-Api-Key``) l
 ``Vary`` tells such requests apart.
 
 The key is drawn when headgate is imported, and every header a stored request keeps is a digest under it, ``Accept``
-included, which every lookup compares: no entry in a persistent storage is found again after a restart (but under
-``Partition.SHARED`` one for a request whose ``Accept`` an auth or a middleware declares, which leaves the view nothing
-to compare), and each expires by its TTL. Processes forked after the import share the key, and so find each other's
+included, which every lookup compares: no entry in a persistent storage is found again after a restart, and each
+expires by its TTL. Processes forked after the import share the key, and so find each other's
 entries: of a credential told by its value (a static key's) whenever their clients were built, unguarded or with the
 default guard; and of an auth that is its own identity (a ``CachedTokenAuth``'s or a ``SigningAuth``'s by default)
 only when that identity was drawn before the fork, which a client with a cache built on it does (and, for a
@@ -245,8 +244,7 @@ class CredentialScope:
                 credentials.extend((b"header", name.encode("latin-1"), raw_value))
         if "accept" not in request.headers:
             # Every lookup compares Accept: none sent is a digest too, so it matches no entry a process started apart
-            # stored. One a credential declares stays out of the view: its absence there is how a response that
-            # varies on it is told never to be stored or served under a shared partition.
+            # stored. A sent one is always kept, since no auth or middleware may declare it a credential.
             kept_headers.append((b"accept", _digest(b"absent", b"accept").encode()))
         return kept_headers, credentials
 

@@ -87,6 +87,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ### Changed
 
+- An auth or a middleware may not declare `User-Agent`, `Content-Type`, `Accept`, `Accept-Encoding` or
+  `Accept-Language` as a credential header: `StaticHeaderAuth({..., "Accept": ...})` raises `ValueError` where it is
+  built, an auth class declaring one where it is defined, and a middleware declaring one where a client is built with
+  it. Such a header names the client, the body or the format it wants, never a caller. httpx2 sets `User-Agent`,
+  `Accept` and `Accept-Encoding` before an auth does, so a `StaticHeaderAuth`'s was never sent; and any of them,
+  declared, was dropped from what the cache compares, so requests that differed only in it could be served one
+  another's entry. Set it with `HttpOptions(headers=...)` or a
+  call's `headers=`, and a `User-Agent` with `HttpOptions(user_agent=...)`.
 - `Client(auth=)` takes a `headgate.Auth`. A plain `httpx2.Auth`, `httpx2.BasicAuth` and `httpx2.DigestAuth` included,
   raises `TypeError` when the client is built, since it declares nothing the guard could withhold from another origin:
   subclass `headgate.Auth` and declare what it stamps, or write `StaticHeaderAuth({"Authorization": ...})` for a fixed
@@ -831,8 +839,7 @@ change the public API; such changes are listed under **Changed** and **Removed**
   restart, in a persistent storage: none is, since every header a stored request keeps, `Accept` included, which
   every lookup compares, is a digest under a key drawn in each process. It now says so; an entry expires by its TTL.
   A request that sends no `Accept` (a middleware dropped it) matched what a process started apart had stored, and
-  now, its missing `Accept` a digest too, matches none. Under `Partition.SHARED`, a request whose `Accept` an auth or
-  a middleware declares still does, since the view drops that `Accept` and so has nothing to compare.
+  now, its missing `Accept` a digest too, matches none.
 - With `headgate.curl.AsyncCurlTransport(default_headers=True)`, a cached GET that was retried is served from the
   cache to the next identical call, and the entry a redirect's next hop stored is found by a direct GET of its URL,
   and the other way round. The defaults the profile replaces (httpx2's `Accept`, `User-Agent`, ...) were deleted
