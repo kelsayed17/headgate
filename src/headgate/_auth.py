@@ -112,10 +112,10 @@ _MINTED_BY: Final = "headgate.minted_by"
 MINTING = Slot[bool]("minting")
 
 #: The request extension holding the :class:`SigningAuth` that signs the request. Its flow sets it on a request it
-#: signs, and the transport stack calls its :meth:`~SigningAuth.sign` on every attempt, after the rate-limit wait and
-#: before the credential guard, when it is the client's own ``auth``.
-#: httpx2 hands a request's extensions to the redirects that follow it, so each hop is signed for its own origin, and
-#: the guard withholds the signature from one it does not trust.
+#: signs, and the transport stack calls its :meth:`~SigningAuth.sign` on every attempt to an origin the credential guard
+#: trusts, after the rate-limit wait and before the guard, when it is the client's own ``auth``.
+#: httpx2 hands a request's extensions to the redirects that follow it, so each such hop is signed for its own origin; a
+#: hop to any other goes out unsigned, and the guard withholds a signature a redirect carried there.
 SIGNER_EXT: Final = "headgate.signer"
 
 #: The most of a mint flow's hop response that is read, in decompressed bytes. A token response is a few hundred bytes,
@@ -720,8 +720,9 @@ class SigningAuth(Auth):
       and the client's transport stack calls :meth:`sign` on each attempt as it leaves the rate budget: after the last
       middleware, the cache and the rate-limit wait, and before the credential guard runs again. A retry, a hedge and
       a request that queued behind the budget each carry a signature of their own, so a short-lived one (a timestamp
-      checked to 30 s, a JWT of two minutes) goes stale neither across the backoff nor in the queue, and a cross-origin
-      redirect hop is signed only to have the guard withhold it. It signs only as
+      checked to 30 s, a JWT of two minutes) goes stale neither across the backoff nor in the queue. A hop to an origin
+      the client does not trust, a cross-origin redirect's or a call naming that origin, goes out unsigned, with the
+      body it had. It signs only as
       the client's own ``auth`` under a headgate client: under a bare ``httpx2.AsyncClient``, or wrapped in another
       ``httpx2.Auth``, its requests go out unsigned and a 401 is not re-sent.
     * **An exception from** :meth:`sign` **surfaces from inside the retry layer**, as it was raised: the attempt counts
@@ -734,8 +735,8 @@ class SigningAuth(Auth):
       leave other requests unsigned too, such as a provider's public reads. It is decided once per call, in the flow,
       so no attempt of a skipped request is signed.
     * **One re-send on a 401**, never a loop, signed afresh like every attempt; a second 401 reaches the caller as
-      ``AuthError``. A 401 to a request this flow did not sign, or one sent without its signature (withheld from an
-      origin the client does not trust), is not re-sent.
+      ``AuthError``. A 401 to a request sent unsigned (one :meth:`skips` passed, or a hop to an origin the client does
+      not trust) is not re-sent.
 
     **What it stamps is declared**, in :attr:`credential_headers` and :attr:`credential_params`, the names every
     :class:`Auth` and middleware declares with: what :meth:`sign` sets. The client withholds exactly those from an
@@ -781,14 +782,15 @@ class SigningAuth(Auth):
 
         *now* is the attempt's wall-clock time in Unix seconds, read from the client's timing (its ``wall_clock``), so
         a signer whose client is built under ``TestClock.install()`` signs on the test clock: sign with it rather than
-        ``time.time()``. It runs once per attempt and per redirect hop, so it may run several times on one request.
-        The body is read (``request.content``); a redirect sends it again as this left it, so a ``sign`` that rewrites
-        the body (a fresh nonce in a form) replaces what it added before rather than adding to it. Set only the
-        headers and parameters this class declares, but for ``User-Agent``, ``Content-Type`` and the ``Accept``
-        headers, which are never a credential and need no declaration; leave the ones that frame the request
-        (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2, but for the
-        ``Content-Length`` of a body this rewrites. A body it rewrote goes to a trusted origin only: a hop to another
-        that would carry it raises :class:`~headgate.errors.ForbiddenDestinationError` before it is sent.
+        ``time.time()``. It runs once per attempt and per redirect hop to ``base_url``'s origin or a trusted one, so it
+        may run several times on one request; a hop to any other origin goes out unsigned, with the body it had. The
+        body is read (``request.content``); a redirect sends it again as this left it, so a ``sign`` that rewrites the
+        body (a fresh nonce in a form) replaces what it added before rather than adding to it, and a 307 or 308 that
+        would send it to an origin the client does not trust raises :class:`~headgate.errors.ForbiddenDestinationError`
+        before it is sent. Set only the headers and parameters this class declares, but for ``User-Agent``,
+        ``Content-Type`` and the ``Accept`` headers, which are never a credential and need no declaration; leave the
+        ones that frame the request (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2,
+        but for the ``Content-Length`` of a body this rewrites.
         """
 
     def skips(self, request: httpx2.Request) -> bool:
@@ -806,7 +808,7 @@ class SigningAuth(Auth):
         # The transport stack signs each attempt (see SIGNER_EXT); the flow only says who signs.
         request.extensions[SIGNER_EXT] = self
         response = yield request
-        # A 401 to a request its signature never reached (the credential guard withheld it) judged no signature, so it
+        # A 401 to a hop sent unsigned (one to an origin the credential guard does not trust) judged no signature, so it
         # is not re-sent.
         if response.status_code == httpx2.codes.UNAUTHORIZED and _carries(self, response.request):
             await _drop_body(response)

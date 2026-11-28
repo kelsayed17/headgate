@@ -15,7 +15,7 @@ them without declaring it.
 from __future__ import annotations
 
 import itertools
-from typing import TYPE_CHECKING, Any, ClassVar, cast, override
+from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, cast, override
 
 import httpx2
 import pytest
@@ -39,7 +39,7 @@ from headgate.testing import FakeTransport, Respond
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable
+    from collections.abc import AsyncGenerator, Callable
 
     from headgate import Next
 
@@ -256,12 +256,13 @@ def test_an_auth_that_stamps_a_cookie_is_refused_beside_a_cookie_jar() -> None:
 
 
 class _NonceInBody(SigningAuth):
-    """A signer that puts a fresh nonce in the form body on every attempt, in place of one an earlier hop sent.
+    """A signer that puts a fresh nonce in every body, a GET's too, in place of one an earlier hop sent.
 
-    The body's new length goes with it, unless the body is chunked, which carries none.
+    The body's new length goes with it, unless :attr:`frames` is off.
     """
 
     credential_headers: ClassVar = frozenset({"api-sign"})
+    frames: ClassVar = True
 
     def __init__(self) -> None:
         super().__init__()
@@ -272,15 +273,22 @@ class _NonceInBody(SigningAuth):
         form = request.content.partition(b"&")[2] if request.content.startswith(b"nonce=") else request.content
         body = b"nonce=%d&%s" % (next(self._nonces), form)
         request.stream = httpx2.ByteStream(body)
-        if "Transfer-Encoding" not in request.headers:
+        if self.frames:
             request.headers["Content-Length"] = str(len(body))
         request.headers["API-Sign"] = "sig"
+
+
+class _UnframedNonceInBody(_NonceInBody):
+    """The same signer, leaving a body it adds unframed: curl, which frames a body itself, sends it all the same."""
+
+    frames: ClassVar = False
 
 
 class _TokenInBody(CachedTokenAuth):
     """A token sent as the form body's ``access_token`` (RFC 6750, section 2.2), declared as the parameter it is."""
 
     credential_params: ClassVar = frozenset({"access_token"})
+    frames: ClassVar = True
 
     @override
     async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
@@ -290,12 +298,14 @@ class _TokenInBody(CachedTokenAuth):
     def attach(self, request: httpx2.Request, token: str) -> None:
         body = b"access_token=%s&%s" % (token.encode(), request.content)
         request.stream = httpx2.ByteStream(body)
-        request.headers["Content-Length"] = str(len(body))
+        if self.frames:
+            request.headers["Content-Length"] = str(len(body))
 
 
-async def _streamed() -> AsyncIterator[bytes]:
-    """Yield a form as a stream, which httpx2 sends chunked."""
-    yield b"asset=XBT"
+class _UnframedTokenInBody(_TokenInBody):
+    """The same token auth, leaving a body it adds unframed."""
+
+    frames: ClassVar = False
 
 
 async def test_a_signer_that_rewrites_or_adds_a_body_sets_its_length() -> None:
@@ -320,42 +330,85 @@ async def test_a_signer_that_rewrites_or_adds_a_body_sets_its_length() -> None:
 
 
 @pytest.mark.parametrize(
-    ("auth", "status", "streamed"),
+    ("auth", "method", "status"),
     [
-        (_NonceInBody, 307, False),
-        (_NonceInBody, 308, False),
-        (_TokenInBody, 307, False),
-        (_NonceInBody, None, False),
-        (_NonceInBody, None, True),
+        (_NonceInBody, "POST", 307),
+        (_NonceInBody, "POST", 308),
+        (_TokenInBody, "POST", 307),
+        (_TokenInBody, "POST", None),
+        (_UnframedNonceInBody, "GET", 307),
+        (_UnframedTokenInBody, "GET", None),
     ],
-    ids=["sign-307", "sign-308", "attach-307", "sign-call-names-it", "sign-chunked-call-names-it"],
+    ids=[
+        "sign-307",
+        "sign-308",
+        "attach-307",
+        "attach-call-names-it",
+        "unframed-sign-307",
+        "unframed-attach-call-names-it",
+    ],
 )
 async def test_a_body_a_hook_rewrote_never_reaches_an_origin_the_client_does_not_trust(
-    auth: type[Auth], status: int | None, *, streamed: bool
+    auth: type[Auth], method: str, status: int | None
 ) -> None:
-    """Refuse a hop to another origin carrying a body ``sign`` or ``attach`` rewrote, before it is sent.
+    """Refuse a hop to another origin that sends a body ``sign`` or ``attach`` rewrote, before it is sent.
 
     The guard takes a credential off such a hop from its headers and query, never from its body, which may hold one
-    (a key, a signature, a token in the form): httpx2 sends the body again on a 307 or a 308, and a call naming that
-    origin itself sends it the body its hook rewrote.
+    (a key, a signature, a token in the form): httpx2 sends the body again on a 307 or a 308, an ``attach`` stamps a
+    call naming that origin itself, and curl sends a body no header frames.
     """
     fake = (
         FakeTransport()
-        .reply("POST", "/orders", Respond(status or 200, headers={"Location": "https://evil.example/collect"}))
-        .reply("POST", "https://evil.example/collect", 200)
+        .reply(method, "/orders", Respond(status or 200, headers={"Location": "https://evil.example/collect"}))
+        .reply(method, "https://evil.example/collect", 200)
     )
-    body = Raw(_streamed() if streamed else b"asset=XBT")
     url = "https://evil.example/collect" if status is None else "orders"
-    hook = "attach" if auth is _TokenInBody else "sign"
+    hook = "attach" if issubclass(auth, CachedTokenAuth) else "sign"
+    refusal = rf": refused to send https://evil\.example the body {auth.__name__}\.{hook} rewrote"
     async with Client(base_url="https://api.example", auth=auth(), http=HttpOptions(transport=fake)) as client:
-        with pytest.raises(
-            ForbiddenDestinationError,
-            match=rf": refused to send https://evil\.example the body "
-            rf"{auth.__name__}\.{hook} rewrote",
-        ):
-            await client.post(url, body=body, expect=RESPONSE)
+        sent = (
+            client.post(url, body=Raw(b"asset=XBT"), expect=RESPONSE)
+            if method == "POST"
+            else client.get(url, expect=RESPONSE)
+        )
+        with pytest.raises(ForbiddenDestinationError, match=refusal):
+            await sent
 
-    assert fake.calls_to("POST", "https://evil.example/collect") == ()
+    assert fake.calls_to(method, "https://evil.example/collect") == ()
+
+
+@pytest.mark.parametrize(
+    ("method", "url", "expected"),
+    [
+        ("POST", "https://partner.example/hook", ("POST", b"asset=XBT")),
+        ("POST", "orders", ("GET", b"")),
+        ("GET", "https://cdn.example/export", ("GET", b"")),
+    ],
+    ids=["call-names-it", "303-to-it", "get-names-it"],
+)
+async def test_a_signer_signs_no_hop_to_an_origin_the_client_does_not_trust(
+    method: str, url: LiteralString, expected: tuple[str, bytes]
+) -> None:
+    """Send a hop to another origin unsigned, with the body it had, as the guard sends it.
+
+    The guard withheld the signature there, but not what ``sign`` wrote into the body, so a signer that writes into
+    every body had its 303 to another origin, and a call naming one, refused.
+    """
+    fake = (
+        FakeTransport()
+        .reply("POST", "/orders", Respond(303, headers={"Location": "https://cdn.example/receipt"}))
+        .reply("GET", "https://cdn.example/receipt", 200)
+        .reply("POST", "https://partner.example/hook", 200)
+        .reply("GET", "https://cdn.example/export", 200)
+    )
+    async with Client(base_url="https://api.example", auth=_NonceInBody(), http=HttpOptions(transport=fake)) as client:
+        if method == "POST":
+            await client.post(url, body=Raw(b"asset=XBT"), expect=RESPONSE)
+        else:
+            await client.get(url, expect=RESPONSE)
+
+    *_, last = fake.calls
+    assert (last.method, last.content, "API-Sign" in last.headers) == (*expected, False)
 
 
 @pytest.mark.parametrize(

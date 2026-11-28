@@ -919,9 +919,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `CachedTokenAuth.attach` that put a key, a signature or a token in the form (an `access_token` field, say) sent it
   to another origin: httpx2 sends the body again on a 307 or a 308 redirect, and a call naming another origin was sent
   the body its hook rewrote, while the credential guard takes a credential out of headers and the query, never out of
-  a body. Such a hop now raises `ForbiddenDestinationError` before it is sent; a 303, whose next hop is a `GET` with
-  no body, is followed as before. Put the origin in `SecurityOptions(trusted_origins=)` if the credential is meant
-  for it.
+  a body. A `SigningAuth` now signs no hop to an origin the client does not trust: that hop goes out unsigned, with
+  the body it had, as a header signer's did once the guard withheld its signature. A hop there that would send a body
+  a hook rewrote, a 307 or 308 after `sign` or a call `attach` stamped, raises `ForbiddenDestinationError` before it
+  is sent, whatever frames the body (curl sends one no `Content-Length` declares); a 303, whose next hop is a `GET`
+  with no body, is followed as before. Put the origin in `SecurityOptions(trusted_origins=)` if the credential is
+  meant for it.
 - A query parameter a middleware declares in `credential_params`, and one an auth of your own declares there, is
   redacted from every URL headgate shows, httpx2's own `HTTP Request:` log line included: the client registers the
   names its auth and middleware declare when it is built. Only `QueryParamAuth`, `SigningAuth` and `CachedTokenAuth`

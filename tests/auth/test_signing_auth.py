@@ -348,7 +348,7 @@ async def test_a_401_to_a_request_it_skips_is_not_re_sent() -> None:
 
 
 async def test_an_untrusted_origins_401_is_not_re_signed() -> None:
-    """Send a call to another origin once, its signature withheld by the credential guard, when that origin 401s."""
+    """Send a call to another origin once, and unsigned, when that origin 401s: no hop it does not trust is signed."""
     auth = _Signer()
     client, sent = _client(auth, _unauthorized)
     async with client:
@@ -357,7 +357,7 @@ async def test_an_untrusted_origins_401_is_not_re_signed() -> None:
 
     assert len(sent) == 1
     assert not {"x-signature", "x-nonce"} & {name.lower() for name in sent[0].headers}
-    assert auth.signed == 1
+    assert auth.signed == 0
 
 
 async def test_a_signed_parameter_is_declared_and_its_presence_skips() -> None:

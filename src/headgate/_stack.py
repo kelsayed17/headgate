@@ -206,7 +206,10 @@ def build_transport_stack(
     if derives_from(credentials.auth, SigningAuth):
         signer = cast("SigningAuth", credentials.auth)
         layer = MiddlewareTransport(
-            transport=layer, middleware=(), guards=(credentials.guard,), signer=(signer, timing.wall_clock)
+            transport=layer,
+            middleware=(),
+            guards=(credentials.guard,),
+            signer=(signer, timing.wall_clock, credentials.guard.trusts),
         )
     layer = RateLimitTransport(budgets=budgets, transport=layer)
     if (cache := policy.cache) is not None:

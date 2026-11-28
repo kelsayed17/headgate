@@ -170,9 +170,10 @@ class ExchangeAuth(SigningAuth):
   is never a credential (`User-Agent`, `Content-Type`, the `Accept` headers) needs no declaration, and one that frames
   the request (`Host`, `Connection`, `Content-Length`, `Transfer-Encoding`) is httpx2's: setting or changing it raises
   `TypeError`, but for the `Content-Length` of a body `sign` rewrites (a fresh nonce in a form) on a request that is
-  not chunked. `sign` runs again on each redirect hop, over the body as it left it, so one that rewrites the body
-  replaces what it added before rather than adding to it. A body `sign` rewrote goes to a trusted origin only: a hop to
-  another that would carry it raises `ForbiddenDestinationError` before it is sent, since the
+  not chunked. `sign` signs a hop to `base_url`'s origin or a trusted one, and runs again on each redirect hop there,
+  over the body as it left it, so one that rewrites the body replaces what it added before rather than adding to it. A
+  hop to any other origin goes out unsigned, with the body it had; one that would send there again a body `sign`
+  rewrote (a 307 or 308) raises `ForbiddenDestinationError` before it is sent, since the
   [credential guard](security.md#credentials-stay-on-your-origin) cannot take a credential out of a body.
 - `skips(request)` says a request is sent unsigned: by default, one already carrying a signed header or parameter.
   Override it for requests that need no signature, such as a provider's public reads.

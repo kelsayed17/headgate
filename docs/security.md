@@ -74,10 +74,11 @@ and httpx2 sends the body again on a 307 or 308.
 
 A body an auth's hook rewrote goes to a trusted origin only, for the same reason. A
 [`SigningAuth`](auth.md#signingauth)'s `sign` or a `CachedTokenAuth`'s `attach` that puts a nonce, a key, a signature
-or a token in the form makes a body the guard cannot take the credential out of, so a hop to another origin that would
-carry it, a 307 or 308 redirect or a call naming that origin itself, is refused before it is sent, as
-`ForbiddenDestinationError`. A 303, whose next hop is a `GET` with no body, is followed. A credential meant for that
-origin needs it in `trusted_origins`.
+or a token in the form makes a body the guard cannot take the credential out of. A signer signs no hop to another
+origin, which goes out unsigned with the body it had, but a 307 or 308 sends there again the body `sign` rewrote, and
+`attach` stamps a call naming that origin itself too: such a hop is refused before it is sent, as
+`ForbiddenDestinationError`, whatever frames the body (curl sends one no `Content-Length` declares). A 303, whose next
+hop is a `GET` with no body, is followed. A credential meant for that origin needs it in `trusted_origins`.
 
 Every [middleware](configuration.md#middleware) declares the credentials it stamps (a key, a token) the
 same way, with `credential_headers` and `credential_params`, each empty when it stamps none; `Client()` refuses one
@@ -85,8 +86,8 @@ that does not. A middleware runs inside the transport stack, after the request h
 the guard runs a second time below the last middleware, on every attempt of every hop, and removes what it declares
 from any hop not addressed to `base_url`'s origin or a trusted one. An auth flow's token host is not trusted for a
 middleware's credentials: the middleware did not choose it. A [`SigningAuth`](auth.md#signingauth) signs each attempt
-below the rate budget, and the guard runs once more after it, so its signature is withheld from an untrusted hop the
-same way.
+to a trusted origin below the rate budget, and the guard runs once more after it, so a signature a redirect carries
+to an untrusted hop is withheld the same way; that hop itself goes out unsigned.
 
 A credential set below every hop's guard would go wherever a hop goes, so the curl transport refuses one where it is
 built: a `CurlOpt.HTTPHEADER`, `HTTP3_HTTPHEADER`, `COOKIE`, `USERPWD`, `USERNAME`, `PASSWORD`, `XOAUTH2_BEARER` or a

@@ -73,9 +73,9 @@ class MiddlewareTransport(httpx2.AsyncBaseTransport):
     """Run a request through *middleware*, in order, then the signer and *guards*, then the transport below.
 
     The signer is the client's own :class:`~headgate.SigningAuth`, if it has one. It signs each attempt of a request
-    its flow marked (:data:`~headgate._auth.SIGNER_EXT`) as the last middleware passes it on; the stack builds this
-    layer twice, once for the middleware and once, below the rate budget, for the signer (see :mod:`headgate._stack`).
-    ``aclose`` closes the transport below.
+    its flow marked (:data:`~headgate._auth.SIGNER_EXT`) as the last middleware passes it on, when the credential
+    guard trusts where it goes; the stack builds this layer twice, once for the middleware and once, below the rate
+    budget, for the signer (see :mod:`headgate._stack`). ``aclose`` closes the transport below.
     """
 
     def __init__(
@@ -84,13 +84,15 @@ class MiddlewareTransport(httpx2.AsyncBaseTransport):
         transport: httpx2.AsyncBaseTransport,
         middleware: tuple[Middleware, ...],
         guards: tuple[Callable[[httpx2.Request], Awaitable[None]], ...],
-        signer: tuple[SigningAuth, Clock] | None,
+        signer: tuple[SigningAuth, Clock, Callable[[httpx2.Request], bool]] | None,
         vets: tuple[Callable[[httpx2.Request], Awaitable[None]], ...] = (),
     ) -> None:
         """Chain *middleware* before *signer*, *guards* and *transport*, once, so each attempt only walks the chain.
 
         *signer* is the client's auth when it is a ``SigningAuth``, with the client's wall clock, which each signature
-        is made at: only its marks are signed, since the guard withholds only what the client's auth declares. *guards*
+        is made at, and the credential guard's ``trusts``: only its marks are signed, since the guard withholds only
+        what the client's auth declares, and only on a hop the guard trusts, since on any other it would withhold the
+        signature but could not take out what ``sign`` wrote into the body. *guards*
         run in order on what the last middleware passes on, once it is signed: the client's credential guard. *vets*
         run after them on a request whose origin the SSRF guard has not admitted (its mark,
         :data:`~headgate.security._transport.VETTED_ORIGIN`, names another or none): the guard's vetting, when the
@@ -99,14 +101,16 @@ class MiddlewareTransport(httpx2.AsyncBaseTransport):
         self._transport = transport
 
         async def guarded(request: httpx2.Request) -> httpx2.Response:
-            if signer is not None and request.extensions.get(SIGNER_EXT) is signer[0]:
-                auth, wall_clock = signer
-                # A hedge's copy and a redirect hop are new requests over the body the flow buffered: read it again.
-                await request.aread()
-                before, origin = stamped_names(request), httpx2.Origin(request.url)
-                auth.sign(request, wall_clock())
-                refuse_undeclared(auth, "sign", request, before)
-                refuse_moved(auth, "sign", request, origin)
+            if signer is not None:
+                auth, wall_clock, trusts = signer
+                # A hop to an origin the guard does not trust goes unsigned, as the guard would send it.
+                if request.extensions.get(SIGNER_EXT) is auth and trusts(request):
+                    # A hedge's copy and a redirect hop are new requests over the body the flow buffered: read it again.
+                    await request.aread()
+                    before, origin = stamped_names(request), httpx2.Origin(request.url)
+                    auth.sign(request, wall_clock())
+                    refuse_undeclared(auth, "sign", request, before)
+                    refuse_moved(auth, "sign", request, origin)
             for guard in guards:
                 await guard(request)
             # Vetted again unless the guard admitted this very origin: a request a middleware moved, or built afresh
