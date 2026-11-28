@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Final, cast, override
 import httpx2
 import pytest
 
-from headgate import CallPolicy, Client, HttpCache, HttpOptions, Method, SecurityOptions, StaticHeaderAuth, as_bytes
+from headgate import CallPolicy, Client, HttpCache, HttpOptions, Method, SecurityOptions, as_bytes
 from headgate._core import CallContext, CallInfo
 from headgate.cache import Partition
 from headgate.cache._credentials import _GUARD_LABELS, CredentialScope, _guard_label, _GuardEntry
@@ -602,26 +602,20 @@ async def test_a_forked_process_draws_labels_of_its_own_but_the_default_guards()
     assert stdout.decode().split() == ["True", "True"]
 
 
-#: A process that prints how the cache's view stores the ``Accept`` of a request that sends none, and of one whose
-#: ``Accept`` an auth declares, which the view drops.
+#: A process that prints how the cache's view stores the ``Accept`` of a request that sends none.
 _ACCEPTLESS_VIEW: Final = r"""
 import httpx2
-from headgate import StaticHeaderAuth
 from headgate.cache._credentials import CredentialScope
 
-declaring = CredentialScope(StaticHeaderAuth({"Accept": "application/json"}))
-sending = httpx2.Request("GET", "https://x/series", headers={"Accept": "application/json"})
 print(CredentialScope().view(httpx2.Request("GET", "https://x/series"))[1].get("accept"))
-print(declaring.view(sending)[1].get("accept"))
 """
 
 
-async def test_a_request_without_an_accept_the_view_keeps_matches_nothing_a_process_started_apart_stored() -> None:
-    """Store a request's missing ``Accept``, and one a credential declares, as a digest under this process's key.
+async def test_a_request_sending_no_accept_matches_nothing_a_process_started_apart_stored() -> None:
+    """Store a request's missing ``Accept`` as a digest under this process's key, as a sent one is.
 
-    Every lookup compares ``Accept``, and two requests whose views kept none compared equal in any two processes, so
-    a request whose ``Accept`` a middleware dropped, or an auth declared, was served after a restart what another
-    process had stored.
+    Every lookup compares ``Accept``, and two requests that sent none compared equal in any two processes, so a
+    request whose ``Accept`` a middleware dropped was served, after a restart, what another process had stored.
     """
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-c", _ACCEPTLESS_VIEW, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
@@ -629,16 +623,11 @@ async def test_a_request_without_an_accept_the_view_keeps_matches_nothing_a_proc
     async with asyncio.timeout(60):
         stdout, stderr = await process.communicate()
     mine = CredentialScope().view(httpx2.Request("GET", "https://x/series"))[1].get("accept")
-    declaring = CredentialScope(StaticHeaderAuth({"Accept": "application/json"}))
-    declared = declaring.view(httpx2.Request("GET", "https://x/series", headers={"Accept": "application/json"}))[1]
 
     assert process.returncode == 0, stderr.decode()
     assert mine is not None
-    assert declared.get("accept") is not None
     assert mine == CredentialScope().view(httpx2.Request("GET", "https://x/other"))[1].get("accept")
-    absent_there, declared_there = stdout.decode().split()
-    assert absent_there != mine
-    assert declared_there != declared["accept"]
+    assert stdout.decode().strip() != mine
 
 
 def test_the_default_guard_has_one_label_for_each_pinning() -> None:

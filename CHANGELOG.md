@@ -830,14 +830,15 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - The caching guide said an entry for a request with no credential and no client-wide header is found again after a
   restart, in a persistent storage: none is, since every header a stored request keeps, `Accept` included, which
   every lookup compares, is a digest under a key drawn in each process. It now says so; an entry expires by its TTL.
-  A request that sends no `Accept` (a middleware dropped it), or whose `Accept` an auth or a middleware declares,
-  matched what a process started apart had stored, and now, its `Accept` a digest too, matches none, as every other
-  request does.
-- With `headgate.curl.AsyncCurlTransport(default_headers=True)`, a cached GET that was retried or redirected is
-  served from the cache to the next identical call. The defaults the profile replaces (httpx2's `Accept`,
-  `User-Agent`, ...) were deleted from the request itself, so the retry, or the redirect's next hop, reached the
-  cache without its `Accept`, and its answer was stored where the next call, which sends it, never looked: each such
-  call fetched again and stored another entry. They are now left out of what curl is handed only, so
+  A request that sends no `Accept` (a middleware dropped it) matched what a process started apart had stored, and
+  now, its missing `Accept` a digest too, matches none. Under `Partition.SHARED`, a request whose `Accept` an auth or
+  a middleware declares still does, since the view drops that `Accept` and so has nothing to compare.
+- With `headgate.curl.AsyncCurlTransport(default_headers=True)`, a cached GET that was retried is served from the
+  cache to the next identical call, and the entry a redirect's next hop stored is found by a direct GET of its URL,
+  and the other way round. The defaults the profile replaces (httpx2's `Accept`, `User-Agent`, ...) were deleted
+  from the request itself, so the retry, the same request, and the next hop, built from it, reached the cache
+  without their `Accept`, and their answers were stored where a call that sends it never looked: each such call
+  fetched again and stored another entry. They are now left out of what curl is handed only, so
   `response.request.headers` shows them as the request had them, while curl's profile sends its own in their place.
 - `HttpOptions(proxy=)` refuses a URL that names no host, with `ValueError` where it is built:
   `"http:user:pw@proxy.example:8080"`, missing its `//`, or `"socks5://:1080"` was taken, and each call then failed

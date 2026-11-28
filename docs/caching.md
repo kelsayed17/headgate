@@ -51,6 +51,8 @@ statuses=frozenset({200}))`:
   `Vary: *`, and, under `Partition.SHARED`, one varying on a header the cache never stores (`Authorization`, a cookie,
   a declared credential) that the request sent. Nor does such an entry answer a request that sends that header. Under
   the default credential partition such a header's value already keeps entries apart, so those responses are stored.
+  An `Accept` an auth or a middleware declares is such a credential: under `Partition.SHARED` it is dropped, so it
+  counts only through a response's `Vary`.
 - **Stored on accept.** A response the rules allow is written to storage only once the call's `expect=` reader has
   accepted it. A call whose reader raises stores nothing, so the cache never serves an answer the client refused:
   a refusal inside a 200 that a reader's `refuse` catches, an undecodable body, an undeclared status. A
@@ -90,11 +92,13 @@ not part of the partition: declare it in an auth, or have the response name it i
 credential changes on every request implements `credential_identity()` too, and is then partitioned by that, as an
 auth is. Labels can be neither reversed nor compared across processes, and every header a stored request keeps is a
 digest under the same per-process key, `Accept` included, which every lookup compares, so no entry in a persistent
-storage is found again after a restart: each expires by its TTL. Processes forked from one that had imported headgate
-share its key, though, so they find each other's entries: of a credential told by its value (a static key) whenever
-their clients were built, unguarded or with the default guard; and of an auth that is its own identity (a
-`CachedTokenAuth` or a `SigningAuth`, by default) only when that identity was drawn before the fork, which a client
-with a cache built on it does (and, for a `CachedTokenAuth`, any use of it, `seed()` included).
+storage is found again after a restart: each expires by its TTL. (Under `Partition.SHARED`, an `Accept` an auth or a
+middleware declares is dropped from what is stored, which leaves nothing to compare, so such a request's entry is.)
+Processes forked from one that had imported headgate share its key, though, so they find each other's entries: of a
+credential told by its value (a static key) whenever their clients were built, unguarded or with the default guard;
+and of an auth that is its own identity (a `CachedTokenAuth` or a `SigningAuth`, by default) only when that identity
+was drawn before the fork, which a client with a cache built on it does (and, for a `CachedTokenAuth`, any use of it,
+`seed()` included).
 
 A `CachedTokenAuth` partitions by the long-lived credential, not the short-lived token, so a refresh keeps its entries.
 By default each instance is its own identity; override `credential_identity()` to return the credential's secret
