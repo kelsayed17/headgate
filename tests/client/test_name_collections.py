@@ -66,23 +66,23 @@ def test_a_bare_value_is_refused_where_a_collection_goes(build: Callable[[], obj
     [
         (
             lambda: HttpOptions(request_id_headers=cast("Any", ["x-a", 5])),
-            r"^request_id_headers= takes a sequence of header names, in order, .* \(got int 5 among them\)$",
+            r"^request_id_headers= takes a sequence of header names, in order, .* \(got int among them\)$",
         ),
         (
             lambda: CassetteFilter(headers=cast("Any", ["x-key", b"x-other"])),
-            r"^headers= takes a collection of header names, .* \(got bytes b'x-other' among them\)$",
+            r"^headers= takes a collection of header names, .* \(got bytes among them\)$",
         ),
         (
             lambda: RetryPolicy(methods=cast("Any", ["GET", None])),
-            r"^methods= takes a collection of methods, .* \(got NoneType None among them\)$",
+            r"^methods= takes a collection of methods, .* \(got NoneType among them\)$",
         ),
         (
             lambda: HttpCache(storage=_STORAGE, ttl=None, paths=cast("Any", ["/a", 1])),
-            r"^paths= takes a collection of path fragments or patterns, .* \(got int 1 among them\)$",
+            r"^paths= takes a collection of path fragments or patterns, .* \(got int among them\)$",
         ),
         (
             lambda: SecurityOptions(trusted_origins=cast("Any", [5])),
-            r"^trusted_origins= takes a collection of origins, .* \(got int 5 among them\)$",
+            r"^trusted_origins= takes a collection of origins, .* \(got int among them\)$",
         ),
     ],
     ids=["request-id-headers", "cassette-headers", "retry-methods", "cache-paths", "trusted-origins"],

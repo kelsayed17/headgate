@@ -345,13 +345,13 @@ def check_names(option: str, value: object, wanted: str, *, kind: type | tuple[t
 
     A ``str`` would be read as one name per character, and reading an iterator to check it would empty it.
 
-    :raises TypeError: naming the option, what it takes (*wanted*) and what it got: the value, or an entry that is not
-        a *kind*.
+    :raises TypeError: naming the option, what it takes (*wanted*) and what it got: the value, or the kind of an entry
+        that is not a *kind*, never the entry itself, which may hold a secret (a trusted origin's password).
     """
     check_collection(option, value, wanted)
     for name in cast("Collection[object]", value):
         if not isinstance(name, kind):
-            msg = f"{option_text(option)} takes {wanted} (got {named(name)} {name!r} among them)"
+            msg = f"{option_text(option)} takes {wanted} (got {named(name)} among them)"
             raise TypeError(msg)
 
 

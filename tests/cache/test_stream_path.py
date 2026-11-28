@@ -25,8 +25,8 @@ import pytest
 
 from headgate import CallPolicy, Client, HttpCache, HttpOptions, Method, SecurityOptions, as_bytes
 from headgate._core import CallContext, CallInfo
-from headgate.cache import Partition
-from headgate.cache._credentials import _GUARD_LABELS
+from headgate.cache import Partition, _credentials
+from headgate.cache._credentials import _GUARD_LABELS, CredentialScope
 from headgate.errors import ForbiddenDestinationError
 from headgate.events import CacheOutcome
 from headgate.security import forbidden_reason
@@ -458,6 +458,87 @@ async def test_a_guards_label_goes_with_its_last_client_though_its_resolver_take
         gc.collect()
 
     assert len(_GUARD_LABELS) == labels
+
+
+class _Sdk:
+    """An SDK that owns its client and judges addresses with a method of its own, so its guard reaches its client."""
+
+    def __init__(self, storage: AsyncSqliteStorage) -> None:
+        """Build the client, guarded by this SDK's own check."""
+        security = SecurityOptions(block_private_hosts=True, resolver=_Names(x="8.8.8.8"), check=self.check)
+        self.client = stub_client(
+            transport=Network(), cache=HttpCache(storage=storage, ttl=None), http=HttpOptions(security=security)
+        )
+
+    def check(self, address: object) -> str | None:
+        """Judge each address as the default check does."""
+        return forbidden_reason(cast("Any", address))
+
+
+async def test_a_guard_that_reaches_its_own_client_keeps_it_no_longer_than_its_owner(
+    storage: AsyncSqliteStorage,
+) -> None:
+    """Free an SDK whose check is its own method once it is closed and dropped, though its guard reaches its client.
+
+    The label's entry held the guard's objects, and the finalizer that releases it held the entry, so the SDK, its
+    client and its cache stayed for the life of the process.
+    """
+    labels = len(_GUARD_LABELS)
+    sdk = _Sdk(storage)
+    alive = weakref.ref(sdk)
+    async with sdk.client:
+        assert await sdk.client.get("series", expect=as_bytes) == NETWORK_BODY
+    del sdk
+    gc.collect()
+
+    assert alive() is None
+    assert len(_GUARD_LABELS) == labels
+
+
+class _CollectingTable:
+    """The label table, whose lookup runs a collection after it, as the interpreter may after any call."""
+
+    def __init__(self, table: dict[Any, Any]) -> None:
+        """Wrap *table*, which keeps every entry."""
+        self._table = table
+
+    def get(self, key: object) -> object:
+        """Return *key*'s entry, then collect what is garbage."""
+        found = self._table.get(key)
+        gc.collect()
+        return found
+
+    def __setitem__(self, key: object, entry: object) -> None:
+        """Store *entry* under *key*."""
+        self._table[key] = entry
+
+    def __delitem__(self, key: object) -> None:
+        """Drop *key*'s entry."""
+        del self._table[key]
+
+
+def test_a_collection_inside_a_lease_keeps_one_guard_on_one_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every scope of one guard its label, though a collection inside a lease released the guard's last scope.
+
+    The lease took the entry, the collection dropped it from the table, and the lease counted the dropped entry: the
+    next scope of the guard drew a new label, so two live clients of one guard no longer shared their entries.
+    """
+    request = httpx2.Request("GET", "https://x/series")
+    guard = (_admit_everything, _Names(x="8.8.8.8"))
+    gc.disable()
+    try:
+        first = CredentialScope(guard=guard)
+        stored, _ = first.view(request)
+        cycle: list[object] = [first]
+        cycle.append(cycle)
+        del first, cycle  # the guard's only scope now waits for a collection
+        monkeypatch.setattr(_credentials, "_GUARD_LABELS", _CollectingTable(_GUARD_LABELS))
+        second = CredentialScope(guard=guard)
+        third = CredentialScope(guard=guard)
+    finally:
+        gc.enable()
+
+    assert second.view(request)[0] == third.view(request)[0] == stored
 
 
 @dataclass(frozen=True, slots=True)

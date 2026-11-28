@@ -840,17 +840,29 @@ def test_a_base_url_httpx2_cannot_read_is_refused_without_quoting_it() -> None:
     ("origin", "shown"),
     [
         ("https://user:s3cret@cdn.example", "'https://***@cdn.example'"),
-        ("https://cdn.example/?api_key=s3cret", "'https://cdn.example/?…'"),
+        ("https://cdn.example/?api_key=s3cret", "'https://cdn.example/…'"),
+        ("https://api.telegram.example/bot123456:s3cret-token/", "'https://api.telegram.example/…'"),
+        (httpx2.URL("https://cdn.example/s3cret/path"), "'https://cdn.example/…'"),
     ],
-    ids=["password", "query-key"],
+    ids=["password", "query-key", "path-token", "url"],
 )
-def test_a_trusted_origin_that_is_no_origin_is_refused_without_its_secret(origin: str, shown: str) -> None:
-    """Refuse a trusted origin with a user or a query, showing it as ``base_url``'s refusal does: with no secret."""
+def test_a_trusted_origin_that_is_no_origin_is_refused_without_its_secret(origin: str | httpx2.URL, shown: str) -> None:
+    """Refuse a trusted origin with a user, a query or a path, showing its scheme and host: never a secret in them.
+
+    An ``httpx2.URL`` is refused as its text is, where it raised a bare ``TypeError`` from the message's own code.
+    """
     message = (
         rf"^trusted origin must be an http\(s\) origin such as 'https://host\[:port\]' \(got {re.escape(shown)}\)$"
     )
     with pytest.raises(ValueError, match=message) as caught:
-        SecurityOptions(trusted_origins=frozenset({origin}))
+        SecurityOptions(trusted_origins=cast("Any", frozenset({origin})))
+    assert "s3cret" not in str(caught.value)
+
+
+def test_a_trusted_origin_of_the_wrong_kind_is_refused_without_its_secret() -> None:
+    """Refuse a trusted origin given as ``bytes`` by its kind, never quoting it: it may hold a password."""
+    with pytest.raises(TypeError, match=r"^trusted_origins= takes .* \(got bytes among them\)$") as caught:
+        SecurityOptions(trusted_origins=cast("Any", frozenset({b"https://user:s3cret@cdn.example"})))
     assert "s3cret" not in str(caught.value)
 
 

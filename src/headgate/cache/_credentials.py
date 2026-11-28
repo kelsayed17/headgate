@@ -148,6 +148,7 @@ class CredentialScope:
         "_client_headers",
         "_dropped_headers",
         "_dropped_params",
+        "_guard",
         "_guarded",
         "_identities",
         "_partitioned",
@@ -198,6 +199,8 @@ class CredentialScope:
         self._represented_params = frozenset(represented_params)
         self._client_headers = frozenset(name.lower() for name in client_headers) - self._dropped_headers
         self._partitioned = partition is Partition.CREDENTIAL
+        # Held while this scope lives, so no other object takes an identity its label is keyed by.
+        self._guard = guard
         self._guarded = () if guard is None else (b"guarded", _lease_guard_label(self, guard))
 
     def view(self, request: httpx2.Request) -> tuple[httpx2.URL, httpx2.Headers]:
@@ -278,17 +281,16 @@ type _GuardKey = tuple[tuple[int, ...], ...]
 
 @dataclass(slots=True)
 class _GuardEntry:
-    """A guard in use: its label, the objects that decide it, and how many credential scopes use it."""
+    """A guard in use: its label, and how many credential scopes use it."""
 
     #: The label its entries carry, drawn once from the serial.
     label: bytes
-    #: The objects whose identities key it, held so that no other object can take one while the entry lives.
-    deciders: tuple[object, ...]
     #: The credential scopes using it: the entry goes with the last of them.
     scopes: int = 0
 
 
-#: Each guard in use, by its key: an entry goes when the last credential scope using it is collected.
+#: Each guard in use, by its key: an entry goes when the last credential scope using it is collected. It holds none of
+#: the guard's objects, so a guard that reaches its own client (an SDK's method as the check) never keeps it alive.
 _GUARD_LABELS: Final[dict[_GuardKey, _GuardEntry]] = {}
 #: Reentrant: a collection run while the table is locked may finalize a scope, whose release then takes the lock.
 _GUARD_LABELS_LOCK: Final = threading.RLock()
@@ -297,7 +299,7 @@ _GUARD_SERIAL: Final = itertools.count()
 
 
 def _deciders(part: object) -> tuple[object, ...]:
-    """Return what decides *part*, a check or a resolver: a bound method's object and function, else *part* itself.
+    """Return what decides *part*, a check or a resolver: a Python method's object and function, else *part* itself.
 
     Each read of ``tenant.resolve`` builds a new method, equal to the last: its object and its function are what stay.
     """
@@ -311,19 +313,19 @@ def _lease_guard_label(scope: object, guard: Guard) -> bytes:
 
     Labels are per process, as the partition key is. A guard is told by the identities of the objects that decide it,
     not by equality: a check or a resolver need not be hashable, and two that compare equal may still decide
-    differently. A bound method counts as its object and its function, so ``tenant.resolve`` read for each client is
-    one resolver; separate objects, however equal, are separate guards. The entry holds those objects while a scope
-    uses it, so no other object takes one of their identities, and with it the label; it goes with its last scope,
-    and a guard built later draws a new label.
+    differently. A Python method counts as its object and its function, so ``tenant.resolve`` read for each client is
+    one resolver; separate objects, however equal, are separate guards. *scope* holds *guard*, so no other object
+    takes one of the identities in its key while it lives; its release runs when it is collected, before its slots are
+    cleared, so the entry goes with its last scope before any of them can be, and a guard built later draws a new label.
     """
-    deciders = [_deciders(part) for part in guard]
-    key = tuple(tuple(map(id, objects)) for objects in deciders)
+    key = tuple(tuple(map(id, _deciders(part))) for part in guard)
     with _GUARD_LABELS_LOCK:
         entry = _GUARD_LABELS.get(key)
         if entry is None:
-            held = tuple(itertools.chain.from_iterable(deciders))
-            entry = _GUARD_LABELS[key] = _GuardEntry(str(next(_GUARD_SERIAL)).encode(), held)
+            entry = _GuardEntry(str(next(_GUARD_SERIAL)).encode())
         entry.scopes += 1
+        # Stored after the count: a collection run inside the lookup may have released the entry's last other scope.
+        _GUARD_LABELS[key] = entry
     weakref.finalize(scope, _release_guard, key, entry)
     return entry.label
 

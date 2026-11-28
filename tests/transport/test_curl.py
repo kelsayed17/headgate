@@ -240,14 +240,14 @@ def test_curl_ignoring_a_netrc_is_taken(sessions: list[_Session]) -> None:
     assert session.init["curl_options"][CurlOpt.NETRC] == 0
 
 
-@pytest.mark.parametrize("value", [0, False], ids=["unified", "false"])
+@pytest.mark.parametrize("value", [0, False, 2, -2], ids=["unified", "false", "two", "minus-two"])
 def test_curl_sending_a_requests_headers_to_its_proxy_is_refused(sessions: list[_Session], value: object) -> None:
-    """Refuse ``CurlOpt.HEADEROPT`` set to ``CURLHEADER_UNIFIED``: curl sends each request's headers to the proxy too.
+    """Refuse ``CurlOpt.HEADEROPT`` with bit 0 clear (``CURLHEADER_UNIFIED``): curl sends the headers to the proxy too.
 
     Its credentials, an auth's ``Authorization`` among them, then went in the ``CONNECT`` that opens the tunnel, which
-    the proxy, and anyone between, reads.
+    the proxy, and anyone between, reads. libcurl reads the option as a bit mask, so 2 and -2 are unified too.
     """
-    with pytest.raises(ValueError, match=r"must not set CurlOpt\.HEADEROPT to CURLHEADER_UNIFIED \(0\): .* proxy"):
+    with pytest.raises(ValueError, match=r"must not set CurlOpt\.HEADEROPT to anything but CURLHEADER_SEPARATE \(1\)"):
         _transport(sessions, curl_options={CurlOpt.PROXY: _PROXY, CurlOpt.HEADEROPT: value})
     assert sessions == []
 

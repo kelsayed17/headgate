@@ -37,9 +37,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `resolver=`), and `check=None` is a `TypeError` naming the default: leave it out. A cached response is served
   without its address being vetted again, so a guarded client keeps cache entries apart by its check and resolver: a
   client whose check refuses a host is never served what a client with a laxer check fetched from it, even once that
-  client and its check are gone. Guards are told apart by their objects, a bound method by its object and its function
-  (`resolver=dns.resolve` given to two clients is one resolver), so clients share entries when they are given the same
-  check and resolver objects, and two equal but separate ones keep apart: build each once, and pass that object.
+  client and its check are gone. Guards are told apart by their objects, a Python method by its object and its
+  function (`resolver=dns.resolve` given to two clients is one resolver), so clients share entries when they are given
+  the same check and resolver objects, and two equal but separate ones (or a C extension's method, read twice) keep
+  apart: build each once, and pass that object. A guard that reaches its own client, an SDK's own method as the
+  check, does not keep the client alive.
 - `headgate.CallUrl`, `headgate.RawContent`, `headgate.UploadFiles` and `headgate.UploadFile`, the types of a verb's
   URL, of `Raw(content)`, of `Multipart(files)` and of one file in it, which their signatures named but nothing
   exported: a wrapper writes
@@ -430,10 +432,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
   byte values and `body_reader(Order)` an `Order` holding the bytes: write `as_text`, `as_bytes` or `as_json` for a
   builtin with a reader of its own, and a flavor's `reader(Order)` for any other builtin (`bool`, `tuple`, `set`,
   `frozenset`), a model (a dataclass, a `NamedTuple`, a `TypedDict`, a msgspec `Struct`, a pydantic model, an attrs
-  class) or a type expression. A class of your own that keeps such a builtin's constructor, `class Symbol(str)` or
-  `class Rows(list)`, is refused alike: write `body_reader(lambda content: Symbol(content.decode()))`, or
-  `json.loads(content)` for the containers. A class that is built from the bytes, such as `io.BytesIO`, `int`, an enum
-  of bytes or a `str` of your own whose `__new__` decodes them, is taken as before.
+  class) or a type expression. A class of your own that keeps the part of such a builtin's constructor that reads
+  the argument (`__new__` for `str`, `tuple` and `frozenset`, `__init__` for the others), `class Symbol(str)` whatever
+  `__init__` it adds, or `class Rows(list)`, is refused alike: write
+  `body_reader(lambda content: Symbol(content.decode()))`, or `json.loads(content)` for the containers. A class that
+  is built from the bytes, such as `io.BytesIO`, `int`, an enum of bytes or a `str` of your own whose `__new__`
+  decodes them, is taken as before.
 - A codec's `decoder()` raises `TypeError` for a type it cannot decode, and `check_codec` asks it to, so a reader of
   such a type fails where it is built. `headgate.msgspec.reader(Model)` of a pydantic model, or of a plain class
   anywhere in the type (`list[Plain]`, `dict[str, Plain] | None`), built, and every 200 then raised
@@ -753,8 +757,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - `Client(middleware=)` and `Client(observers=)` name a `functools.partial` they refuse by the function it wraps,
   `middleware partial(stamp) must declare ...`, where they named every partial `partial`. Nothing to write
   differently.
-- An entry of the wrong kind in a collection option raises `TypeError` naming the option and the entry, such as
-  `paths= takes a collection of path fragments or patterns, such as ('/items',) (got int 1 among them)`.
+- An entry of the wrong kind in a collection option raises `TypeError` naming the option and the entry's kind, never
+  the entry itself, which may hold a secret (a trusted origin's password), such as
+  `paths= takes a collection of path fragments or patterns, such as ('/items',) (got int among them)`.
   `HttpCache(paths=[1])` raised a bare `AttributeError`, a pattern compiled from bytes `re`'s own `TypeError`,
   `SecurityOptions(trusted_origins=[5])` httpx2's `Invalid type for url`, and a collection of names holding what is
   not a `str` said it got a `list` (`HttpOptions(request_id_headers=)`), or failed on the entry (`methods=["GET",
@@ -911,8 +916,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `NETRC`, with `ValueError` where it is built. curl added it below every hook, so it went to the other origins a
   redirect led to (a `.netrc`'s `default` entry to any host), past the credential guard that withholds a credential
   there and the redaction of secrets, and a header list added its lines to each request's own, a second
-  `Authorization` beside the auth's. `CurlOpt.HEADEROPT` set to `CURLHEADER_UNIFIED` (0) is refused too: curl sent each
-  request's headers, an auth's token among them, to the proxy as well, in the `CONNECT` that opens the tunnel. Set a
+  `Authorization` beside the auth's. `CurlOpt.HEADEROPT` set to anything but `CURLHEADER_SEPARATE` (1) is refused too:
+  libcurl reads it as a bit mask, and with bit 0 clear (`CURLHEADER_UNIFIED`, 0, but also 2) curl sent each request's
+  headers, an auth's token among them, to the proxy as well, in the `CONNECT` that opens the tunnel. Set a
   header with `HttpOptions(headers=...)` and a credential with an auth (`BearerAuth`, `StaticHeaderAuth`), and leave
   `HEADEROPT` out; a proxy's own credential (`CurlOpt.PROXYUSERPWD`) is taken as before.
 - A header no request can carry is refused where it is given: a name that is not an HTTP token (a space, a colon or a
@@ -933,9 +939,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - The `ValueError` for a `SecurityOptions(trusted_origins=)` entry that is no origin, and for an `HttpOptions(proxy=)`
   of another scheme, shows no secret: the first quoted the entry whole, a password in its userinfo and a key in its
   query included, and the second named, as the URL's scheme, the user of a URL written without one
-  (`token:x@proxy.example:8080`), which may be a token. The entry is shown as `base_url=`'s refusal shows a URL, with
-  its userinfo as `***` and nothing after its `?` or `#`, and such a proxy URL is called malformed. Nothing to write
-  differently.
+  (`token:x@proxy.example:8080`), which may be a token. The entry is shown by its scheme and host, with its userinfo
+  as `***` and nothing after its host (a path may hold a token, `/bot<token>/`), and such a proxy URL is called
+  malformed. Nothing to write differently.
 
 ## [0.12.1] - 2026-11-16
 

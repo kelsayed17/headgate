@@ -73,6 +73,26 @@ class _Rows(list[int]):
     """A list of one's own, which keeps ``list``'s constructor: called on a body's bytes, it holds their values."""
 
 
+class _Tagged(str):
+    """A text of one's own that adds an ``__init__`` and keeps ``str``'s ``__new__``, which reads the bytes."""
+
+    __slots__ = ("source",)
+
+    def __init__(self, value: object) -> None:
+        """Record where the value came from."""
+        del value
+        self.source = "body"
+
+
+class _Grown(list[int]):
+    """A list of one's own that adds a ``__new__`` and keeps ``list``'s ``__init__``, which reads the bytes."""
+
+    def __new__(cls, *args: object) -> Self:
+        """Build the list empty, as ``list`` does."""
+        del args
+        return super().__new__(cls)
+
+
 class _Ticker(str):
     """A text of one's own whose constructor decodes the bytes it is given, so it reads a body correctly."""
 
@@ -125,6 +145,8 @@ def test_a_reader_refuses_a_class(cls: type, advice: str) -> None:
         (frozenset, "the class frozenset", r"write reader\(frozenset\) with a flavor's reader"),
         (_Symbol, "the class _Symbol", r"write body_reader\(lambda content: _Symbol\(content\.decode\(\)\)\)$"),
         (_Rows, "the class _Rows", r"write body_reader\(lambda content: _Rows\(json\.loads\(content\)\)\)$"),
+        (_Tagged, "the class _Tagged", r"write body_reader\(lambda content: _Tagged\(content\.decode\(\)\)\)$"),
+        (_Grown, "the class _Grown", r"write body_reader\(lambda content: _Grown\(json\.loads\(content\)\)\)$"),
     ],
     ids=[
         "str",
@@ -140,6 +162,8 @@ def test_a_reader_refuses_a_class(cls: type, advice: str) -> None:
         "frozenset",
         "str-of-ones-own",
         "list-of-ones-own",
+        "str-with-its-own-init",
+        "list-with-its-own-new",
     ],
 )
 def test_a_body_reader_refuses_a_class(decode: object, got: str, advice: str) -> None:

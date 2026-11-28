@@ -135,9 +135,18 @@ def reader_hint(value: object) -> str | None:
     return f"write reader({type_text(value)}) with a flavor's reader, from headgate.msgspec or headgate.pydantic"
 
 
-#: The builtins whose own constructor misreads a body's bytes: ``str`` returns their ``repr``, ``bool`` reads any body
-#: but an empty one as ``True``, and the containers hold the byte values, which ``dict`` cannot take.
-_MISREADING: Final = (str, bool, list, tuple, set, frozenset, dict)
+#: The builtins whose own constructor misreads a body's bytes, each with the method of it that reads the argument
+#: (``__new__`` for the immutable ones, ``__init__`` for the others): ``str`` returns their ``repr``, ``bool`` reads any
+#: body but an empty one as ``True``, and the containers hold the byte values, which ``dict`` cannot take.
+_MISREADING: Final[Mapping[type, str]] = {
+    str: "__new__",
+    bool: "__new__",
+    tuple: "__new__",
+    frozenset: "__new__",
+    list: "__init__",
+    set: "__init__",
+    dict: "__init__",
+}
 
 
 def _misreading_hint(decode: object) -> str | None:
@@ -145,15 +154,16 @@ def _misreading_hint(decode: object) -> str | None:
 
     A type expression (``list[Row]``) and a model class (which takes its fields, not bytes) take a flavor's reader,
     and so do ``bool``, ``tuple``, ``set`` and ``frozenset``; ``str``, ``bytes``, ``dict`` and ``list`` have readers of
-    their own. A class of one's own that keeps a misreading builtin's constructor (``class Symbol(str)``) is built
-    from the text or the JSON the bytes hold. Any other class (``io.BytesIO``, ``int``, an enum of bytes, a ``str``
-    whose ``__new__`` decodes them) is built from the bytes as it is written to: ``None``.
+    their own. A class of one's own that keeps the method of such a builtin that reads the argument
+    (``class Symbol(str)``, whatever ``__init__`` it adds) is built from the text or the JSON the bytes hold. Any
+    other class (``io.BytesIO``, ``int``, an enum of bytes, a ``str`` whose ``__new__`` decodes them) is built from
+    the bytes as it is written to: ``None``.
     """
     hint = reader_hint(decode)
     if hint is None or not isinstance(decode, type) or is_model_class(decode) or decode is bytes:
         return hint
-    for base in _MISREADING:
-        if issubclass(decode, base) and decode.__new__ is base.__new__ and decode.__init__ is base.__init__:
+    for base, reads in _MISREADING.items():
+        if issubclass(decode, base) and getattr(decode, reads) is getattr(base, reads):
             if decode is base:
                 return hint
             built_from = "content.decode()" if base is str else "json.loads(content)"

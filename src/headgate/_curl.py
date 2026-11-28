@@ -396,8 +396,8 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
         ``CURLU`` are refused, since curl would follow a redirect or send every request to one URL below every hook,
         and so are a header list and a credential (``HTTPHEADER``, ``HTTP3_HTTPHEADER``, ``COOKIE``, ``USERPWD``,
         ``USERNAME``, ``PASSWORD``, ``XOAUTH2_BEARER``, a truthy ``NETRC``), which curl would add to requests whatever
-        their origin, and a ``HEADEROPT`` of ``CURLHEADER_UNIFIED``, which would send each request's headers to the
-        proxy too: headgate follows redirects itself, and sets each request's URL and headers.
+        their origin, and a ``HEADEROPT`` other than ``CURLHEADER_SEPARATE``, which would send each request's headers to
+        the proxy too: headgate follows redirects itself, and sets each request's URL and headers.
     :param max_connections: concurrent curl handles; a request beyond them waits for one, with no pool timeout.
     :raises TypeError: for an option of the wrong kind: an *impersonate* that is not a ``str``, a *default_headers*
         that is not a ``bool``, *curl_options* that are not a mapping or have a key that is not a ``CurlOpt`` (its name
@@ -453,11 +453,11 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
                 "auth, such as BearerAuth"
             )
             raise ValueError(msg)
-        if given.get(CurlOpt.HEADEROPT) == 0:
+        if CurlOpt.HEADEROPT in given and given[CurlOpt.HEADEROPT] != 1:
             msg = (
-                "curl_options must not set CurlOpt.HEADEROPT to CURLHEADER_UNIFIED (0): curl would send each "
-                "request's headers, its credentials among them, to the proxy too, in the CONNECT that opens the "
-                "tunnel; leave it out, and curl keeps them apart"
+                "curl_options must not set CurlOpt.HEADEROPT to anything but CURLHEADER_SEPARATE (1): with its bit 0 "
+                "clear, curl would send each request's headers, its credentials among them, to the proxy too, in the "
+                "CONNECT that opens the tunnel; leave it out, and curl keeps them apart"
             )
             raise ValueError(msg)
         options: dict[CurlOpt, Any] = {

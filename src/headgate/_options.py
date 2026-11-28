@@ -501,6 +501,12 @@ def check_base_url(base_url: str) -> None:
     raise ValueError(msg)
 
 
+#: Whatever follows a URL's scheme, host and port and the ``/``, ``?`` or ``#`` after them (group 1, kept): an origin
+#: has none, and a path may hold a token (``/bot<token>/``), which a refusal does not show. The scheme and its ``//``
+#: are matched atomically, so a URL with nothing after its host is left whole rather than cut inside its ``//``.
+_PAST_HOST: Final = re.compile(r"^((?>(?:[A-Za-z][A-Za-z0-9+.-]*:)?(?://)?)[^/?#]*[/?#]).+", re.DOTALL)
+
+
 def _normalized_origin(text: str) -> str:
     """Return *text*, an ``http(s)://host[:port]`` origin, normalized; ``ValueError`` for anything else."""
     try:
@@ -508,7 +514,7 @@ def _normalized_origin(text: str) -> str:
     except httpx2.InvalidURL:
         url = None
     if url is None or not _is_bare_origin(url):
-        shown = repr(shorten(_AFTER_QUERY.sub("…", hide_userinfo(text), count=1)))
+        shown = repr(shorten(_PAST_HOST.sub(r"\g<1>…", hide_userinfo(str(text)), count=1)))
         msg = f"trusted origin must be an http(s) origin such as 'https://host[:port]' (got {shown})"
         raise ValueError(msg)
     return origin_text(origin_of(url))
