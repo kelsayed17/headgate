@@ -44,7 +44,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
   are given the same check and resolver objects, and two equal but separate ones (or a C extension's method, read
   twice) keep apart: build each once, and pass that object. A check or a resolver that takes no weak reference (a
   slotted object, or a method of one) gets entries shared with no other client. A guard that reaches its own client,
-  an SDK's own method as the check, does not keep the client alive.
+  an SDK's own method as the check, does not keep the client alive. Labels are drawn at random, so the workers of a
+  server that imports headgate before it forks them (a preloaded app), sharing one storage, never take each other's.
 - `headgate.CallUrl`, `headgate.RawContent`, `headgate.UploadFiles` and `headgate.UploadFile`, the types of a verb's
   URL, of `Raw(content)`, of `Multipart(files)` and of one file in it, which their signatures named but nothing
   exported: a wrapper writes
@@ -945,6 +946,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
   (`token:x@proxy.example:8080`), which may be a token. The entry is shown by its scheme and host, with its userinfo
   as `***` and nothing after its host (a path may hold a token, `/bot<token>/`), and such a proxy URL is called
   malformed. Nothing to write differently.
+- A `headgate.curl.AsyncCurlTransport` tells the SSRF guards of the clients built on it apart by their objects, as
+  the cache does: a Python method by its object and its function, anything else by itself, never by an `__eq__` of its
+  own. A resolver (or, new in this release, a check) that compared equal to another client's, as a value object whose
+  `__eq__` leaves out what decides may, let both clients share the transport, which vets every request with the guard
+  bound last: the first client was judged by the second one's. The second client now raises the `ValueError` for a
+  client with another guard. Give each client its own transport, or the same check and resolver objects.
 
 ## [0.12.1] - 2026-11-16
 

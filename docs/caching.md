@@ -91,7 +91,8 @@ credential changes on every request implements `credential_identity()` too, and 
 auth is. Labels can be neither reversed nor compared across processes, so credential-partitioned entries in a
 persistent storage are not found again after a restart; they expire by their TTL. That holds for a client-wide header
 that is no credential too (`Accept-Language`, say): only a request with no credential and no client-wide header is
-unpartitioned, and found again after a restart.
+unpartitioned, and found again after a restart. Processes forked from one that had imported headgate share its key,
+though, so they find each other's entries of one credential.
 
 A `CachedTokenAuth` partitions by the long-lived credential, not the short-lived token, so a refresh keeps its entries.
 By default each instance is its own identity; override `credential_identity()` to return the credential's secret

@@ -117,7 +117,8 @@ name, so TLS still sends it as SNI and verifies the certificate against it, and 
   and curl is handed the vetted addresses, so it never looks the name up itself. curl keeps one DNS cache and one
   connection pool for all its requests, so a curl transport serves one guard: building a second client on the same
   transport instance with a different `SecurityOptions` guard, or without the guard, raises `ValueError`. Clients with
-  the same guard may share it: closing one leaves it open for the others, and its curl session closes with the last
+  the same guard, given the same check and resolver objects (a Python method counts as its object and its function),
+  may share it: closing one leaves it open for the others, and its curl session closes with the last
   client built on it, or when `transport.aclose()` is called; a client built on it after that raises `ValueError`,
   since it could send nothing, so build a new transport for it. A `CurlOpt.PROXY`, `PRE_PROXY`, `RESOLVE`,
   `CONNECT_TO`, `UNIX_SOCKET_PATH` or `ABSTRACT_UNIX_SOCKET` in its `curl_options` chooses the address itself, and a

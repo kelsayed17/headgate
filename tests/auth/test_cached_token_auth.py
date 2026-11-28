@@ -14,6 +14,7 @@ import asyncio
 import copy
 import math
 import pickle
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, cast, override
 
@@ -40,6 +41,11 @@ _MINT_AND_RE_MINT = 2
 _PAST_THE_FRESH_WINDOW_S = FRESH_TOKEN_S + 1
 
 
+#: Guards each counting auth's count: clients on two threads' loops mint at once, and an increment two threads make
+#: together can lose one, on a free-threaded build above all. A lock of the module's, so the auth still pickles.
+_COUNT = threading.Lock()
+
+
 class _CountingAuth(CachedTokenAuth):
     """Mint ``tok-1``, ``tok-2``, ... and count exchanges, with no network."""
 
@@ -55,8 +61,10 @@ class _CountingAuth(CachedTokenAuth):
         if self._delay:
             # Widen the window in which concurrent callers pile up, so a missing lock shows as extra exchanges.
             await asyncio.sleep(self._delay)
-        self.mints += 1
-        yield Minted(f"tok-{self.mints}", self._lifetime)
+        with _COUNT:
+            self.mints += 1
+            number = self.mints
+        yield Minted(f"tok-{number}", self._lifetime)
 
 
 @pytest.fixture

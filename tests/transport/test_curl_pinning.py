@@ -15,6 +15,7 @@ import asyncio
 import copy
 import socket
 import types
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx2
@@ -26,6 +27,7 @@ from headgate._curl import guard_binding
 from headgate._options import CallPolicy
 from headgate.curl import AsyncCurlTransport
 from headgate.errors import ForbiddenDestinationError
+from headgate.security import forbidden_reason
 from headgate.security._addresses import AddressGuard
 from tests.security._servers import CERTS, serving
 from tests.support.responses import RESPONSE
@@ -249,6 +251,26 @@ async def _resolve_otherwise(_host: str, _port: int) -> Sequence[str]:
 _GUARDED: Final = SecurityOptions(block_private_hosts=True)
 
 
+@dataclass(frozen=True)
+class _Named:
+    """A check that compares by its name alone, as a value object may, though *lax* decides what it admits."""
+
+    name: str
+    lax: bool = field(compare=False)
+
+    def __call__(self, address: str) -> str | None:
+        """Admit every address when lax, else judge it as the default check does."""
+        return None if self.lax else forbidden_reason(address)
+
+
+class _Tenant:
+    """A tenant whose resolver is a method of it, read anew for each client."""
+
+    async def resolve(self, _host: str, _port: int) -> Sequence[str]:
+        """Answer every name with a public address."""
+        return ("93.184.216.34",)
+
+
 def _admit_all(_address: str) -> str | None:
     """Admit every address."""
     return None
@@ -265,6 +287,11 @@ def _admit_all(_address: str) -> str | None:
             id="another-resolver",
         ),
         pytest.param(_GUARDED, SecurityOptions(block_private_hosts=True, check=_admit_all), id="another-check"),
+        pytest.param(
+            SecurityOptions(block_private_hosts=True, check=_Named("allow-list", lax=False)),
+            SecurityOptions(block_private_hosts=True, check=_Named("allow-list", lax=True)),
+            id="a-check-that-only-compares-equal",
+        ),
     ],
 )
 async def test_a_transport_serving_one_guard_refuses_a_client_with_another(
@@ -327,6 +354,14 @@ async def test_clients_with_the_same_guard_may_share_a_transport(security: Secur
     """Accept a second client whose guard is the one the transport already serves."""
     transport = AsyncCurlTransport(impersonate="chrome")
     async with _client(transport, security), _client(transport, security):
+        pass
+
+
+async def test_clients_given_one_objects_method_may_share_a_transport() -> None:
+    """Accept a second client given the same object's method: each read builds a method of one object and function."""
+    transport, tenant = AsyncCurlTransport(impersonate="chrome"), _Tenant()
+    first = _client(transport, SecurityOptions(block_private_hosts=True, resolver=tenant.resolve))
+    async with first, _client(transport, SecurityOptions(block_private_hosts=True, resolver=tenant.resolve)):
         pass
 
 

@@ -20,7 +20,8 @@ below hishel for the network:
   cookie, an ``api_key`` in the URL), and of the value of every header the client sets on all its requests
   (``HttpOptions.headers``, where a static key is often configured) or a view sets on all of its
   (``with_options(headers=...)``, often one tenant's key). Two requests with different credentials therefore
-  never share an entry, and the label can be neither reversed nor compared with another process's. A request with no
+  never share an entry, and the label can be neither reversed nor compared with another process's (but one forked
+  after the import, which shares the key and so finds the entries of one credential). A request with no
   credential at all gets no label, so anonymous entries are the same namespace
   :attr:`Partition.SHARED <headgate.cache.Partition.SHARED>` uses.
 * **A secret-named parameter still names a resource.** Under either partition, a dropped query parameter the auth did
@@ -37,18 +38,17 @@ request, before the auth runs, which of its declared names the call set. A heade
 client nor the call's view sets on all its requests (one call's ``X-Api-Key``) labels nothing: only a response's
 ``Vary`` tells such requests apart.
 
-The key is per process, so credential-partitioned entries in a persistent storage are not found again after a restart,
-nor is an entry whose response varies on a request header (``Vary``); they expire by their TTL like any other.
+The key is drawn when headgate is imported, so credential-partitioned entries in a persistent storage are not found
+again after a restart, nor is an entry whose response varies on a request header (``Vary``); they expire by their TTL
+like any other. Processes forked after the import share the key, and so find each other's entries of one credential.
 """
 
 import functools
 import hashlib
 import hmac
-import itertools
 import secrets
 import sys
 import threading
-import types
 import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, override
@@ -58,6 +58,7 @@ import httpx2
 from headgate._core import EXPLICIT_HEADERS, CredentialCarrier, CredentialStamper, ExplicitHeaders
 from headgate._url import is_secret_param
 from headgate.cache._policy import Partition
+from headgate.security._addresses import deciders
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable
@@ -77,8 +78,8 @@ __all__ = [
 #: Headers that carry a credential whatever set them; never stored. Lower case.
 ALWAYS_SECRET_HEADERS: Final = frozenset({"authorization", "proxy-authorization", "cookie"})
 
-#: The key of partition labels and header digests: random per process, so neither is reversible nor comparable across
-#: processes.
+#: The key of partition labels and header digests, random: neither is reversible, nor comparable with another process's,
+#: except one forked from this process after the import, which shares the key and so the labels of one credential.
 _PARTITION_KEY: Final = secrets.token_bytes(32)
 
 #: The fragment prefix that marks a partition label in the URL hishel stores.
@@ -293,19 +294,6 @@ class _GuardEntry:
 _GUARD_LABELS: Final[dict[_GuardKey, _GuardEntry]] = {}
 #: Reentrant: a collection run while the table is locked may collect a guard's object, whose entry then goes.
 _GUARD_LABELS_LOCK: Final = threading.RLock()
-#: Where the next label is drawn from: a count, so a label is never handed out twice, even after its entry went.
-_GUARD_SERIAL: Final = itertools.count()
-
-
-def _deciders(part: object) -> tuple[object, ...]:
-    """Return what decides *part*, a check or a resolver: a Python method's object and function, else *part* itself.
-
-    Each read of ``tenant.resolve`` builds a new method, equal to the last: its object and its function are what stay.
-    """
-    # Its exact type, not isinstance: a proxy that forwards __class__ is no method of what it wraps.
-    if type(part) is types.MethodType:
-        return (part.__self__, part.__func__)
-    return (part,)
 
 
 def _is_immortal(value: object) -> bool:
@@ -316,23 +304,25 @@ def _is_immortal(value: object) -> bool:
 def _guard_label(guard: Guard) -> bytes:
     """Return the label of *guard*'s entries: one per guard, so two guards that differ never share one.
 
-    Labels are per process, as the partition key is. A guard is told by the identities of the objects that decide it,
+    Labels are drawn at random, so no two guards ever share one, in one process or across processes that share a
+    storage (workers forked from one that imported headgate, say). A guard is told by the identities of the objects
+    that decide it,
     not by equality: a check or a resolver need not be hashable, and two that compare equal may still decide
     differently. A Python method counts as its object and its function, so ``tenant.resolve`` read for each client is
     one resolver; separate objects, however equal, are separate guards. An entry is taken only while each of its weak
     references still reaches the object it was made for, so an object built later where one was collected never
     inherits its label, whether or not the entry went: a weak reference's callback may never run, at the
-    interpreter's exit, say. A guard with an object that takes no weak reference (a slotted one, or the object of a
-    method) draws a label of its own, shared with no client.
+    interpreter's exit, say. A guard with an object that takes no weak reference (a slotted one, or a method of one)
+    draws a label of its own, shared with no client.
     """
-    objects = [_deciders(part) for part in guard]
+    objects = [deciders(part) for part in guard]
     key = tuple(tuple(map(id, group)) for group in objects)
     flat = [value for group in objects for value in group]
     with _GUARD_LABELS_LOCK:
         entry = _GUARD_LABELS.get(key)
         if entry is not None and _still_reaches(entry, flat):
             return entry.label
-        label = str(next(_GUARD_SERIAL)).encode()
+        label = secrets.token_bytes(16)
         forget = functools.partial(_forget_guard, key)
         try:
             refs = tuple(None if _is_immortal(value) else weakref.ref(value, forget) for value in flat)

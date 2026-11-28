@@ -16,6 +16,7 @@ import asyncio
 import dataclasses
 import gc
 import math
+import os
 import sys
 import weakref
 from dataclasses import dataclass
@@ -545,6 +546,43 @@ def test_a_guards_object_collected_while_the_interpreter_exits_leaves_its_entry(
     finally:
         monkeypatch.undo()
         _GUARD_LABELS.pop(key, None)
+
+
+#: A process that builds a guard after it forks, and prints whether its child drew a label of its own for another one.
+_FORKED_LABELS: Final = """
+import os
+from headgate.cache._credentials import _guard_label
+
+
+class Check:
+    def __call__(self, address):
+        return None
+
+
+read, write = os.pipe()
+if (child := os.fork()) == 0:
+    os.write(write, _guard_label((Check(), None, True)))
+    os._exit(0)
+os.waitpid(child, 0)
+print(os.read(read, 64) != _guard_label((Check(), None, True)))
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="only a platform with fork() forks a process")
+async def test_a_forked_process_never_draws_a_label_its_parent_draws() -> None:
+    """Draw each guard's label at random, so a process forked from another draws labels of its own.
+
+    Labels were counted from 0 in each process, so the first guard built in each worker forked after the import (by a
+    server that preloads its app) drew the label of every sibling's first, whatever its check: a strict worker's
+    client was served, from a storage they shared, what a laxer worker's had fetched.
+    """
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", _FORKED_LABELS, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    stdout, stderr = await process.communicate()
+
+    assert process.returncode == 0, stderr.decode()
+    assert stdout.decode().strip() == "True"
 
 
 class _Rebinding:

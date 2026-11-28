@@ -503,8 +503,8 @@ def check_base_url(base_url: str) -> None:
 
 #: Whatever follows a URL's scheme, host and port and the ``/``, ``?`` or ``#`` after them (group 1, kept): an origin
 #: has none, and a path may hold a token (``/bot<token>/``), which a refusal does not show. A ``//`` is the authority's
-#: only after a ``:`` (``https://``, `` https://`` with a space, ``"https://`` with a quote), and the scheme and it are
-#: matched atomically, so a URL with nothing after its host is left whole, never cut inside its ``//``.
+#: at the start or after a ``:`` (``https://``, `` https://`` with a space, ``"https://`` with a quote), and the scheme
+#: and it are matched atomically, so a URL with nothing after its host is left whole, never cut inside its ``//``.
 _PAST_HOST: Final = re.compile(r"^((?>(?:[^/?#]*:)?(?://)?)[^/?#]*[/?#]).+", re.DOTALL)
 
 
