@@ -468,11 +468,16 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
     attempt.
     """
     headers, query, framing = before
-    if framing != (now := tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)):
-        changed = [name for name, was, is_ in zip(_FRAMING_ORDER, framing, now, strict=True) if was != is_]
+    now = tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)
+    changed = [name for name, was, is_ in zip(_FRAMING_ORDER, framing, now, strict=True) if was != is_]
+    # A body the hook rewrote (a fresh nonce in a form) carries its new length; beside a chunked body, HTTP forbids it.
+    if changed == ["content-length"] and "transfer-encoding" not in request.headers:
+        changed = []
+    if changed:
         msg = (
-            f"{type(auth).__name__}.{hook} set {', '.join(changed)}, which frames the request: httpx2 sets it, so a "
-            "hook leaves it alone (a Host of its own would send the credential to another name on the same address)"
+            f"{type(auth).__name__}.{hook} changed {', '.join(changed)}, which frames the request: httpx2 sets it, so "
+            "a hook leaves it alone, but for the Content-Length of a body it rewrites (a Host of its own would send "
+            "the credential to another name on the same address)"
         )
         raise TypeError(msg)
     # A header that is never a credential is one a hook may set without declaring it.
@@ -514,21 +519,36 @@ def _carries(auth: Auth, request: httpx2.Request) -> bool:
     )
 
 
-def refuse_jar_cookie(auth: Auth | None, *, cookies: bool) -> None:
-    """Refuse an *auth* that declares ``Cookie`` beside a cookie jar (``HttpOptions(cookies=True)``).
+def _takes_a_carried_credential_for_the_callers(auth: Auth) -> bool:
+    """Return whether *auth* leaves alone a request already carrying a header it declares, as its caller's own.
 
-    The jar sets ``Cookie`` on a request before the auth runs, so once a response set a cookie (a load balancer's, say),
-    every request carried one as the caller's own credential, and the auth never sent its own: no mint, no signature,
-    and a 401 was not sent again.
+    A static auth sets its headers by default, and a ``SigningAuth`` or a ``CachedTokenAuth`` whose ``skips`` is
+    headgate's skips such a request; one that overrides ``skips``, or a flow of its own, decides for itself.
+    """
+    if isinstance(auth, StaticHeaderAuth):
+        return True
+    skips = getattr(type(auth), "skips", None)
+    return any(derives_from(auth, base) and skips is base.skips for base in (SigningAuth, CachedTokenAuth))
+
+
+def refuse_jar_cookie(auth: Auth | None, *, cookies: bool) -> None:
+    """Refuse an *auth* that declares ``Cookie`` beside a cookie jar (``HttpOptions(cookies=True)``) and takes it.
+
+    The jar sets ``Cookie`` on a request before the auth runs, so once a response set a cookie (a load balancer's,
+    say), every request carried one, which headgate's auths take for the caller's own credential, and the auth never
+    sent its own: no mint, no signature, and a 401 was not sent again. An auth that decides for itself what a carried
+    cookie is (a ``skips`` of its own, or a flow of its own) is taken.
 
     :raises ValueError: naming the auth's class and what to write instead.
     """
-    if auth is not None and cookies and "cookie" in {name.lower() for name in auth.credential_headers}:
+    declares = auth is not None and "cookie" in {name.lower() for name in auth.credential_headers}
+    if cookies and declares and _takes_a_carried_credential_for_the_callers(auth):
         kind = type(auth).__name__
         msg = (
             f"{kind} declares Cookie, which HttpOptions(cookies=True)'s jar sets on requests before {kind} runs: a "
             f"request with a stored cookie would carry it as the caller's own, so {kind} would never send its own; "
-            "keep cookies=False for an auth that stamps a cookie"
+            "keep cookies=False for an auth that stamps a cookie, or, in a SigningAuth or a CachedTokenAuth, override "
+            "skips to tell the jar's cookie from the caller's"
         )
         raise ValueError(msg)
 

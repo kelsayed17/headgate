@@ -188,20 +188,20 @@ class _Framing(SigningAuth):
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("Host", "tenant-b.cdn.example"), ("Content-Length", "0"), ("Transfer-Encoding", "chunked")],
-    ids=["host", "content-length", "transfer-encoding"],
+    [("Host", "tenant-b.cdn.example"), ("Connection", "close"), ("Transfer-Encoding", "chunked")],
+    ids=["host", "connection", "transfer-encoding"],
 )
 async def test_a_hook_that_sets_a_header_that_frames_the_request_is_refused(name: str, value: str) -> None:
     """Refuse a ``sign`` that sets or changes one, before anything is sent: httpx2 frames the request.
 
     A ``Host`` of its own sent the signature to another name on the vetted address, and a ``Transfer-Encoding`` beside
-    the ``Content-Length`` sent a request with both, which HTTP forbids.
+    a ``Content-Length`` sent a request with both, which HTTP forbids.
     """
     sent: list[httpx2.Request] = []
     transport = httpx2.MockTransport(lambda request: sent.append(request) or httpx2.Response(200))
     client = Client(base_url="https://api.example", auth=_Framing(name, value), http=HttpOptions(transport=transport))
     async with client:
-        with pytest.raises(TypeError, match=rf"^_Framing\.sign set {name.lower()}, which frames the request"):
+        with pytest.raises(TypeError, match=rf"^_Framing\.sign changed {name.lower()}, which frames the request"):
             await client.get("x", expect=RESPONSE)
     assert sent == []
 
@@ -238,3 +238,73 @@ def test_an_auth_that_stamps_a_cookie_is_refused_beside_a_cookie_jar() -> None:
             auth=StaticHeaderAuth({"Cookie": "session=s3cret"}),
             http=HttpOptions(cookies=True),
         )
+
+
+class _NonceInBody(SigningAuth):
+    """A signer that puts a fresh nonce in the form body on every attempt, and the body's new length with it."""
+
+    credential_headers: ClassVar = frozenset({"api-sign"})
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        body = b"nonce=1700000000001&" + request.content
+        request.stream = httpx2.ByteStream(body)
+        request.headers["Content-Length"] = str(len(body))
+        request.headers["API-Sign"] = "sig"
+
+
+async def test_a_signer_that_rewrites_its_body_sets_the_bodys_length() -> None:
+    """Take a ``sign`` that rewrites the body, as an exchange's nonce in a form does: its new length follows it."""
+    sent: list[tuple[bytes, str]] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append((request.read(), request.headers["Content-Length"]))
+        return httpx2.Response(200)
+
+    fake = FakeTransport().reply("POST", "/orders", answer)
+    client = Client(base_url="https://api.example", auth=_NonceInBody(), http=HttpOptions(transport=fake))
+    async with client:
+        await client.post("orders", body=Raw(b"asset=XBT"), expect=RESPONSE)
+
+    assert sent == [(b"nonce=1700000000001&asset=XBT", "29")]
+
+
+class _SessionCookie(CachedTokenAuth):
+    """A session in a cookie, merged into the jar's: its own skips tells the jar's cookie from the caller's."""
+
+    credential_headers: ClassVar = frozenset({"cookie"})
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        yield Minted("s1", 3600.0)
+
+    @override
+    def skips(self, request: httpx2.Request) -> bool:
+        return False
+
+    @override
+    def attach(self, request: httpx2.Request, token: str) -> None:
+        jar = [part for part in request.headers.get("Cookie", "").split("; ") if part]
+        request.headers["Cookie"] = "; ".join([*jar, f"session={token}"])
+
+
+def test_an_auth_that_tells_the_jars_cookie_apart_is_taken_beside_a_jar() -> None:
+    """Take an auth declaring ``Cookie`` beside a jar when its own ``skips`` decides what a carried cookie is."""
+    Client(base_url="https://api.example", auth=_SessionCookie(), http=HttpOptions(cookies=True))
+
+
+async def test_a_client_wide_host_names_another_origin_its_own_way() -> None:
+    """Rename a client-wide ``Host`` on a call to another origin: it names ``base_url``'s, never the other's.
+
+    The guard kept it there once it stopped withholding the headers that frame a request, so the call reached the
+    other origin's address under the client's name.
+    """
+    fake = FakeTransport().reply("GET", "/x", 200).reply("GET", "https://files.example/x", 200)
+    client = Client(base_url="https://api.example", http=HttpOptions(transport=fake, headers={"Host": "api.internal"}))
+    async with client:
+        await client.get("x", expect=RESPONSE)
+        await client.get("https://files.example/x", expect=RESPONSE)
+
+    (own,) = fake.calls_to("GET", "https://api.example/x")
+    (other,) = fake.calls_to("GET", "https://files.example/x")
+    assert (own.headers["Host"], other.headers["Host"]) == ("api.internal", "files.example")

@@ -105,7 +105,15 @@ class CredentialGuard:
     module docstring).
     """
 
-    __slots__ = ("_cookie_jar", "_headers", "_middleware_headers", "_middleware_params", "_params", "_trusted")
+    __slots__ = (
+        "_cookie_jar",
+        "_headers",
+        "_middleware_headers",
+        "_middleware_params",
+        "_params",
+        "_sets_host",
+        "_trusted",
+    )
 
     def __init__(
         self,
@@ -118,8 +126,9 @@ class CredentialGuard:
     ) -> None:
         """Trust *base_url*'s origin and *http*'s ``trusted_origins``; withhold what *auth*, *http*, *middleware* carry.
 
-        *http*'s are each header in its ``headers`` but ``User-Agent``, ``Content-Type`` and the content negotiation
-        headers, and *middleware*'s what each declares. *cookie_jar* is the jar the client keeps, if any, whose
+        *http*'s are each header in its ``headers`` but ``User-Agent``, ``Content-Type``, the content negotiation
+        headers and the ones that frame a request (a ``Host`` set for ``base_url`` is renamed for the hop's origin),
+        and *middleware*'s what each declares. *cookie_jar* is the jar the client keeps, if any, whose
         cookies for the hop's origin replace a withheld ``Cookie``. The query parameters *auth* and *middleware*
         declare are registered as secret, so every URL headgate shows, httpx2's own log line included, redacts them.
 
@@ -138,6 +147,8 @@ class CredentialGuard:
             headers.update(name.lower() for name in auth.credential_headers)
             params = auth.credential_params
         self._headers = frozenset(headers)
+        # A client-wide Host names base_url's origin, or a trusted one, never another the client is sent to.
+        self._sets_host = "host" in {name.lower() for name in http.headers}
         self._params = params
         self._cookie_jar = cookie_jar
         self._middleware_headers = frozenset(name.lower() for item in middleware for name in item.credential_headers)
@@ -176,8 +187,11 @@ class CredentialGuard:
         if not self.trusts(request):
             _remove(request, self._headers, self._params)
             explicit = request.extensions.get(EXPLICIT_HEADERS)
-            if isinstance(explicit, ExplicitHeaders):
-                _remove(request, explicit.withheld_at(origin) - UNDECLARABLE, frozenset())
+            withheld = explicit.withheld_at(origin) if isinstance(explicit, ExplicitHeaders) else frozenset[str]()
+            _remove(request, withheld - UNDECLARABLE, frozenset())
+            if self._sets_host or "host" in withheld:
+                # A Host set for another origin names this one, as httpx2 renames it on a redirect.
+                request.headers["Host"] = request.url.netloc.decode("ascii")
             if self._cookie_jar is not None:
                 httpx2.Cookies(self._cookie_jar).set_cookie_header(request)
 

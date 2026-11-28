@@ -99,12 +99,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
   a body), so a `SigningAuth` declaring one (a SigV4 signer's `host`) took each such request for one its caller had
   signed, and signed none. A hook may set the first five without declaring them; one that sets or changes a header
   that frames the request raises `TypeError` before anything is sent (a `Host` of its own sent the credential to
-  another name on the vetted address). A fixed value goes in `HttpOptions(headers=...)` or a call's `headers=`, and a
+  another name on the vetted address), but for the `Content-Length` of a body it rewrites (a fresh nonce in a form)
+  on a request that is not chunked. A fixed value goes in `HttpOptions(headers=...)` or a call's `headers=`, and a
   `User-Agent` in `HttpOptions(user_agent=...)`.
 - An auth that declares `Cookie` raises `ValueError` beside `HttpOptions(cookies=True)`, where the client is built:
   the jar set the cookie on a request before the auth ran, so once a response set one (a load balancer's, say), every
   request carried it as the caller's own credential, and the auth sent none of its own; a 401 was not sent again.
-  Keep `cookies=False` for an auth that stamps a cookie.
+  Keep `cookies=False` for an auth that stamps a cookie, or, in a `SigningAuth` or a `CachedTokenAuth`, override
+  `skips` to tell the jar's cookie from the caller's: such an auth, and one with a flow of its own, is taken.
 - `Client(auth=)` takes a `headgate.Auth`. A plain `httpx2.Auth`, `httpx2.BasicAuth` and `httpx2.DigestAuth` included,
   raises `TypeError` when the client is built, since it declares nothing the guard could withhold from another origin:
   subclass `headgate.Auth` and declare what it stamps, or write `StaticHeaderAuth({"Authorization": ...})` for a fixed
@@ -860,7 +862,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - The credential guard sends the headers that frame a request (`Host`, `Connection`, `Content-Length`,
   `Transfer-Encoding`) to an origin it does not trust, as it sends `User-Agent` and the `Accept` headers: a call that
   set one (a `Content-Length` for a streamed `Raw` body) and was redirected to another origin had it withheld, so
-  over HTTP/2 its body went out empty, and over HTTP/1.1 h11 raised its own error, unwrapped. Nothing to write
+  over HTTP/2 its body went out empty, and over HTTP/1.1 h11 raised its own error, unwrapped; and a `Host` in
+  `HttpOptions(headers=)` or a call's `headers=` made every redirect to another origin fail. A `Host` set for one
+  origin is renamed for the other one a hop reaches, as httpx2 renames it on a redirect. Nothing to write
   differently.
 - `HttpOptions(proxy=)` refuses a URL that names no host, with `ValueError` where it is built:
   `"http:user:pw@proxy.example:8080"`, missing its `//`, or `"socks5://:1080"` was taken, and each call then failed

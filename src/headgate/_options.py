@@ -694,6 +694,8 @@ class HttpOptions:
       python/<v>"``); without one, headgate's alone. A ``User-Agent`` in ``headers`` replaces the whole header, so the
       two together raise ``ValueError``.
     * ``cookies``: ``True`` keeps httpx2's cookie jar; by default no cookie a response sets is stored or sent back.
+      ``Client()`` raises ``ValueError`` for an auth that stamps a cookie beside the jar, which sets one first, unless
+      its own ``skips`` tells them apart.
     * ``request_id_headers``: the response headers a ``ClientError``'s ``request_id`` is read from, in order, first
       match wins; held as a ``tuple``, lower-cased.
 

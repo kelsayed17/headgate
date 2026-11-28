@@ -124,7 +124,7 @@ How requests are sent and responses read.
 | `limits` | 10 connections, 5 kept alive | the default transport's pool |
 | `proxy` | `None` | an `http`, `https` or `socks5` proxy URL for the default transport |
 | `user_agent` | `None` | your product token, sent before headgate's |
-| `cookies` | `False` | `True` keeps httpx2's cookie jar; by default no cookie is stored or sent back |
+| `cookies` | `False` | `True` keeps httpx2's cookie jar; by default no cookie is stored or sent back. `Client()` raises `ValueError` for an auth that stamps a cookie beside the jar, which sets one first, unless its own `skips` tells them apart |
 | `request_id_headers` | `x-request-id`, `request-id`, `x-amzn-requestid`, `x-ms-request-id`, `cf-ray` | where `request_id` is read from |
 
 `SecurityOptions`, passed as `HttpOptions(security=SecurityOptions(...))`, groups the settings that decide where
