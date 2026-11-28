@@ -548,11 +548,14 @@ def test_a_guards_object_collected_while_the_interpreter_exits_leaves_its_entry(
         _GUARD_LABELS.pop(key, None)
 
 
-#: A process that forks, then prints whether its child drew a label of its own for a guard of its own, and the
-#: default guard's label of the parent's.
+#: A process that forks, then prints whether its child drew a label of its own for a guard of its own, and stored the
+#: default guard's entries under the parent's label (a digest under the partition key they share).
 _FORKED_LABELS: Final = r"""
 import os
-from headgate.cache._credentials import _guard_label
+
+import httpx2
+
+from headgate.cache._credentials import CredentialScope, _guard_label
 from headgate.security import forbidden_reason
 
 
@@ -562,7 +565,8 @@ class Check:
 
 
 def labels():
-    return _guard_label((Check(), None, True)).hex().encode(), _guard_label((forbidden_reason, None, True))
+    stored, _ = CredentialScope(guard=(forbidden_reason, None, True)).view(httpx2.Request("GET", "https://x/series"))
+    return _guard_label((Check(), None, True)).hex().encode(), stored.fragment.encode()
 
 
 read, write = os.pipe()
@@ -596,6 +600,34 @@ async def test_a_forked_process_draws_labels_of_its_own_but_the_default_guards()
 
     assert process.returncode == 0, stderr.decode()
     assert stdout.decode().split() == ["True", "True"]
+
+
+#: A process that prints how the cache's view of a request sending no ``Accept`` stores that header.
+_ACCEPTLESS_VIEW: Final = r"""
+import httpx2
+from headgate.cache._credentials import CredentialScope
+
+print(CredentialScope().view(httpx2.Request("GET", "https://x/series"))[1].get("accept"))
+"""
+
+
+async def test_a_request_sending_no_accept_matches_no_entry_another_process_stored() -> None:
+    """Store a request's missing ``Accept`` as a digest under this process's key, as a sent one is.
+
+    Every lookup compares ``Accept``, and two requests that sent none compared equal in any two processes, so a
+    request whose ``Accept`` a middleware dropped was served, after a restart, what another process had stored.
+    """
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", _ACCEPTLESS_VIEW, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    async with asyncio.timeout(60):
+        stdout, stderr = await process.communicate()
+    mine = CredentialScope().view(httpx2.Request("GET", "https://x/series"))[1].get("accept")
+
+    assert process.returncode == 0, stderr.decode()
+    assert mine is not None
+    assert mine == CredentialScope().view(httpx2.Request("GET", "https://x/other"))[1].get("accept")
+    assert stdout.decode().strip() != mine
 
 
 def test_the_default_guard_has_one_label_for_each_pinning() -> None:

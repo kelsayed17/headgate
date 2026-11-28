@@ -58,7 +58,8 @@ class Partition(enum.StrEnum):
     """
 
     SHARED = "shared"
-    """To every client on the storage, whatever its credential: for public data only.
+    """To every client on the storage in this process, or in one forked from it, whatever its credential: for public
+    data only.
 
     Credentials are still never stored: what the auth and middleware declare is dropped, and every other request header
     is stored as a keyed digest, so a header nothing declares is not stored either. A query parameter with a secret

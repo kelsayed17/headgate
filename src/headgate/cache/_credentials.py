@@ -41,8 +41,9 @@ client nor the call's view sets on all its requests (one call's ``X-Api-Key``) l
 The key is drawn when headgate is imported, and every header a stored request keeps is a digest under it, ``Accept``
 included, which every lookup compares: no entry in a persistent storage is found again after a restart, and each expires
 by its TTL. Processes forked after the import share the key, and so find each other's entries: of a credential told by
-its value (a static key's) whenever their clients were built, and of an auth that is its own identity (a
-``CachedTokenAuth``'s or a ``SigningAuth``'s by default) only when a client was built on it before the fork.
+its value (a static key's) whenever their clients were built, unguarded or with the default guard; and of an auth that
+is its own identity (a ``CachedTokenAuth``'s or a ``SigningAuth``'s by default) only when that identity was drawn
+before the fork, which a client with a cache built on it does (and, for a ``CachedTokenAuth``, any use of it).
 """
 
 import functools
@@ -206,19 +207,8 @@ class CredentialScope:
 
     def view(self, request: httpx2.Request) -> tuple[httpx2.URL, httpx2.Headers]:
         """Return the URL and headers hishel gets for *request*: no credential, and its partition label if any."""
-        credentials: list[bytes] = []
-        kept_headers: list[tuple[bytes, bytes]] = []
         caller = request.extensions.get(CALLER_CREDENTIALS, _NOTHING_SET)
-        explicit = request.extensions.get(EXPLICIT_HEADERS)
-        view_headers = explicit.view if isinstance(explicit, ExplicitHeaders) else frozenset[str]()
-        for raw_name, raw_value in request.headers.raw:
-            name = raw_name.decode("latin-1").lower()
-            if name not in self._dropped_headers:
-                kept_headers.append((raw_name, _digest(b"value", name.encode("latin-1"), raw_value).encode()))
-                if name in self._client_headers or name in view_headers:
-                    credentials.extend((b"client", name.encode("latin-1"), raw_value))
-            elif name not in self._represented_headers or name in caller.headers:
-                credentials.extend((b"header", name.encode("latin-1"), raw_value))
+        kept_headers, credentials = self._view_headers(request, caller)
         url = request.url
         params = url.params.multi_items()
         kept_params: list[tuple[str, str]] = []
@@ -234,6 +224,27 @@ class CredentialScope:
         if len(kept_params) != len(params):
             stored = stored.copy_with(params=httpx2.QueryParams(tuple(kept_params)))
         return stored, httpx2.Headers(kept_headers)
+
+    def _view_headers(
+        self, request: httpx2.Request, caller: CallerCredentials
+    ) -> tuple[list[tuple[bytes, bytes]], list[bytes]]:
+        """Return *request*'s headers as hishel stores them, each a digest, and the credentials its label is made of."""
+        credentials: list[bytes] = []
+        kept_headers: list[tuple[bytes, bytes]] = []
+        explicit = request.extensions.get(EXPLICIT_HEADERS)
+        view_headers = explicit.view if isinstance(explicit, ExplicitHeaders) else frozenset[str]()
+        for raw_name, raw_value in request.headers.raw:
+            name = raw_name.decode("latin-1").lower()
+            if name not in self._dropped_headers:
+                kept_headers.append((raw_name, _digest(b"value", name.encode("latin-1"), raw_value).encode()))
+                if name in self._client_headers or name in view_headers:
+                    credentials.extend((b"client", name.encode("latin-1"), raw_value))
+            elif name not in self._represented_headers or name in caller.headers:
+                credentials.extend((b"header", name.encode("latin-1"), raw_value))
+        if "accept" not in request.headers:
+            # Every lookup compares Accept: none sent is a digest too, so it matches no entry another process stored.
+            kept_headers.append((b"accept", _digest(b"absent", b"accept").encode()))
+        return kept_headers, credentials
 
     def _label(self, credentials: list[bytes], secret_params: list[bytes]) -> str | None:
         """Return the fragment naming the request's partition, or ``None`` for a request with nothing to keep apart.

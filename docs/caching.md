@@ -92,16 +92,18 @@ auth is. Labels can be neither reversed nor compared across processes, and every
 digest under the same per-process key, `Accept` included, which every lookup compares, so no entry in a persistent
 storage is found again after a restart: each expires by its TTL. Processes forked from one that had imported headgate
 share its key, though, so they find each other's entries: of a credential told by its value (a static key) whenever
-their clients were built, and of an auth that is its own identity (a `CachedTokenAuth` or a `SigningAuth`, by default)
-only when a client was built on it before the fork.
+their clients were built, unguarded or with the default guard; and of an auth that is its own identity (a
+`CachedTokenAuth` or a `SigningAuth`, by default) only when that identity was drawn before the fork, which a client
+with a cache built on it does (and, for a `CachedTokenAuth`, any use of it, `seed()` included).
 
 A `CachedTokenAuth` partitions by the long-lived credential, not the short-lived token, so a refresh keeps its entries.
 By default each instance is its own identity; override `credential_identity()` to return the credential's secret
 material (it is hashed, never stored) so two instances holding it share entries. See [auth](auth.md#cachedtokenauth).
 
 `HttpCache(partition=Partition.SHARED)` is the opt-in for public data: every client on the storage sees every entry,
-whatever its credential. One thing still keeps entries apart there: a query parameter with a well-known secret name that
-the auth does not declare, by its value, since `/config?key=theme` and `?key=locale` are different resources.
+whatever its credential, in this process or one forked from it (no entry is found by another process, see below). One
+thing still keeps entries apart there: a query parameter with a well-known secret name that the auth does not declare,
+by its value, since `/config?key=theme` and `?key=locale` are different resources.
 
 Under either partition, a client that refuses private hosts (`SecurityOptions(block_private_hosts=True)`) has entries
 of its own, so it is never served what a client allowed private hosts fetched from an internal address on the same
@@ -112,9 +114,9 @@ object and its function, so `resolver=dns.resolve` given to two clients is one r
 objects (two `functools.partial` built alike, or a C extension's method read twice) keep apart, so build each once and
 pass that object to every client. A check or a resolver that takes no weak reference (a slotted object, or a method
 of one) gets entries of its own, shared with no other client. The default guard (the default check and resolver) has
-one label, so processes forked from one that had imported headgate share its entries whenever their clients were
-built; any other guard's label is drawn at random where its first client is built, so they share its entries only when
-that was before the fork. Processes started apart share no entry.
+one label for each pinning, so processes forked from one that had imported headgate share its entries whenever their
+clients were built; any other guard's label is drawn at random where its first client is built, so they share its
+entries only when that was before the fork. Processes started apart share no entry.
 
 ## Credentials are never stored
 

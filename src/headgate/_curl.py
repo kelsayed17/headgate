@@ -59,7 +59,8 @@ The transport behaves like a native httpx2 one wherever the layers above it can 
   response, in ``response.extensions["curl"]["response"]``.
 * ``default_headers=True`` hands the header set to curl's impersonation profile, so httpx2's own defaults
   (``User-Agent: python-httpx2/...``, ``Accept-Encoding``, ...) and the ``User-Agent`` a client sends without
-  ``HttpOptions(user_agent=...)`` are removed from the request when the caller left them untouched.
+  ``HttpOptions(user_agent=...)`` are left out of what curl sends when the caller left them untouched. The request
+  keeps them, as a retry that sends it again and a cache that stores it need.
 * A curl error code, raised while sending or while streaming the body, maps onto the httpx2 exception a native
   transport would raise, so the policy layers classify it.
 * Closing a response before its body is read aborts the transfer, even a stalled one. ``curl_cffi``'s own ``aclose``
@@ -494,10 +495,13 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
         # shortcut: the body counts as written before curl connects, so an unkeyed POST that never connected is not
         # retried; stream it to curl once curl_cffi's read-callback errors are tested to reach the caller.
         body = b"".join([chunk async for chunk in cast("httpx2.AsyncByteStream", request.stream)])
+        headers = request.headers
         if self._default_headers:
+            # From a copy: a retry sends this request again, and a cache stores it, each with the headers it was given.
+            headers = request.headers.copy()
             for name, value in _httpx_default_headers():
-                if request.headers.get(name) == value:
-                    del request.headers[name]
+                if headers.get(name) == value:
+                    del headers[name]
         loan = _Loan(fresh=not _replay_safe(request), resolve=resolve)
         token = _LOAN.set(loan)
         try:
@@ -505,7 +509,7 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
                 method=method,
                 url=str(request.url),
                 data=body,
-                headers=request.headers.raw,
+                headers=headers.raw,
                 timeout=_curl_timeout(request.extensions.get("timeout", {})),
                 stream=True,
             )
@@ -631,6 +635,7 @@ def _curl_timeout(timeout: Mapping[str, float | None]) -> tuple[float, float] | 
     return (timeout.get("connect") or 0.0, read)
 
 
+@functools.cache
 @functools.cache
 def _httpx_default_headers() -> tuple[tuple[str, str], ...]:
     """Return the headers httpx2 and headgate add to a request the caller gave none.

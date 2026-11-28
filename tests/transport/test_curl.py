@@ -29,7 +29,7 @@ from hishel import AsyncSqliteStorage
 from hishel.httpx2 import AsyncCacheTransport
 
 import headgate.curl
-from headgate import CallPolicy, Client, HttpOptions, Rate, RetryPolicy, _curl, nothing
+from headgate import CallPolicy, Client, HttpCache, HttpOptions, Rate, RetryPolicy, _curl, nothing
 from headgate._core import CallContext
 from headgate.cache._transport import served_from_cache
 from headgate.curl import AsyncCurlTransport
@@ -521,6 +521,34 @@ async def test_default_headers_drop_headgates_own_user_agent(
     (call,) = session.calls
     sent = {k.lower(): v for k, v in call["headers"]}
     assert (sent[b"user-agent"].decode().partition(" ")[0] if b"user-agent" in sent else None) == kept
+
+
+async def test_default_headers_leave_a_retried_request_as_the_cache_stores_it(sessions: list[_Session]) -> None:
+    """Serve the second of two identical GETs from the cache, though the first was retried over curl's profile.
+
+    httpx2's defaults, which the profile replaces, were deleted from the request itself, so its retry, the same
+    request, reached the cache without the ``Accept`` it had, and its answer was stored where the next call, which
+    sends it, never looked.
+    """
+    transport, session = _transport(sessions, default_headers=True)
+    busy = iter([_CurlResponse(status=503)])
+    session.respond = lambda: next(busy, None) or _CurlResponse()
+    connection = await anysqlite.connect(":memory:")
+    cache = HttpCache(storage=AsyncSqliteStorage(connection=connection), ttl=60)
+    client = Client(
+        base_url="https://api.example.test",
+        policy=CallPolicy(rate=Rate.per_second(1000), cache=cache),
+        http=HttpOptions(transport=transport),
+    )
+    try:
+        async with client:
+            await client.get("x", expect=nothing)
+            await client.get("x", expect=nothing)
+    finally:
+        await connection.close()
+
+    assert len(session.calls) == len(("503", "200")), "the second call was served from the cache"
+    assert all(b"accept" not in {name.lower() for name, _ in call["headers"]} for call in session.calls)
 
 
 async def test_without_default_headers_httpxs_defaults_are_sent(sessions: list[_Session]) -> None:
