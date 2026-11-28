@@ -17,6 +17,7 @@ import math
 import re
 import ssl
 import sys
+import time
 import uuid
 from dataclasses import replace
 from textwrap import dedent
@@ -843,8 +844,10 @@ def test_a_base_url_httpx2_cannot_read_is_refused_without_quoting_it() -> None:
         ("https://cdn.example/?api_key=s3cret", "'https://cdn.example/…'"),
         ("https://api.telegram.example/bot123456:s3cret-token/", "'https://api.telegram.example/…'"),
         (httpx2.URL("https://cdn.example/s3cret/path"), "'https://cdn.example/…'"),
+        (" https://cdn.example/s3cret", "' https://cdn.example/…'"),
+        ('"https://cdn.example/s3cret"', "'\"https://cdn.example/…'"),
     ],
-    ids=["password", "query-key", "path-token", "url"],
+    ids=["password", "query-key", "path-token", "url", "leading-space", "quoted"],
 )
 def test_a_trusted_origin_that_is_no_origin_is_refused_without_its_secret(origin: str | httpx2.URL, shown: str) -> None:
     """Refuse a trusted origin with a user, a query or a path, showing its scheme and host: never a secret in them.
@@ -857,6 +860,18 @@ def test_a_trusted_origin_that_is_no_origin_is_refused_without_its_secret(origin
     with pytest.raises(ValueError, match=message) as caught:
         SecurityOptions(trusted_origins=cast("Any", frozenset({origin})))
     assert "s3cret" not in str(caught.value)
+
+
+def test_a_base_url_of_many_slashes_is_refused_at_once() -> None:
+    """Refuse a ``base_url`` of 200,000 slashes at once: hiding a URL's userinfo takes time in proportion to its length.
+
+    The pattern that found the userinfo backtracked through every run of slashes, so its time grew with the square of
+    the run: a second for 64,000 of them.
+    """
+    started = time.perf_counter()
+    with pytest.raises(ValueError, match=r"^base_url= takes an absolute http\(s\) URL"):
+        Client(base_url="/" * 200_000)
+    assert time.perf_counter() - started < 1
 
 
 def test_a_trusted_origin_of_the_wrong_kind_is_refused_without_its_secret() -> None:

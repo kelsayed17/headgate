@@ -41,6 +41,7 @@ The key is per process, so credential-partitioned entries in a persistent storag
 nor is an entry whose response varies on a request header (``Vary``); they expire by their TTL like any other.
 """
 
+import functools
 import hashlib
 import hmac
 import itertools
@@ -144,11 +145,9 @@ class CredentialScope:
     """One client's rule for what the cache may store of a request and whose entry it is. See the module docstring."""
 
     __slots__ = (
-        "__weakref__",
         "_client_headers",
         "_dropped_headers",
         "_dropped_params",
-        "_guard",
         "_guarded",
         "_identities",
         "_partitioned",
@@ -173,8 +172,8 @@ class CredentialScope:
         the client sets on every request, which label the partition by their values. The names are read once, here.
 
         A client with a *guard* (it refuses private hosts) gets entries of its own under either partition, labeled by
-        the guard's check and resolver, so it is never served a body that an unguarded client, or one whose guard
-        admits more, fetched from a host it would refuse: a cache hit is not vetted.
+        the guard's check and resolver and whether its transport pins, so it is never served a body that an unguarded
+        client, or one whose guard admits more, fetched from a host it would refuse: a cache hit is not vetted.
         """
         sources = list(carriers)
         if stamper is not None:
@@ -199,9 +198,7 @@ class CredentialScope:
         self._represented_params = frozenset(represented_params)
         self._client_headers = frozenset(name.lower() for name in client_headers) - self._dropped_headers
         self._partitioned = partition is Partition.CREDENTIAL
-        # Held while this scope lives, so no other object takes an identity its label is keyed by.
-        self._guard = guard
-        self._guarded = () if guard is None else (b"guarded", _lease_guard_label(self, guard))
+        self._guarded = () if guard is None else (b"guarded", _guard_label(guard))
 
     def view(self, request: httpx2.Request) -> tuple[httpx2.URL, httpx2.Headers]:
         """Return the URL and headers hishel gets for *request*: no credential, and its partition label if any."""
@@ -272,27 +269,28 @@ def credential_scope(
     return CredentialScope(auth, partition=cache.partition, carriers=middleware, client_headers=headers, guard=guard)
 
 
-#: What decides which hosts a guarded client reaches: its SSRF guard's address check and its resolver.
-type Guard = tuple[object, object]
+#: What decides which hosts a guarded client reaches: its SSRF guard's address check and resolver, and whether its
+#: transport pins each connection to the addresses the guard vetted (one that does not looks the name up again).
+type Guard = tuple[object, object, bool]
 
-#: A guard's key: for its check and for its resolver, the identities of the objects that decide it.
+#: A guard's key: for each of its parts, the identities of the objects that decide it.
 type _GuardKey = tuple[tuple[int, ...], ...]
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _GuardEntry:
-    """A guard in use: its label, and how many credential scopes use it."""
+    """A guard in use: its label, and a weak reference to each object its key names (``None`` for an immortal one)."""
 
     #: The label its entries carry, drawn once from the serial.
     label: bytes
-    #: The credential scopes using it: the entry goes with the last of them.
-    scopes: int = 0
+    #: What reaches the key's objects, in its order, without keeping them alive.
+    refs: tuple[weakref.ref[object] | None, ...]
 
 
-#: Each guard in use, by its key: an entry goes when the last credential scope using it is collected. It holds none of
-#: the guard's objects, so a guard that reaches its own client (an SDK's method as the check) never keeps it alive.
+#: Each guard in use, by its key. An entry holds no object of its guard, so a guard that reaches its own client (an
+#: SDK's method as the check) never keeps it alive; it goes when one of them is collected.
 _GUARD_LABELS: Final[dict[_GuardKey, _GuardEntry]] = {}
-#: Reentrant: a collection run while the table is locked may finalize a scope, whose release then takes the lock.
+#: Reentrant: a collection run while the table is locked may collect a guard's object, whose entry then goes.
 _GUARD_LABELS_LOCK: Final = threading.RLock()
 #: Where the next label is drawn from: a count, so a label is never handed out twice, even after its entry went.
 _GUARD_SERIAL: Final = itertools.count()
@@ -308,31 +306,48 @@ def _deciders(part: object) -> tuple[object, ...]:
     return (part,)
 
 
-def _lease_guard_label(scope: object, guard: Guard) -> bytes:
-    """Return the label of *guard*'s entries, held for *scope* until it is collected: one per check and resolver.
+def _is_immortal(value: object) -> bool:
+    """Return whether *value* lives as long as the process, so its identity is never another object's."""
+    return value is None or value is True or value is False
+
+
+def _guard_label(guard: Guard) -> bytes:
+    """Return the label of *guard*'s entries: one per guard, so two guards that differ never share one.
 
     Labels are per process, as the partition key is. A guard is told by the identities of the objects that decide it,
     not by equality: a check or a resolver need not be hashable, and two that compare equal may still decide
     differently. A Python method counts as its object and its function, so ``tenant.resolve`` read for each client is
-    one resolver; separate objects, however equal, are separate guards. *scope* holds *guard*, so no other object
-    takes one of the identities in its key while it lives; its release runs when it is collected, before its slots are
-    cleared, so the entry goes with its last scope before any of them can be, and a guard built later draws a new label.
+    one resolver; separate objects, however equal, are separate guards. An entry is taken only while each of its weak
+    references still reaches the object it was made for, so an object built later where one was collected never
+    inherits its label, whether or not the entry went: a weak reference's callback may never run, at the
+    interpreter's exit, say. A guard with an object that takes no weak reference (a slotted one) draws a label of its
+    own, shared with no client.
     """
-    key = tuple(tuple(map(id, _deciders(part))) for part in guard)
+    objects = [_deciders(part) for part in guard]
+    key = tuple(tuple(map(id, group)) for group in objects)
+    flat = [value for group in objects for value in group]
     with _GUARD_LABELS_LOCK:
         entry = _GUARD_LABELS.get(key)
-        if entry is None:
-            entry = _GuardEntry(str(next(_GUARD_SERIAL)).encode())
-        entry.scopes += 1
-        # Stored after the count: a collection run inside the lookup may have released the entry's last other scope.
-        _GUARD_LABELS[key] = entry
-    weakref.finalize(scope, _release_guard, key, entry)
-    return entry.label
+        if entry is not None and _still_reaches(entry, flat):
+            return entry.label
+        label = str(next(_GUARD_SERIAL)).encode()
+        forget = functools.partial(_forget_guard, key)
+        try:
+            refs = tuple(None if _is_immortal(value) else weakref.ref(value, forget) for value in flat)
+        except TypeError:
+            return label
+        _GUARD_LABELS[key] = _GuardEntry(label, refs)
+    return label
 
 
-def _release_guard(key: _GuardKey, entry: _GuardEntry) -> None:
-    """Let a collected scope go of *entry*, which leaves the table with its last scope, and never takes a newer one."""
+def _still_reaches(entry: _GuardEntry, objects: list[object]) -> bool:
+    """Return whether each of *entry*'s references still reaches the one of *objects* in its place."""
+    return all(ref is None or ref() is obj for ref, obj in zip(entry.refs, objects, strict=True))
+
+
+def _forget_guard(key: _GuardKey, gone: weakref.ref[object]) -> None:
+    """Drop *key*'s entry, whose object *gone* reached was collected, unless a newer entry has taken its place."""
     with _GUARD_LABELS_LOCK:
-        entry.scopes -= 1
-        if not entry.scopes and _GUARD_LABELS.get(key) is entry:
+        entry = _GUARD_LABELS.get(key)
+        if entry is not None and any(ref is gone for ref in entry.refs):
             del _GUARD_LABELS[key]

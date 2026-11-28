@@ -502,9 +502,10 @@ def check_base_url(base_url: str) -> None:
 
 
 #: Whatever follows a URL's scheme, host and port and the ``/``, ``?`` or ``#`` after them (group 1, kept): an origin
-#: has none, and a path may hold a token (``/bot<token>/``), which a refusal does not show. The scheme and its ``//``
-#: are matched atomically, so a URL with nothing after its host is left whole rather than cut inside its ``//``.
-_PAST_HOST: Final = re.compile(r"^((?>(?:[A-Za-z][A-Za-z0-9+.-]*:)?(?://)?)[^/?#]*[/?#]).+", re.DOTALL)
+#: has none, and a path may hold a token (``/bot<token>/``), which a refusal does not show. What comes before the
+#: ``//`` (a scheme, a space or a quote) and the ``//`` are matched atomically, so a URL with nothing after its host is
+#: left whole, never cut inside its ``//``.
+_PAST_HOST: Final = re.compile(r"^((?>[^/?#]*(?://)?)[^/?#]*[/?#]).+", re.DOTALL)
 
 
 def _normalized_origin(text: str) -> str:

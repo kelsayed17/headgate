@@ -215,7 +215,9 @@ def build_transport_stack(
             credentials.auth,
             middleware=credentials.middleware,
             headers=http.headers,
-            guard=(http.security.check, http.security.resolver) if http.security.block_private_hosts else None,
+            guard=(http.security.check, http.security.resolver, not _vetting(http))
+            if http.security.block_private_hosts
+            else None,
         )
         layer = ResilientCacheTransport(layer, cache, max_body_bytes=http.max_response_bytes, scope=scope)
     if middleware := credentials.middleware:

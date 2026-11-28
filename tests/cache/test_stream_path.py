@@ -25,8 +25,8 @@ import pytest
 
 from headgate import CallPolicy, Client, HttpCache, HttpOptions, Method, SecurityOptions, as_bytes
 from headgate._core import CallContext, CallInfo
-from headgate.cache import Partition, _credentials
-from headgate.cache._credentials import _GUARD_LABELS, CredentialScope
+from headgate.cache import Partition
+from headgate.cache._credentials import _GUARD_LABELS, CredentialScope, _GuardEntry
 from headgate.errors import ForbiddenDestinationError
 from headgate.events import CacheOutcome
 from headgate.security import forbidden_reason
@@ -495,50 +495,65 @@ async def test_a_guard_that_reaches_its_own_client_keeps_it_no_longer_than_its_o
     assert len(_GUARD_LABELS) == labels
 
 
-class _CollectingTable:
-    """The label table, whose lookup runs a collection after it, as the interpreter may after any call."""
+class _Judge:
+    """An address check that takes a weak reference: it judges each address as the default check does."""
 
-    def __init__(self, table: dict[Any, Any]) -> None:
-        """Wrap *table*, which keeps every entry."""
-        self._table = table
-
-    def get(self, key: object) -> object:
-        """Return *key*'s entry, then collect what is garbage."""
-        found = self._table.get(key)
-        gc.collect()
-        return found
-
-    def __setitem__(self, key: object, entry: object) -> None:
-        """Store *entry* under *key*."""
-        self._table[key] = entry
-
-    def __delitem__(self, key: object) -> None:
-        """Drop *key*'s entry."""
-        del self._table[key]
+    def __call__(self, address: object) -> str | None:
+        """Judge *address* as the default check does."""
+        return forbidden_reason(cast("Any", address))
 
 
-def test_a_collection_inside_a_lease_keeps_one_guard_on_one_label(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give every scope of one guard its label, though a collection inside a lease released the guard's last scope.
+def test_a_guards_label_is_never_inherited_by_an_object_built_where_one_was_collected() -> None:
+    """Draw a new label for a guard whose key names an entry left behind by an object since collected.
 
-    The lease took the entry, the collection dropped it from the table, and the lease counted the dropped entry: the
-    next scope of the guard drew a new label, so two live clients of one guard no longer shared their entries.
+    An entry whose release never ran (a weak reference's callback, at the interpreter's exit) still named the address
+    of a lax check that was gone, so a strict check built at that address took the lax check's label, and with it the
+    entries the lax client fetched.
     """
-    request = httpx2.Request("GET", "https://x/series")
-    guard = (_admit_everything, _Names(x="8.8.8.8"))
-    gc.disable()
+    check, resolver, pinned = _Judge(), _Names(x="8.8.8.8"), True
+    key = ((id(check),), (id(resolver),), (id(pinned),))
+    gone = cast("object", _Judge())
+    collected = weakref.ref(gone)
+    del gone
+    assert collected() is None
+    reached: object = resolver
+    _GUARD_LABELS[key] = _GuardEntry(b"left-behind", (collected, weakref.ref(reached), None))
     try:
-        first = CredentialScope(guard=guard)
-        stored, _ = first.view(request)
-        cycle: list[object] = [first]
-        cycle.append(cycle)
-        del first, cycle  # the guard's only scope now waits for a collection
-        monkeypatch.setattr(_credentials, "_GUARD_LABELS", _CollectingTable(_GUARD_LABELS))
-        second = CredentialScope(guard=guard)
-        third = CredentialScope(guard=guard)
+        CredentialScope(guard=(check, resolver, pinned))
+        assert _GUARD_LABELS[key].label != b"left-behind"
     finally:
-        gc.enable()
+        _GUARD_LABELS.pop(key, None)
 
-    assert second.view(request)[0] == third.view(request)[0] == stored
+
+class _Rebinding:
+    """A resolver whose name rebinds: a public address the first time it is asked, a private one after."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def __call__(self, host: str, port: int) -> Sequence[str]:
+        """Answer *host* with a public address once, then with a private one."""
+        del host, port
+        self.calls += 1
+        return ("8.8.8.8",) if self.calls == 1 else ("10.0.0.5",)
+
+
+async def test_a_pinned_client_is_never_served_what_an_unpinned_one_of_its_guard_fetched(
+    storage: AsyncSqliteStorage,
+) -> None:
+    """Refuse a rebound host on a client whose transport pins, though one over a transport that does not stored it.
+
+    Both have one check and one resolver, but the custom transport looks the name up again after the guard's look,
+    which a pinned transport never does: a client keeps entries apart by whether its transport pins, too.
+    """
+    cache = HttpCache(storage=storage, ttl=None)
+    security = SecurityOptions(block_private_hosts=True, resolver=_Rebinding())
+    unpinned = stub_client(transport=Network(), cache=cache, http=HttpOptions(security=security))
+    pinned = Client(base_url="https://x", policy=CallPolicy(cache=cache), http=HttpOptions(security=security))
+    async with unpinned, pinned:
+        assert await unpinned.get("series", expect=as_bytes) == NETWORK_BODY
+        with pytest.raises(ForbiddenDestinationError):
+            await pinned.get("series", expect=as_bytes)
 
 
 @dataclass(frozen=True, slots=True)

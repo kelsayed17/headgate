@@ -35,13 +35,16 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `headgate.security.forbidden_reason` itself, which a check of your own can defer to for the addresses it does not
   decide. A check of your own is accepted only with `block_private_hosts=True` (`ValueError` otherwise, as for
   `resolver=`), and `check=None` is a `TypeError` naming the default: leave it out. A cached response is served
-  without its address being vetted again, so a guarded client keeps cache entries apart by its check and resolver: a
-  client whose check refuses a host is never served what a client with a laxer check fetched from it, even once that
-  client and its check are gone. Guards are told apart by their objects, a Python method by its object and its
-  function (`resolver=dns.resolve` given to two clients is one resolver), so clients share entries when they are given
-  the same check and resolver objects, and two equal but separate ones (or a C extension's method, read twice) keep
-  apart: build each once, and pass that object. A guard that reaches its own client, an SDK's own method as the
-  check, does not keep the client alive.
+  without its address being vetted again, so a guarded client keeps cache entries apart by its check, its resolver
+  and whether its transport pins each connection to the addresses the guard vetted: a client whose check refuses a
+  host is never served what a client with a laxer check fetched from it, even once that client and its check are
+  gone, and a client whose transport pins is never served what one over a transport that looks names up again (a
+  custom `HttpOptions(transport=...)`) fetched. Guards are told apart by their objects, a Python method by its object
+  and its function (`resolver=dns.resolve` given to two clients is one resolver), so clients share entries when they
+  are given the same check and resolver objects, and two equal but separate ones (or a C extension's method, read
+  twice) keep apart: build each once, and pass that object. A check or a resolver that takes no weak reference (a
+  slotted object) gets entries shared with no other client. A guard that reaches its own client, an SDK's own method
+  as the check, does not keep the client alive.
 - `headgate.CallUrl`, `headgate.RawContent`, `headgate.UploadFiles` and `headgate.UploadFile`, the types of a verb's
   URL, of `Raw(content)`, of `Multipart(files)` and of one file in it, which their signatures named but nothing
   exported: a wrapper writes
