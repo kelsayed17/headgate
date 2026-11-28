@@ -18,8 +18,9 @@ auth flow yields. On any of them addressed elsewhere it removes:
   (client-wide or on the call) is not the jar's, and stays off.
 * every header the client sets on all its requests (``HttpOptions.headers``), where a static key is often configured,
   except ``User-Agent``, ``Content-Type`` and the content negotiation headers (``Accept``, ``Accept-Encoding``,
-  ``Accept-Language``): those name the client, the body and the format it wants, never a caller, and the request would
-  be malformed without them.
+  ``Accept-Language``), which name the client, the body and the format it wants, never a caller, and the headers that
+  frame the request (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``): the request would be
+  malformed without them.
 * the same, for every header a view sets (``with_options(headers=...)``), and for every header the call set itself
   (``headers=``) on a hop addressed to another origin than the one the call named: a redirect, or a later page of a
   walk, whose URL the server chose (:class:`~headgate._core.ExplicitHeaders`). A call that names another origin's URL
@@ -36,21 +37,35 @@ as :class:`~headgate.errors.ForbiddenDestinationError` before it is sent, rather
 credentials are not only what the guard knows to remove (a client secret in a header of the flow's own, or in the form
 body, which httpx2 sends again on a 307 or 308).
 
+**A body an auth's hook rewrote** (marked with :data:`BODY_STAMPED`: a nonce, a key or a token a ``sign`` or an
+``attach`` put in the form) goes to trusted origins only, for the same reason: a hop to any other origin that sends
+it, a 307 or 308 redirect or a call naming that origin, is refused as
+:class:`~headgate.errors.ForbiddenDestinationError` before it is sent, since nothing here can take a credential out of
+a body. A hop sends a body when its stream holds one, whatever frames it: curl frames a body itself.
+
 **A middleware's credentials**, and a :class:`~headgate.SigningAuth`'s signature, follow the same rule. Both are
 stamped inside the transport stack, once per attempt, after the request hooks, so they would reach a cross-origin
-redirect hop after the hook had checked it. The signature is one of the auth's declared credentials; a middleware
-declares what it stamps (``credential_headers`` and ``credential_params``, a
-:class:`~headgate.security.CredentialCarrier`; the client refuses one that does not), and those names are removed
-from any hop not addressed to ``base_url``'s origin or a trusted one: the guard runs a second time below the last
-middleware and the signature, where their output is visible. That pass trusts no auth flow's chain origin for a
-middleware's credentials, since the middleware did not choose it.
+redirect hop after the hook had checked it. A middleware declares what it stamps (``credential_headers`` and
+``credential_params``, a :class:`~headgate.security.CredentialCarrier`; the client refuses one that does not), and
+those names are removed from any hop not addressed to ``base_url``'s origin or a trusted one: the guard runs a second
+time below the last middleware and the signature, where their output is visible. That pass trusts no auth flow's chain
+origin for a middleware's credentials, since the middleware did not choose it. The signer signs no hop the guard does
+not trust, which goes out unsigned, as the guard would send it, with the body it had.
 """
 
 from typing import TYPE_CHECKING, Final
 
 import httpx2
 
-from headgate._core import EXPLICIT_HEADERS, ExplicitHeaders, check_not_letters, origin_text
+from headgate._core import (
+    EXPLICIT_HEADERS,
+    UNDECLARABLE,
+    ExplicitHeaders,
+    check_not_letters,
+    origin_text,
+    refuse_undeclarable,
+)
+from headgate._url import register_secret_params
 from headgate.errors import ForbiddenDestinationError
 
 if TYPE_CHECKING:
@@ -68,17 +83,19 @@ __all__ = ["CHAIN_ORIGIN", "CredentialGuard", "check_declarations"]
 #: the redirects that follow it.
 CHAIN_ORIGIN: Final = "headgate.chain_origin"
 
+#: The request extension naming the hook (``Class.hook``) that rewrote a request's body, which may hold the credential
+#: (a key, a signature, a token in the form): the guard sends that body to a trusted origin only. httpx2 hands a
+#: request's extensions to the redirects that follow it, and sends the body again on a 307 or a 308.
+BODY_STAMPED: Final = "headgate.body_stamped"
+
 #: The headers withheld from an untrusted origin whatever the client's auth declares.
 _ALWAYS_WITHHELD: Final = frozenset({"authorization", "proxy-authorization", "cookie"})
-
-#: The client-wide headers still sent to an untrusted origin: they name the client, the body and the format it wants,
-#: never a caller. Lower case.
-_NEVER_CREDENTIALS: Final = frozenset({"user-agent", "content-type", "accept", "accept-encoding", "accept-language"})
 
 
 def check_declarations(owner: str, **declared: object) -> None:
     """Raise ``TypeError`` unless every value in *declared* is a frozenset of names (``str``), naming *owner*.
 
+    A declared header that is never a credential raises ``ValueError`` (:func:`~headgate._core.refuse_undeclarable`).
     A bare ``str`` iterates as its letters, so ``credential_headers = "x-api-key"`` would withhold no real header, and
     so would ``frozenset("x-api-key")``, a set of nothing but letters (:func:`~headgate._core.check_not_letters`).
     """
@@ -87,6 +104,8 @@ def check_declarations(owner: str, **declared: object) -> None:
             msg = f"{owner}.{attribute} must be a frozenset of names, not {type(names).__name__}"
             raise TypeError(msg)
         check_not_letters(f"{owner}.{attribute}", names)
+        if attribute == "credential_headers":
+            refuse_undeclarable(f"{owner}.{attribute}", names)
 
 
 class CredentialGuard:
@@ -97,7 +116,15 @@ class CredentialGuard:
     module docstring).
     """
 
-    __slots__ = ("_cookie_jar", "_headers", "_middleware_headers", "_middleware_params", "_params", "_trusted")
+    __slots__ = (
+        "_cookie_jar",
+        "_headers",
+        "_middleware_headers",
+        "_middleware_params",
+        "_params",
+        "_sets_host",
+        "_trusted",
+    )
 
     def __init__(
         self,
@@ -110,14 +137,17 @@ class CredentialGuard:
     ) -> None:
         """Trust *base_url*'s origin and *http*'s ``trusted_origins``; withhold what *auth*, *http*, *middleware* carry.
 
-        *http*'s are each header in its ``headers`` but ``User-Agent``, ``Content-Type`` and the content negotiation
-        headers, and *middleware*'s what each declares. *cookie_jar* is the jar the client keeps, if any, whose
-        cookies for the hop's origin replace a withheld ``Cookie``.
+        *http*'s are each header in its ``headers`` but ``User-Agent``, ``Content-Type``, the content negotiation
+        headers and the ones that frame a request (a ``Host`` set for ``base_url`` is renamed for the hop's origin),
+        and *middleware*'s what each declares. *cookie_jar* is the jar the client keeps, if any, whose
+        cookies for the hop's origin replace a withheld ``Cookie``. The query parameters *auth* and *middleware*
+        declare are registered as secret, so every URL headgate shows, httpx2's own log line included, redacts them.
 
         :raises TypeError: for an *auth* whose declarations are not frozensets of names.
+        :raises ValueError: for an *auth* that declares a header that is never a credential.
         """
         headers = set(_ALWAYS_WITHHELD)
-        headers.update({name.lower() for name in http.headers} - _NEVER_CREDENTIALS)
+        headers.update({name.lower() for name in http.headers} - UNDECLARABLE)
         params = frozenset[str]()
         if auth is not None:
             check_declarations(
@@ -128,10 +158,13 @@ class CredentialGuard:
             headers.update(name.lower() for name in auth.credential_headers)
             params = auth.credential_params
         self._headers = frozenset(headers)
+        # A client-wide Host names base_url's origin, or a trusted one, never another the client is sent to.
+        self._sets_host = "host" in {name.lower() for name in http.headers}
         self._params = params
         self._cookie_jar = cookie_jar
         self._middleware_headers = frozenset(name.lower() for item in middleware for name in item.credential_headers)
         self._middleware_params = frozenset(name for item in middleware for name in item.credential_params)
+        register_secret_params(params | self._middleware_params)
         trusted = (httpx2.Origin(origin) for origin in http.security.trusted_origins)
         self._trusted = frozenset({base_url.origin, *trusted})
 
@@ -149,7 +182,8 @@ class CredentialGuard:
         The middleware's are removed unless the origin is ``base_url``'s or a trusted one; an auth flow's chain origin
         is trusted for the auth's credentials only.
 
-        :raises ForbiddenDestinationError: for an auth flow's hop redirected off its chain origin.
+        :raises ForbiddenDestinationError: for an auth flow's hop redirected off its chain origin, and for a hop to an
+            origin it does not trust that carries a body the auth's hook rewrote.
         """
         origin = request.url.origin
         chain = request.extensions.get(CHAIN_ORIGIN)
@@ -163,12 +197,35 @@ class CredentialGuard:
         if origin not in self._trusted:
             _remove(request, self._middleware_headers, self._middleware_params)
         if not self.trusts(request):
+            stamped = request.extensions.get(BODY_STAMPED)
+            if stamped and _sends_body(request):
+                msg = (
+                    f"refused to send {origin_text(origin)} the body {stamped} rewrote: the guard takes a credential "
+                    "off an origin it does not trust from the headers and the query, never from a body. Trust the "
+                    "origin (SecurityOptions(trusted_origins=)) if the credential is meant for it"
+                )
+                raise ForbiddenDestinationError(msg)
             _remove(request, self._headers, self._params)
             explicit = request.extensions.get(EXPLICIT_HEADERS)
-            if isinstance(explicit, ExplicitHeaders):
-                _remove(request, explicit.withheld_at(origin) - _NEVER_CREDENTIALS, frozenset())
+            withheld = explicit.withheld_at(origin) if isinstance(explicit, ExplicitHeaders) else frozenset[str]()
+            _remove(request, withheld - UNDECLARABLE, frozenset())
+            own = isinstance(explicit, ExplicitHeaders) and origin == explicit.origin and "host" in explicit.call
+            if (self._sets_host or "host" in withheld) and not own:
+                # A Host set for another origin names this one, as httpx2 renames it on a redirect; the one the call
+                # set for the origin it named is the call's own.
+                request.headers["Host"] = request.url.netloc.decode("ascii")
             if self._cookie_jar is not None:
                 httpx2.Cookies(self._cookie_jar).set_cookie_header(request)
+
+
+def _sends_body(request: httpx2.Request) -> bool:
+    """Return whether *request* sends a body: its stream is anything but an empty ``httpx2.ByteStream``.
+
+    Its framing headers do not tell: curl frames the stream itself, so a body a hook wrote with no ``Content-Length``
+    goes out all the same.
+    """
+    stream = request.stream
+    return not isinstance(stream, httpx2.ByteStream) or any(stream)
 
 
 def _remove(request: httpx2.Request, headers: frozenset[str], params: frozenset[str]) -> None:

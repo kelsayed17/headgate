@@ -8,7 +8,7 @@ above the rate budget, so a hit returns before any retry and spends no rate turn
 ```python
 from hishel import AsyncSqliteStorage
 
-from headgate import HttpCache, CallPolicy
+from headgate import CallPolicy, HttpCache
 
 cache = HttpCache(
     storage=AsyncSqliteStorage(database_path="api-cache.db"),  # yours to close; many clients may share it
@@ -23,7 +23,7 @@ policy = CallPolicy(cache=cache)
 
 ## What is stored, and for how long
 
-`HttpCache(*, storage, ttl=None, partition=Partition.CREDENTIAL, methods=frozenset({"GET"}), paths=None,
+`HttpCache(*, storage, ttl, partition=Partition.CREDENTIAL, methods=frozenset({"GET"}), paths=None,
 statuses=frozenset({200}))`:
 
 - **What is stored**: a request whose method is in `methods` (`{"GET"}` by default) and whose path matches one of
@@ -51,6 +51,7 @@ statuses=frozenset({200}))`:
   `Vary: *`, and, under `Partition.SHARED`, one varying on a header the cache never stores (`Authorization`, a cookie,
   a declared credential) that the request sent. Nor does such an entry answer a request that sends that header. Under
   the default credential partition such a header's value already keeps entries apart, so those responses are stored.
+  `Accept` is never such a credential: no auth or middleware may declare it.
 - **Stored on accept.** A response the rules allow is written to storage only once the call's `expect=` reader has
   accepted it. A call whose reader raises stores nothing, so the cache never serves an answer the client refused:
   a refusal inside a 200 that a reader's `refuse` catches, an undecodable body, an undeclared status. A
@@ -60,12 +61,18 @@ statuses=frozenset({200}))`:
   hishel's `caching` report on the response says `stored: False`.
 - **A `stream()` is never buffered.** It is served from a hit, but a miss goes up as it arrives and is not stored. A
   POST, a request with a `Range`, or any request the rules do not name, goes to the network unread and unshared.
-- **`ttl`** is the client's default lifetime in seconds; a call's `cache_ttl=` overrides it. Either must be a positive
-  finite number: anything else raises before the call is sent, and so does a `cache_ttl=` on a call that is not
-  cached, which would set the lifetime of nothing: on a client without a cache, under a route with `cache=None`, or
-  for a method or path the cache's rules leave out (a POST, say).
+- **`ttl`** is the client's default lifetime in seconds; a call's `cache_ttl=` overrides it. It is required, since an
+  entry is stored past a `no-store` and never revalidated: `ttl=None`, written out, keeps entries with no expiry, and
+  a cache that names no `ttl=` raises `TypeError`. A lifetime must be a positive finite number: anything else raises
+  before the call is sent, and so does a `cache_ttl=` on a call that is not cached, which would set the lifetime of
+  nothing: on a client without a cache, under a route with `cache=None`, or for a method or path the cache's rules
+  leave out (a POST, say).
 - **TTL, not revalidation.** An entry is served until its lifetime ends and is never revalidated with the origin. For
   revalidation, use [conditional reads](#conditional-reads).
+- **A lifetime runs on real time.** hishel's storage stamps each entry with the system clock, not the client's timing,
+  so `TestClock.advance()` does not expire an entry. A test of expiry moves the system clock, with time-machine's
+  `travel()` (`time_machine.travel(time.time() + 3600, tick=False)` around the second call), or waits out a short
+  `ttl`.
 - The body is held up to the call's `max_response_bytes=`, else `HttpOptions.max_response_bytes`, and a body past it
   raises `ResponseTooLargeError` as it would uncached. A body past the cap is not stored. An entry is checked against
   the cap of the call that reads it, so one stored for a call that raised its cap is refused to a call that did not.
@@ -82,22 +89,35 @@ view (`with_options(headers=...)`), whatever it is, since a static key, or one t
 it sent too. A key a call sends in a header nothing declares and neither the client nor its view sets (one call's `X-Api-Key`) is
 not part of the partition: declare it in an auth, or have the response name it in `Vary`. A middleware whose
 credential changes on every request implements `credential_identity()` too, and is then partitioned by that, as an
-auth is. Labels can be neither reversed nor compared across processes, so credential-partitioned entries in a
-persistent storage are not found again after a restart; they expire by their TTL. That holds for a client-wide header
-that is no credential too (`Accept-Language`, say): only a request with no credential and no client-wide header is
-unpartitioned, and found again after a restart.
+auth is. Labels can be neither reversed nor compared across processes, and every header a stored request keeps is a
+digest under the same per-process key, `Accept` included, which every lookup compares, so no entry in a persistent
+storage is found again after a restart: each expires by its TTL. Processes forked from one that had imported headgate
+share its key, though, so they find each other's entries: of a credential told by its value (a static key) whenever
+their clients were built, unguarded or with the default guard; and of an auth that is its own identity (a
+`CachedTokenAuth` or a `SigningAuth`, by default) only when that identity was drawn before the fork, which a client with
+a cache built on it does (and, for a `CachedTokenAuth`, any use of it, `seed()` included).
 
 A `CachedTokenAuth` partitions by the long-lived credential, not the short-lived token, so a refresh keeps its entries.
 By default each instance is its own identity; override `credential_identity()` to return the credential's secret
 material (it is hashed, never stored) so two instances holding it share entries. See [auth](auth.md#cachedtokenauth).
 
 `HttpCache(partition=Partition.SHARED)` is the opt-in for public data: every client on the storage sees every entry,
-whatever its credential. One thing still keeps entries apart there: a query parameter with a well-known secret name that
-the auth does not declare, by its value, since `/config?key=theme` and `?key=locale` are different resources.
+whatever its credential, in this process or one forked from it (no entry is found by another process, see below). One
+thing still keeps entries apart there: a query parameter with a well-known secret name that the auth does not declare,
+by its value, since `/config?key=theme` and `?key=locale` are different resources.
 
 Under either partition, a client that refuses private hosts (`SecurityOptions(block_private_hosts=True)`) has entries
 of its own, so it is never served what a client allowed private hosts fetched from an internal address on the same
-storage.
+storage. Guarded clients share entries when their guards are one: given the same `check=` and `resolver=` objects,
+over transports that alike pin each connection to the addresses the guard vetted or alike do not (a custom
+`HttpOptions(transport=...)` looks a name up again after the guard's look). A method of a Python class counts as its
+object and its function, so `resolver=dns.resolve` given to two clients is one resolver; two equal but separate
+objects (two `functools.partial` built alike, or a C extension's method read twice) keep apart, so build each once and
+pass that object to every client. A check or a resolver that takes no weak reference (a slotted object, or a method
+of one) gets entries of its own, shared with no other client. The default guard (the default check and resolver) has
+one label for each pinning, so processes forked from one that had imported headgate share its entries whenever their
+clients were built; any other guard's label is drawn at random where its first client is built, so they share its
+entries only when that was before the fork. Processes started apart share no entry.
 
 ## Credentials are never stored
 
@@ -106,7 +126,7 @@ hishel persists the request with each entry, so it is handed a view of the reque
 secret query parameter, and the URL's userinfo. Every other header is stored as a keyed digest of its value, so a key
 in a header nothing declares (a client-wide one, a call's own) is not
 stored either, while a response's `Vary` still matches only requests with the same values. The digest key is per
-process too, so an entry that varies on a request header is not found again after a restart. The real request goes to
+process too, and every lookup compares `Accept`, so no entry is found again after a restart. The real request goes to
 the network unchanged. A response's `Set-Cookie` is never stored either; the request that fetched it still receives
 it.
 

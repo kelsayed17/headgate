@@ -15,12 +15,25 @@ or are reserved, so they are refused outright.
 import asyncio
 import ipaddress
 import socket
+import types
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Final, override
 
 from headgate.errors import ForbiddenDestinationError
 
-__all__ = ["AddressCheck", "AddressGuard", "Resolver", "forbidden_reason", "resolve_with_loop"]
+__all__ = ["AddressCheck", "AddressGuard", "Resolver", "deciders", "forbidden_reason", "resolve_with_loop"]
+
+
+def deciders(part: object) -> tuple[object, ...]:
+    """Return what decides *part*, a check or a resolver: a Python method's object and function, else *part* itself.
+
+    Each read of ``tenant.resolve`` builds a new method, equal to the last: its object and its function are what stay.
+    """
+    # Its exact type, not isinstance: a proxy that forwards __class__ is no method of what it wraps.
+    if type(part) is types.MethodType:
+        return (part.__self__, part.__func__)
+    return (part,)
+
 
 #: Resolves a host name and port to the IP addresses (as text) a connection may be made to, in preference order.
 type Resolver = Callable[[str, int], Awaitable[Sequence[str]]]
@@ -99,17 +112,25 @@ class AddressGuard:
         self._resolver = resolver
         self._check = check
 
+    def _identity(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Return what tells this guard from another: the identities of the objects that resolve and judge for it."""
+        return (tuple(map(id, deciders(self._resolver))), tuple(map(id, deciders(self._check))))
+
     @override
     def __eq__(self, other: object) -> bool:
-        """Return whether *other* is a guard resolving and judging with the same functions."""
+        """Return whether *other* is a guard resolving and judging with the same objects (see :func:`deciders`).
+
+        Never by an equality they define, which may leave out what decides: two checks that compare equal and admit
+        different hosts are two guards.
+        """
         if not isinstance(other, AddressGuard):
             return NotImplemented
-        return (self._resolver, self._check) == (other._resolver, other._check)
+        return self._identity() == other._identity()
 
     @override
     def __hash__(self) -> int:
-        """Hash by the resolver and the check, as :meth:`__eq__` compares."""
-        return hash((self._resolver, self._check))
+        """Hash by the identities :meth:`__eq__` compares."""
+        return hash(self._identity())
 
     async def vet(self, host: str, port: int) -> tuple[str, ...]:
         """Return the addresses *host* may be connected to on *port*, in the resolver's order.

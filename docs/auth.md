@@ -45,8 +45,22 @@ class KeyAuth(Auth):
 A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or whose
 names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
 class is defined (or, for a property, when the client is built). A base class of your own whose `__init_subclass__`
-skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A fixed
-header needs no class: `StaticHeaderAuth`.
+skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A
+declaration of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way, since each names the
+client, the body or the format it wants, never a credential; so does one that frames the request (`Host`,
+`Connection`, `Content-Length`, `Transfer-Encoding`), which httpx2 sets before an auth runs (the first two on every
+request, the others on one with a body), so a signer that declared one signed none of those. A hook may set
+`User-Agent`, `Content-Type` or an `Accept` header without declaring it, and leaves the ones that frame the request to
+httpx2; a fixed value goes in `HttpOptions(headers=...)` or a call's `headers=` (a `User-Agent` in
+`HttpOptions(user_agent=...)`). The
+declared query parameters are registered as secret when a client is built with the auth, so every URL headgate shows
+redacts them, httpx2's own log line included. A fixed header needs no class: `StaticHeaderAuth`. Every auth class
+headgate ships may be subclassed too, as `BearerAuth` subclasses `StaticHeaderAuth`: the client calls an auth through
+its declarations and its async flow, `async_auth_flow`, which `SigningAuth` and `CachedTokenAuth` keep final. httpx2's
+own `async_auth_flow` runs `auth_flow`, so an `auth_flow` override runs in an `Auth` subclass that writes no
+`async_auth_flow`, as the `Digest` below does; every auth headgate ships writes its own, which never calls `auth_flow`, so a
+subclass of one that overrides `auth_flow` raises `TypeError` when it is defined. A header computed per request
+belongs in a [`SigningAuth`](#signingauth)'s `sign()`.
 For basic auth, `StaticHeaderAuth({"Authorization": "Basic " + base64.b64encode(b"user:pass").decode()})`.
 
 Digest auth is httpx2's own flow with the declarations added, since `httpx2.DigestAuth` declares nothing:
@@ -152,7 +166,15 @@ class ExchangeAuth(SigningAuth):
   declares with, so the credential guard withholds exactly those from an origin you do not trust, and the cache keeps
   them out of storage. A subclass that declares neither fails when it is defined. Signed parameters are registered as
   secret, so error messages redact them. A `sign` that sets a header or parameter it does not declare raises
-  `TypeError` naming it, before the request is sent; the same holds for a `CachedTokenAuth`'s `attach`.
+  `TypeError` naming it, before the request is sent; the same holds for a `CachedTokenAuth`'s `attach`. A header that
+  is never a credential (`User-Agent`, `Content-Type`, the `Accept` headers) needs no declaration, and one that frames
+  the request (`Host`, `Connection`, `Content-Length`, `Transfer-Encoding`) is httpx2's: setting or changing it raises
+  `TypeError`, but for the `Content-Length` of a body `sign` rewrites (a fresh nonce in a form) on a request that is
+  not chunked. `sign` signs a hop to `base_url`'s origin or a trusted one, and runs again on each redirect hop there,
+  over the body as it left it, so one that rewrites the body replaces what it added before rather than adding to it. A
+  hop to any other origin goes out unsigned, with the body it had; one that would send there again a body `sign`
+  rewrote (a 307 or 308) raises `ForbiddenDestinationError` before it is sent, since the
+  [credential guard](security.md#credentials-stay-on-your-origin) cannot take a credential out of a body.
 - `skips(request)` says a request is sent unsigned: by default, one already carrying a signed header or parameter.
   Override it for requests that need no signature, such as a provider's public reads.
 - `sign` and `skips` are the hooks. The flow, `async_auth_flow`, is final: it holds the guarantees above, so a subclass
@@ -224,6 +246,12 @@ one. What the flow can count on:
 - **Each hop is sent with the call's timeouts** unless it sets a `timeout` extension of its own, and every hop's
   timeouts are cut to what the call's deadline leaves, so a token host that never answers cannot hold the call (or
   the other calls waiting for the token) past it.
+- **Each hop is retried under the client's own retry policy**, `CallPolicy(retry=)`, not the call's: a call's
+  `retry=None` does not reach its mint. A token request is a POST, so it is re-sent after a 503 or a dropped
+  connection only when it carries an idempotency key (`headers={"Idempotency-Key": ...}` on the request the flow
+  yields) or nothing of it was sent, as any POST is; without one, a 503 fails the mint.
+- **Each hop goes through the client's middleware**, which sees it in `call_view()` as a call of its own (the hop's
+  method and URL, `remaining=None`), and no observer sees an event for it: its time is part of the call's.
 
 Each hop counts toward `HttpOptions.max_redirects`, because httpx2 keeps one history per call; a mint of several hops
 needs a higher limit. A hop may carry the mint's credentials to the origin it addresses and to same-origin redirects,
@@ -245,7 +273,9 @@ endpoint. The API host's breaker records nothing for it.
   follow a request anywhere. The default declares `frozenset({"authorization"})`, and a class that keeps the default
   `attach` must keep `authorization` in its declaration, or the class definition fails: a 401 re-mints only for a
   request that carried a declared name. The parameters are withheld from untrusted origins like the headers, a 401 to a
-  request carrying one re-mints, and error messages redact them.
+  request carrying one re-mints, and error messages redact them. An `attach` that puts the token in the form body (an
+  `access_token` field) sets the body's new `Content-Length`, and that body goes to a trusted origin only, as a
+  signer's does.
 - `skips(request)` says a request needs no token (by default, one that already carries a token header or parameter).
 - `mint`, `attach` and `skips` are the hooks. The flow, `async_auth_flow`, and `reject_credential_rotation` are final:
   a subclass that overrides either fails when it is defined, and ty reports `override-of-final-method`. A header every
@@ -261,3 +291,12 @@ endpoint. The API host's breaker records nothing for it.
 - `self.reject_credential_rotation(returned, configured, setting=...)`, called from your `mint`, raises
   `ClientConfigurationError` when a token endpoint hands back a replacement for the long-lived credential, which an
   in-memory cache cannot persist.
+
+### A token and a signature
+
+One auth cannot be both: a class of `CachedTokenAuth` and `SigningAuth` is refused where it is defined, since each runs a
+flow of its own. Subclass `CachedTokenAuth` for the token, and sign each attempt in a
+[middleware](configuration.md#middleware), which sees the token on the request and declares what it sets. A middleware
+runs before the rate budget's wait, where a `SigningAuth` signs after it, so a signature that is valid for less time than
+a call may queue (under a tight `Rate`, or a provider's pause) needs a rate the queue stays short under, or a longer
+validity.

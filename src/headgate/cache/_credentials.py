@@ -20,8 +20,9 @@ below hishel for the network:
   cookie, an ``api_key`` in the URL), and of the value of every header the client sets on all its requests
   (``HttpOptions.headers``, where a static key is often configured) or a view sets on all of its
   (``with_options(headers=...)``, often one tenant's key). Two requests with different credentials therefore
-  never share an entry, and the label can be neither reversed nor compared with another process's. A request with no
-  credential at all gets no label, so anonymous entries are the same namespace
+  never share an entry, and the label can be neither reversed nor compared with another process's (but one forked
+  after the import, which shares the key and so finds the entries of a credential told by its value). A request
+  with no credential at all gets no label, so anonymous entries are the same namespace
   :attr:`Partition.SHARED <headgate.cache.Partition.SHARED>` uses.
 * **A secret-named parameter still names a resource.** Under either partition, a dropped query parameter the auth did
   not declare labels the view by its value: ``key`` and ``session`` are well-known secret names, but
@@ -37,13 +38,22 @@ request, before the auth runs, which of its declared names the call set. A heade
 client nor the call's view sets on all its requests (one call's ``X-Api-Key``) labels nothing: only a response's
 ``Vary`` tells such requests apart.
 
-The key is per process, so credential-partitioned entries in a persistent storage are not found again after a restart,
-nor is an entry whose response varies on a request header (``Vary``); they expire by their TTL like any other.
+The key is drawn when headgate is imported, and every header a stored request keeps is a digest under it, ``Accept``
+included, which every lookup compares: no entry in a persistent storage is found again after a restart, and each
+expires by its TTL. Processes forked after the import share the key, and so find each other's
+entries: of a credential told by its value (a static key's) whenever their clients were built, unguarded or with the
+default guard; and of an auth that is its own identity (a ``CachedTokenAuth``'s or a ``SigningAuth``'s by default)
+only when that identity was drawn before the fork, which a client with a cache built on it does (and, for a
+``CachedTokenAuth``, any use of it).
 """
 
+import functools
 import hashlib
 import hmac
 import secrets
+import sys
+import threading
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, override
 
@@ -52,6 +62,7 @@ import httpx2
 from headgate._core import EXPLICIT_HEADERS, CredentialCarrier, CredentialStamper, ExplicitHeaders
 from headgate._url import is_secret_param
 from headgate.cache._policy import Partition
+from headgate.security._addresses import deciders, forbidden_reason
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable
@@ -71,8 +82,8 @@ __all__ = [
 #: Headers that carry a credential whatever set them; never stored. Lower case.
 ALWAYS_SECRET_HEADERS: Final = frozenset({"authorization", "proxy-authorization", "cookie"})
 
-#: The key of partition labels and header digests: random per process, so neither is reversible nor comparable across
-#: processes.
+#: The key of partition labels and header digests, random: neither is reversible, nor comparable with another process's,
+#: except one forked from this process after the import, which shares the key and so the labels of a credential's value.
 _PARTITION_KEY: Final = secrets.token_bytes(32)
 
 #: The fragment prefix that marks a partition label in the URL hishel stores.
@@ -157,7 +168,7 @@ class CredentialScope:
         partition: Partition = Partition.CREDENTIAL,
         carriers: Iterable[CredentialCarrier] = (),
         client_headers: Iterable[str] = (),
-        guarded: bool = False,
+        guard: Guard | None = None,
     ) -> None:
         """Strip what *stamper* and *carriers* declare, and partition by their credentials under the default partition.
 
@@ -166,8 +177,9 @@ class CredentialScope:
         :class:`~headgate.security.CredentialStamper` and by the values otherwise. *client_headers* names the headers
         the client sets on every request, which label the partition by their values. The names are read once, here.
 
-        A *guarded* client (one that refuses private hosts) gets entries of its own under either partition, so it is
-        never served a body an unguarded client on the same storage fetched from a host it would refuse.
+        A client with a *guard* (it refuses private hosts) gets entries of its own under either partition, labeled by
+        the guard's check and resolver and whether its transport pins, so it is never served a body that an unguarded
+        client, or one whose guard admits more, fetched from a host it would refuse: a cache hit is not vetted.
         """
         sources = list(carriers)
         if stamper is not None:
@@ -192,24 +204,12 @@ class CredentialScope:
         self._represented_params = frozenset(represented_params)
         self._client_headers = frozenset(name.lower() for name in client_headers) - self._dropped_headers
         self._partitioned = partition is Partition.CREDENTIAL
-        # One label for every guarded client, since they all vet addresses alike; a configurable check needs its own.
-        self._guarded = (b"guarded",) if guarded else ()
+        self._guarded = () if guard is None else (b"guarded", _guard_label(guard))
 
     def view(self, request: httpx2.Request) -> tuple[httpx2.URL, httpx2.Headers]:
         """Return the URL and headers hishel gets for *request*: no credential, and its partition label if any."""
-        credentials: list[bytes] = []
-        kept_headers: list[tuple[bytes, bytes]] = []
         caller = request.extensions.get(CALLER_CREDENTIALS, _NOTHING_SET)
-        explicit = request.extensions.get(EXPLICIT_HEADERS)
-        view_headers = explicit.view if isinstance(explicit, ExplicitHeaders) else frozenset[str]()
-        for raw_name, raw_value in request.headers.raw:
-            name = raw_name.decode("latin-1").lower()
-            if name not in self._dropped_headers:
-                kept_headers.append((raw_name, _digest(b"value", name.encode("latin-1"), raw_value).encode()))
-                if name in self._client_headers or name in view_headers:
-                    credentials.extend((b"client", name.encode("latin-1"), raw_value))
-            elif name not in self._represented_headers or name in caller.headers:
-                credentials.extend((b"header", name.encode("latin-1"), raw_value))
+        kept_headers, credentials = self._view_headers(request, caller)
         url = request.url
         params = url.params.multi_items()
         kept_params: list[tuple[str, str]] = []
@@ -225,6 +225,28 @@ class CredentialScope:
         if len(kept_params) != len(params):
             stored = stored.copy_with(params=httpx2.QueryParams(tuple(kept_params)))
         return stored, httpx2.Headers(kept_headers)
+
+    def _view_headers(
+        self, request: httpx2.Request, caller: CallerCredentials
+    ) -> tuple[list[tuple[bytes, bytes]], list[bytes]]:
+        """Return *request*'s headers as hishel stores them, each a digest, and the credentials its label is made of."""
+        credentials: list[bytes] = []
+        kept_headers: list[tuple[bytes, bytes]] = []
+        explicit = request.extensions.get(EXPLICIT_HEADERS)
+        view_headers = explicit.view if isinstance(explicit, ExplicitHeaders) else frozenset[str]()
+        for raw_name, raw_value in request.headers.raw:
+            name = raw_name.decode("latin-1").lower()
+            if name not in self._dropped_headers:
+                kept_headers.append((raw_name, _digest(b"value", name.encode("latin-1"), raw_value).encode()))
+                if name in self._client_headers or name in view_headers:
+                    credentials.extend((b"client", name.encode("latin-1"), raw_value))
+            elif name not in self._represented_headers or name in caller.headers:
+                credentials.extend((b"header", name.encode("latin-1"), raw_value))
+        if "accept" not in request.headers:
+            # Every lookup compares Accept: none sent is a digest too, so it matches no entry a process started apart
+            # stored. A sent one is always kept, since no auth or middleware may declare it a credential.
+            kept_headers.append((b"accept", _digest(b"absent", b"accept").encode()))
+        return kept_headers, credentials
 
     def _label(self, credentials: list[bytes], secret_params: list[bytes]) -> str | None:
         """Return the fragment naming the request's partition, or ``None`` for a request with nothing to keep apart.
@@ -255,12 +277,100 @@ def credential_scope(
     *,
     middleware: Iterable[CredentialCarrier] = (),
     headers: Iterable[str] = (),
-    guarded: bool = False,
+    guard: Guard | None = None,
 ) -> CredentialScope:
     """Return the :class:`CredentialScope` for a client with *cache*, *auth*, *middleware* and client-wide *headers*.
 
-    A *guarded* client, one that refuses private hosts, gets entries of its own.
+    A client with a *guard*, one that refuses private hosts, gets entries of its own, apart from every other guard's.
     """
-    return CredentialScope(
-        auth, partition=cache.partition, carriers=middleware, client_headers=headers, guarded=guarded
-    )
+    return CredentialScope(auth, partition=cache.partition, carriers=middleware, client_headers=headers, guard=guard)
+
+
+#: What decides which hosts a guarded client reaches: its SSRF guard's address check and resolver, and whether its
+#: transport pins each connection to the addresses the guard vetted (one that does not looks the name up again).
+type Guard = tuple[object, object, bool]
+
+#: A guard's key: for each of its parts, the identities of the objects that decide it.
+type _GuardKey = tuple[tuple[int, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardEntry:
+    """A guard in use: its label, and a weak reference to each object its key names (``None`` for an immortal one)."""
+
+    #: The label its entries carry, drawn at random, once.
+    label: bytes
+    #: What reaches the key's objects, in its order, without keeping them alive.
+    refs: tuple[weakref.ref[object] | None, ...]
+
+
+#: Each guard in use, by its key. An entry holds no object of its guard, so a guard that reaches its own client (an
+#: SDK's method as the check) never keeps it alive; it goes when one of them is collected.
+_GUARD_LABELS: Final[dict[_GuardKey, _GuardEntry]] = {}
+#: Reentrant: a collection run while the table is locked may collect a guard's object, whose entry then goes.
+_GUARD_LABELS_LOCK: Final = threading.RLock()
+
+
+def _is_immortal(value: object) -> bool:
+    """Return whether *value* lives as long as the process, so its identity is never another object's."""
+    return value is None or value is True or value is False
+
+
+#: The label of the default guard's entries (the default check and resolver), one in every process: those forked from
+#: one that imported headgate share the partition key, and so its entries, whenever their clients were built.
+_DEFAULT_GUARD: Final = b"default"
+
+
+def _guard_label(guard: Guard) -> bytes:
+    """Return the label of *guard*'s entries: one per guard, so two guards that differ never share one.
+
+    The default guard's label is fixed (one for each pinning), so processes forked from one that imported headgate,
+    which share its partition key, share its entries whenever their clients were built; processes started apart share
+    no entry at all. Any other guard's is drawn at random, when its first client is built, so no two guards ever share
+    one, in one process or across forked ones (which share only the labels drawn before the fork). A guard is told by
+    the identities of the objects that decide it,
+    not by equality: a check or a resolver need not be hashable, and two that compare equal may still decide
+    differently. A Python method counts as its object and its function, so ``tenant.resolve`` read for each client is
+    one resolver; separate objects, however equal, are separate guards. An entry is taken only while each of its weak
+    references still reaches the object it was made for, so an object built later where one was collected never
+    inherits its label, whether or not the entry went: a weak reference's callback may never run, at the
+    interpreter's exit, say. A guard with an object that takes no weak reference (a slotted one, or a method of one)
+    draws a label of its own, shared with no client.
+    """
+    check, resolver, pinned = guard
+    if check is forbidden_reason and resolver is None:
+        return _DEFAULT_GUARD + (b":pinned" if pinned else b":unpinned")
+    objects = [deciders(part) for part in guard]
+    key = tuple(tuple(map(id, group)) for group in objects)
+    flat = [value for group in objects for value in group]
+    with _GUARD_LABELS_LOCK:
+        entry = _GUARD_LABELS.get(key)
+        if entry is not None and _still_reaches(entry, flat):
+            return entry.label
+        label = secrets.token_bytes(16)
+        forget = functools.partial(_forget_guard, key)
+        try:
+            refs = tuple(None if _is_immortal(value) else weakref.ref(value, forget) for value in flat)
+        except TypeError:
+            return label
+        _GUARD_LABELS[key] = _GuardEntry(label, refs)
+    return label
+
+
+def _still_reaches(entry: _GuardEntry, objects: list[object]) -> bool:
+    """Return whether each of *entry*'s references still reaches the one of *objects* in its place."""
+    return all(ref is None or ref() is obj for ref, obj in zip(entry.refs, objects, strict=True))
+
+
+def _forget_guard(key: _GuardKey, gone: weakref.ref[object]) -> None:
+    """Drop *key*'s entry, whose object *gone* reached was collected, unless a newer entry has taken its place.
+
+    Not while the interpreter exits: a daemon thread it froze may hold the lock, which would never be let go, and an
+    entry left behind is never taken, since its reference reaches nothing.
+    """
+    if sys.is_finalizing():
+        return
+    with _GUARD_LABELS_LOCK:
+        entry = _GUARD_LABELS.get(key)
+        if entry is not None and any(ref is gone for ref in entry.refs):
+            del _GUARD_LABELS[key]
