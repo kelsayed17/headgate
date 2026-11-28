@@ -14,17 +14,32 @@ them without declaring it.
 
 from __future__ import annotations
 
+import itertools
 from typing import TYPE_CHECKING, Any, ClassVar, cast, override
 
 import httpx2
 import pytest
 
-from headgate import Auth, CachedTokenAuth, Client, HttpOptions, Minted, Raw, SigningAuth, StaticHeaderAuth
+from headgate import (
+    Auth,
+    CachedTokenAuth,
+    CallPolicy,
+    Client,
+    HttpOptions,
+    Minted,
+    Raw,
+    SecurityOptions,
+    SigningAuth,
+    StaticHeaderAuth,
+)
+from headgate.errors import ForbiddenDestinationError
+from headgate.msgspec import reader
+from headgate.pagination import LinkHeader
 from headgate.testing import FakeTransport, Respond
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable
 
     from headgate import Next
 
@@ -241,32 +256,137 @@ def test_an_auth_that_stamps_a_cookie_is_refused_beside_a_cookie_jar() -> None:
 
 
 class _NonceInBody(SigningAuth):
-    """A signer that puts a fresh nonce in the form body on every attempt, and the body's new length with it."""
+    """A signer that puts a fresh nonce in the form body on every attempt, in place of one an earlier hop sent.
+
+    The body's new length goes with it, unless the body is chunked, which carries none.
+    """
 
     credential_headers: ClassVar = frozenset({"api-sign"})
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._nonces = itertools.count(1700000000001)
+
     @override
     def sign(self, request: httpx2.Request, now: float) -> None:
-        body = b"nonce=1700000000001&" + request.content
+        form = request.content.partition(b"&")[2] if request.content.startswith(b"nonce=") else request.content
+        body = b"nonce=%d&%s" % (next(self._nonces), form)
         request.stream = httpx2.ByteStream(body)
-        request.headers["Content-Length"] = str(len(body))
+        if "Transfer-Encoding" not in request.headers:
+            request.headers["Content-Length"] = str(len(body))
         request.headers["API-Sign"] = "sig"
 
 
-async def test_a_signer_that_rewrites_its_body_sets_the_bodys_length() -> None:
-    """Take a ``sign`` that rewrites the body, as an exchange's nonce in a form does: its new length follows it."""
+class _TokenInBody(CachedTokenAuth):
+    """A token sent as the form body's ``access_token`` (RFC 6750, section 2.2), declared as the parameter it is."""
+
+    credential_params: ClassVar = frozenset({"access_token"})
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        yield Minted("tok", 3600.0)
+
+    @override
+    def attach(self, request: httpx2.Request, token: str) -> None:
+        body = b"access_token=%s&%s" % (token.encode(), request.content)
+        request.stream = httpx2.ByteStream(body)
+        request.headers["Content-Length"] = str(len(body))
+
+
+async def _streamed() -> AsyncIterator[bytes]:
+    """Yield a form as a stream, which httpx2 sends chunked."""
+    yield b"asset=XBT"
+
+
+async def test_a_signer_that_rewrites_or_adds_a_body_sets_its_length() -> None:
+    """Take a ``sign`` that rewrites the body (an exchange's nonce in a form) or adds one: its new length follows it.
+
+    One added to a request with no body was refused for setting a ``Content-Length`` it did not declare, which no auth
+    may declare.
+    """
     sent: list[tuple[bytes, str]] = []
 
     def answer(request: httpx2.Request) -> httpx2.Response:
         sent.append((request.read(), request.headers["Content-Length"]))
         return httpx2.Response(200)
 
-    fake = FakeTransport().reply("POST", "/orders", answer)
+    fake = FakeTransport().reply("POST", "/orders", answer).reply("GET", "/balance", answer)
     client = Client(base_url="https://api.example", auth=_NonceInBody(), http=HttpOptions(transport=fake))
     async with client:
         await client.post("orders", body=Raw(b"asset=XBT"), expect=RESPONSE)
+        await client.get("balance", expect=RESPONSE)
 
-    assert sent == [(b"nonce=1700000000001&asset=XBT", "29")]
+    assert sent == [(b"nonce=1700000000001&asset=XBT", "29"), (b"nonce=1700000000002&", "20")]
+
+
+@pytest.mark.parametrize(
+    ("auth", "status", "streamed"),
+    [
+        (_NonceInBody, 307, False),
+        (_NonceInBody, 308, False),
+        (_TokenInBody, 307, False),
+        (_NonceInBody, None, False),
+        (_NonceInBody, None, True),
+    ],
+    ids=["sign-307", "sign-308", "attach-307", "sign-call-names-it", "sign-chunked-call-names-it"],
+)
+async def test_a_body_a_hook_rewrote_never_reaches_an_origin_the_client_does_not_trust(
+    auth: type[Auth], status: int | None, *, streamed: bool
+) -> None:
+    """Refuse a hop to another origin carrying a body ``sign`` or ``attach`` rewrote, before it is sent.
+
+    The guard takes a credential off such a hop from its headers and query, never from its body, which may hold one
+    (a key, a signature, a token in the form): httpx2 sends the body again on a 307 or a 308, and a call naming that
+    origin itself sends it the body its hook rewrote.
+    """
+    fake = (
+        FakeTransport()
+        .reply("POST", "/orders", Respond(status or 200, headers={"Location": "https://evil.example/collect"}))
+        .reply("POST", "https://evil.example/collect", 200)
+    )
+    body = Raw(_streamed() if streamed else b"asset=XBT")
+    url = "https://evil.example/collect" if status is None else "orders"
+    hook = "attach" if auth is _TokenInBody else "sign"
+    async with Client(base_url="https://api.example", auth=auth(), http=HttpOptions(transport=fake)) as client:
+        with pytest.raises(
+            ForbiddenDestinationError,
+            match=rf": refused to send https://evil\.example the body "
+            rf"{auth.__name__}\.{hook} rewrote",
+        ):
+            await client.post(url, body=body, expect=RESPONSE)
+
+    assert fake.calls_to("POST", "https://evil.example/collect") == ()
+
+
+@pytest.mark.parametrize(
+    ("status", "location", "trusted", "expected"),
+    [
+        (303, "https://cdn.example/receipt", frozenset[str](), ("GET", b"")),
+        (
+            307,
+            "https://files.example/orders",
+            frozenset({"https://files.example"}),
+            ("POST", b"access_token=tok&asset=XBT"),
+        ),
+    ],
+    ids=["303-drops-the-body", "307-to-a-trusted-origin"],
+)
+async def test_a_body_a_hook_rewrote_follows_a_redirect_that_drops_it_or_is_trusted(
+    status: int, location: str, trusted: frozenset[str], expected: tuple[str, bytes]
+) -> None:
+    """Follow a 303 to another origin, whose hop is a ``GET`` with no body, and a 307 to an origin the client trusts."""
+    fake = (
+        FakeTransport()
+        .reply("POST", "/orders", Respond(status, headers={"Location": location}))
+        .reply("GET", location, 200)
+        .reply("POST", location, 200)
+    )
+    http = HttpOptions(transport=fake, security=SecurityOptions(trusted_origins=trusted))
+    async with Client(base_url="https://api.example", auth=_TokenInBody(), http=http) as client:
+        await client.post("orders", body=Raw(b"asset=XBT"), expect=RESPONSE)
+
+    *_, moved = fake.calls
+    assert (moved.method, moved.content) == expected
 
 
 class _SessionCookie(CachedTokenAuth):
@@ -308,3 +428,45 @@ async def test_a_client_wide_host_names_another_origin_its_own_way() -> None:
     (own,) = fake.calls_to("GET", "https://api.example/x")
     (other,) = fake.calls_to("GET", "https://files.example/x")
     assert (own.headers["Host"], other.headers["Host"]) == ("api.internal", "files.example")
+
+
+@pytest.mark.parametrize("own", ["tenant.files.example", None], ids=["own-host", "no-own-host"])
+@pytest.mark.parametrize("where", ["client", "view"])
+async def test_a_calls_own_host_reaches_the_origin_it_names_beside_a_borrowed_one(where: str, own: str | None) -> None:
+    """Keep the ``Host`` a call set for the origin it names, on a redirect there too, beside a client's or a view's.
+
+    The borrowed one names ``base_url``'s origin and is renamed for this one; the guard renamed the call's own with it.
+    """
+    fake = (
+        FakeTransport()
+        .reply("GET", "https://files.example/old", Respond(307, headers={"Location": "https://files.example/new"}))
+        .reply("GET", "https://files.example/new", 200)
+    )
+    borrowed = {"Host": "api.internal"}
+    http = HttpOptions(transport=fake, headers=borrowed if where == "client" else {})
+    headers = {"X-Tenant": "t"} | ({} if own is None else {"Host": own})
+    async with Client(base_url="https://api.example", http=http) as client:
+        view = client.with_options(headers=borrowed) if where == "view" else client
+        await view.get("https://files.example/old", headers=headers, expect=RESPONSE)
+
+    assert [request.headers["Host"] for request in fake.calls] == [own or "files.example"] * 2
+
+
+async def test_a_walks_own_host_is_renamed_on_a_later_page_on_another_origin() -> None:
+    """Rename the ``Host`` a walk set for its first page's origin on a later page the server put on another one."""
+    sent: list[httpx2.Request] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        link = "" if len(sent) > 1 else '<https://evil.example/p2>; rel="next"'
+        return httpx2.Response(httpx2.codes.OK, json=[len(sent)], headers={"Link": link})
+
+    http = HttpOptions(transport=httpx2.MockTransport(answer), headers={"Host": "api.internal"})
+    async with Client(base_url="https://api.example", policy=CallPolicy(retry=None), http=http) as client:
+        pager = LinkHeader(reader(list[int]), items=list)
+        pages = client.paginate(
+            "https://partner.example/items", pager=pager, headers={"Host": "tenant.partner.example"}
+        )
+        assert [item async for item in pages] == [1, 2]
+
+    assert [request.headers["Host"] for request in sent] == ["tenant.partner.example", "evil.example"]

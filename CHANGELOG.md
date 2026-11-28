@@ -864,8 +864,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
   set one (a `Content-Length` for a streamed `Raw` body) and was redirected to another origin had it withheld, so
   over HTTP/2 its body went out empty, and over HTTP/1.1 h11 raised its own error, unwrapped; and a `Host` in
   `HttpOptions(headers=)` or a call's `headers=` made every redirect to another origin fail. A `Host` set for one
-  origin is renamed for the other one a hop reaches, as httpx2 renames it on a redirect. Nothing to write
-  differently.
+  origin is renamed for the other one a hop reaches, as httpx2 renames it on a redirect, while the `Host` a call sets
+  for the origin it names reaches that origin beside a client-wide or a view's one. Nothing to write differently.
 - `HttpOptions(proxy=)` refuses a URL that names no host, with `ValueError` where it is built:
   `"http:user:pw@proxy.example:8080"`, missing its `//`, or `"socks5://:1080"` was taken, and each call then failed
   with `TransportError` ("All connection attempts failed"). Write `"http://user:pw@proxy.example:8080"`.
@@ -915,6 +915,13 @@ change the public API; such changes are listed under **Changed** and **Removed**
   redirect. Add every name the hook sets to `credential_headers` or `credential_params` (headers compared
   case-insensitively); a name the request already carried is not counted, and `User-Agent`, `Content-Type` and the
   `Accept` headers need no declaration, and take none. The headers that frame a request are httpx2's.
+- A body an auth's hook rewrote goes to an origin the client trusts, and nowhere else. A `SigningAuth.sign` or a
+  `CachedTokenAuth.attach` that put a key, a signature or a token in the form (an `access_token` field, say) sent it
+  to another origin: httpx2 sends the body again on a 307 or a 308 redirect, and a call naming another origin was sent
+  the body its hook rewrote, while the credential guard takes a credential out of headers and the query, never out of
+  a body. Such a hop now raises `ForbiddenDestinationError` before it is sent; a 303, whose next hop is a `GET` with
+  no body, is followed as before. Put the origin in `SecurityOptions(trusted_origins=)` if the credential is meant
+  for it.
 - A query parameter a middleware declares in `credential_params`, and one an auth of your own declares there, is
   redacted from every URL headgate shows, httpx2's own `HTTP Request:` log line included: the client registers the
   names its auth and middleware declare when it is built. Only `QueryParamAuth`, `SigningAuth` and `CachedTokenAuth`

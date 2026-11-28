@@ -72,6 +72,13 @@ mint hop's redirect to any other origin is refused before it is sent, as `Forbid
 followed unsigned: the hop's own headers and form body (a client secret) are credentials the guard cannot tell apart,
 and httpx2 sends the body again on a 307 or 308.
 
+A body an auth's hook rewrote goes to a trusted origin only, for the same reason. A
+[`SigningAuth`](auth.md#signingauth)'s `sign` or a `CachedTokenAuth`'s `attach` that puts a nonce, a key, a signature
+or a token in the form makes a body the guard cannot take the credential out of, so a hop to another origin that would
+carry it, a 307 or 308 redirect or a call naming that origin itself, is refused before it is sent, as
+`ForbiddenDestinationError`. A 303, whose next hop is a `GET` with no body, is followed. A credential meant for that
+origin needs it in `trusted_origins`.
+
 Every [middleware](configuration.md#middleware) declares the credentials it stamps (a key, a token) the
 same way, with `credential_headers` and `credential_params`, each empty when it stamps none; `Client()` refuses one
 that does not. A middleware runs inside the transport stack, after the request hook, so

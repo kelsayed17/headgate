@@ -39,7 +39,7 @@ import httpx2
 from headgate._body import read_capped
 from headgate._core import (
     FRAMING,
-    NEVER_CREDENTIALS,
+    UNDECLARABLE,
     CallContext,
     Clock,
     Slot,
@@ -60,7 +60,7 @@ from headgate._failures import CallSite, loggable_url, mint_error, shorten, tran
 from headgate._url import redact_secrets, register_secret_params
 from headgate.errors import ClientConfigurationError
 from headgate.retry._policy import REPLAYABLE_BODY
-from headgate.security._credentials import CHAIN_ORIGIN, check_declarations
+from headgate.security._credentials import BODY_STAMPED, CHAIN_ORIGIN, check_declarations
 
 __all__ = [
     "AUTH_HOP",
@@ -446,8 +446,9 @@ def _check_mint(cls: type[CachedTokenAuth[Any]]) -> None:
     raise TypeError(msg)
 
 
-#: What a request carries before a hook stamps it: its header names (lower case, as httpx2 keys them) and its raw query.
-type Stamped = tuple[frozenset[str], bytes, tuple[tuple[str, ...], ...]]
+#: What a request carries before a hook stamps it: its header names (lower case, as httpx2 keys them), its raw query,
+#: the values of the headers that frame it, and its body's stream.
+type Stamped = tuple[frozenset[str], bytes, tuple[tuple[str, ...], ...], object]
 
 #: The headers that frame a request, in one order, so a hook's change to any of them is seen.
 _FRAMING_ORDER: Final = tuple(sorted(FRAMING))
@@ -456,7 +457,7 @@ _FRAMING_ORDER: Final = tuple(sorted(FRAMING))
 def stamped_names(request: httpx2.Request) -> Stamped:
     """Return what :func:`refuse_undeclared` compares *request* against after a hook stamps it."""
     framing = tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)
-    return frozenset(request.headers.keys()), request.url.query, framing
+    return frozenset(request.headers.keys()), request.url.query, framing, request.stream
 
 
 def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: Stamped) -> None:
@@ -465,9 +466,10 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
     *before* is :func:`stamped_names` of the request before the hook ran. The guard withholds only what is declared,
     so an undeclared name would follow the request to any origin; it is refused before anything is sent. Header names
     are compared case-insensitively. The query is parsed only when the hook changed it, since this runs on every
-    attempt.
+    attempt. A body the hook rewrote is marked (:data:`~headgate.security._credentials.BODY_STAMPED`), since it may
+    hold the credential, which the guard cannot take out of it: it goes to trusted origins only.
     """
-    headers, query, framing = before
+    headers, query, framing, stream = before
     now = tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)
     changed = [name for name, was, is_ in zip(_FRAMING_ORDER, framing, now, strict=True) if was != is_]
     # A body the hook rewrote (a fresh nonce in a form) carries its new length; beside a chunked body, HTTP forbids it.
@@ -480,8 +482,11 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
             "the credential to another name on the same address)"
         )
         raise TypeError(msg)
-    # A header that is never a credential is one a hook may set without declaring it.
-    added = frozenset(request.headers.keys()) - headers - NEVER_CREDENTIALS
+    if request.stream is not stream:
+        request.extensions[BODY_STAMPED] = f"{type(auth).__name__}.{hook}"
+    # A header that is never a credential is one a hook may set without declaring it; one that frames the request was
+    # judged above.
+    added = frozenset(request.headers.keys()) - headers - UNDECLARABLE
     undeclared = set(added - {name.lower() for name in auth.credential_headers}) if added else set[str]()
     if request.url.query != query:
         params = frozenset(request.url.params) - frozenset(httpx2.QueryParams(query))
@@ -776,11 +781,14 @@ class SigningAuth(Auth):
 
         *now* is the attempt's wall-clock time in Unix seconds, read from the client's timing (its ``wall_clock``), so
         a signer whose client is built under ``TestClock.install()`` signs on the test clock: sign with it rather than
-        ``time.time()``. It
-        runs once per attempt, so it may run several times on one request. The body is read (``request.content``). Set
-        only the headers and parameters this class declares, but for ``User-Agent``, ``Content-Type`` and the
-        ``Accept`` headers, which are never a credential and need no declaration; leave the ones that frame the
-        request (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2.
+        ``time.time()``. It runs once per attempt and per redirect hop, so it may run several times on one request.
+        The body is read (``request.content``); a redirect sends it again as this left it, so a ``sign`` that rewrites
+        the body (a fresh nonce in a form) replaces what it added before rather than adding to it. Set only the
+        headers and parameters this class declares, but for ``User-Agent``, ``Content-Type`` and the ``Accept``
+        headers, which are never a credential and need no declaration; leave the ones that frame the request
+        (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2, but for the
+        ``Content-Length`` of a body this rewrites. A body it rewrote goes to a trusted origin only: a hop to another
+        that would carry it raises :class:`~headgate.errors.ForbiddenDestinationError` before it is sent.
         """
 
     def skips(self, request: httpx2.Request) -> bool:
@@ -1180,7 +1188,9 @@ class CachedTokenAuth[TokenT = str](Auth):
 
         An override declares the headers it sets in :attr:`credential_headers`. The default sends a ``str`` token as
         ``Authorization: Bearer <token>``, and raises ``TypeError`` for any other, before setting anything: a token of
-        another type is attached by an override.
+        another type is attached by an override. One that puts the token in the body sets the body's new
+        ``Content-Length``, and that body goes to a trusted origin only: a hop to another that would carry it raises
+        :class:`~headgate.errors.ForbiddenDestinationError` before it is sent.
         """
         if not isinstance(token, str):
             msg = (

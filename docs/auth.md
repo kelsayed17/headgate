@@ -170,7 +170,10 @@ class ExchangeAuth(SigningAuth):
   is never a credential (`User-Agent`, `Content-Type`, the `Accept` headers) needs no declaration, and one that frames
   the request (`Host`, `Connection`, `Content-Length`, `Transfer-Encoding`) is httpx2's: setting or changing it raises
   `TypeError`, but for the `Content-Length` of a body `sign` rewrites (a fresh nonce in a form) on a request that is
-  not chunked.
+  not chunked. `sign` runs again on each redirect hop, over the body as it left it, so one that rewrites the body
+  replaces what it added before rather than adding to it. A body `sign` rewrote goes to a trusted origin only: a hop to
+  another that would carry it raises `ForbiddenDestinationError` before it is sent, since the
+  [credential guard](security.md#credentials-stay-on-your-origin) cannot take a credential out of a body.
 - `skips(request)` says a request is sent unsigned: by default, one already carrying a signed header or parameter.
   Override it for requests that need no signature, such as a provider's public reads.
 - `sign` and `skips` are the hooks. The flow, `async_auth_flow`, is final: it holds the guarantees above, so a subclass
@@ -269,7 +272,9 @@ endpoint. The API host's breaker records nothing for it.
   follow a request anywhere. The default declares `frozenset({"authorization"})`, and a class that keeps the default
   `attach` must keep `authorization` in its declaration, or the class definition fails: a 401 re-mints only for a
   request that carried a declared name. The parameters are withheld from untrusted origins like the headers, a 401 to a
-  request carrying one re-mints, and error messages redact them.
+  request carrying one re-mints, and error messages redact them. An `attach` that puts the token in the form body (an
+  `access_token` field) sets the body's new `Content-Length`, and that body goes to a trusted origin only, as a
+  signer's does.
 - `skips(request)` says a request needs no token (by default, one that already carries a token header or parameter).
 - `mint`, `attach` and `skips` are the hooks. The flow, `async_auth_flow`, and `reject_credential_rotation` are final:
   a subclass that overrides either fails when it is defined, and ty reports `override-of-final-method`. A header every

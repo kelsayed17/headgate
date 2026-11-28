@@ -37,6 +37,12 @@ as :class:`~headgate.errors.ForbiddenDestinationError` before it is sent, rather
 credentials are not only what the guard knows to remove (a client secret in a header of the flow's own, or in the form
 body, which httpx2 sends again on a 307 or 308).
 
+**A body an auth's hook rewrote** (marked with :data:`BODY_STAMPED`: a nonce, a key or a token a ``sign`` or an
+``attach`` put in the form) goes to trusted origins only, for the same reason: a hop to any other origin that carries
+it, a 307 or 308 redirect or a call naming that origin, is refused as
+:class:`~headgate.errors.ForbiddenDestinationError` before it is sent, since nothing here can take a credential out of
+a body.
+
 **A middleware's credentials**, and a :class:`~headgate.SigningAuth`'s signature, follow the same rule. Both are
 stamped inside the transport stack, once per attempt, after the request hooks, so they would reach a cross-origin
 redirect hop after the hook had checked it. The signature is one of the auth's declared credentials; a middleware
@@ -76,6 +82,11 @@ __all__ = ["CHAIN_ORIGIN", "CredentialGuard", "check_declarations"]
 #: to besides the trusted ones. An auth flow sets it on each request it yields; httpx2 hands a request's extensions to
 #: the redirects that follow it.
 CHAIN_ORIGIN: Final = "headgate.chain_origin"
+
+#: The request extension naming the hook (``Class.hook``) that rewrote a request's body, which may hold the credential
+#: (a key, a signature, a token in the form): the guard sends that body to a trusted origin only. httpx2 hands a
+#: request's extensions to the redirects that follow it, and sends the body again on a 307 or a 308.
+BODY_STAMPED: Final = "headgate.body_stamped"
 
 #: The headers withheld from an untrusted origin whatever the client's auth declares.
 _ALWAYS_WITHHELD: Final = frozenset({"authorization", "proxy-authorization", "cookie"})
@@ -171,7 +182,8 @@ class CredentialGuard:
         The middleware's are removed unless the origin is ``base_url``'s or a trusted one; an auth flow's chain origin
         is trusted for the auth's credentials only.
 
-        :raises ForbiddenDestinationError: for an auth flow's hop redirected off its chain origin.
+        :raises ForbiddenDestinationError: for an auth flow's hop redirected off its chain origin, and for a hop to an
+            origin it does not trust that carries a body the auth's hook rewrote.
         """
         origin = request.url.origin
         chain = request.extensions.get(CHAIN_ORIGIN)
@@ -185,12 +197,22 @@ class CredentialGuard:
         if origin not in self._trusted:
             _remove(request, self._middleware_headers, self._middleware_params)
         if not self.trusts(request):
+            stamped = request.extensions.get(BODY_STAMPED)
+            if stamped and ("content-length" in request.headers or "transfer-encoding" in request.headers):
+                msg = (
+                    f"refused to send {origin_text(origin)} the body {stamped} rewrote: the guard takes a credential "
+                    "off an origin it does not trust from the headers and the query, never from a body. Trust the "
+                    "origin (SecurityOptions(trusted_origins=)) if the credential is meant for it"
+                )
+                raise ForbiddenDestinationError(msg)
             _remove(request, self._headers, self._params)
             explicit = request.extensions.get(EXPLICIT_HEADERS)
             withheld = explicit.withheld_at(origin) if isinstance(explicit, ExplicitHeaders) else frozenset[str]()
             _remove(request, withheld - UNDECLARABLE, frozenset())
-            if self._sets_host or "host" in withheld:
-                # A Host set for another origin names this one, as httpx2 renames it on a redirect.
+            own = isinstance(explicit, ExplicitHeaders) and origin == explicit.origin and "host" in explicit.call
+            if (self._sets_host or "host" in withheld) and not own:
+                # A Host set for another origin names this one, as httpx2 renames it on a redirect; the one the call
+                # set for the origin it named is the call's own.
                 request.headers["Host"] = request.url.netloc.decode("ascii")
             if self._cookie_jar is not None:
                 httpx2.Cookies(self._cookie_jar).set_cookie_header(request)
