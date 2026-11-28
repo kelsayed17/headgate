@@ -315,7 +315,8 @@ class GuardBinding:
                 msg = (
                     "this AsyncCurlTransport already serves a client with a different SSRF guard "
                     "(SecurityOptions(block_private_hosts=..., resolver=..., check=...)): curl shares its DNS cache "
-                    "and connections across requests, so give each client its own transport"
+                    "and connections across requests, so give each client its own transport, or give them the same "
+                    "check and resolver objects"
                 )
                 raise ValueError(msg)
             if guard is not None and self._address_options:

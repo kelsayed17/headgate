@@ -17,6 +17,7 @@ import dataclasses
 import gc
 import math
 import os
+import platform
 import sys
 import weakref
 from dataclasses import dataclass
@@ -27,8 +28,9 @@ import pytest
 
 from headgate import CallPolicy, Client, HttpCache, HttpOptions, Method, SecurityOptions, as_bytes
 from headgate._core import CallContext, CallInfo
+from headgate._user_agent import headgate_version
 from headgate.cache import Partition
-from headgate.cache._credentials import _GUARD_LABELS, CredentialScope, _GuardEntry
+from headgate.cache._credentials import _GUARD_LABELS, CredentialScope, _guard_label, _GuardEntry
 from headgate.errors import ForbiddenDestinationError
 from headgate.events import CacheOutcome
 from headgate.security import forbidden_reason
@@ -548,10 +550,12 @@ def test_a_guards_object_collected_while_the_interpreter_exits_leaves_its_entry(
         _GUARD_LABELS.pop(key, None)
 
 
-#: A process that builds a guard after it forks, and prints whether its child drew a label of its own for another one.
-_FORKED_LABELS: Final = """
+#: A process that forks, then prints whether its child drew a label of its own for a guard of its own, and the
+#: default guard's label of the parent's.
+_FORKED_LABELS: Final = r"""
 import os
 from headgate.cache._credentials import _guard_label
+from headgate.security import forbidden_reason
 
 
 class Check:
@@ -559,30 +563,55 @@ class Check:
         return None
 
 
+def labels():
+    return _guard_label((Check(), None, True)).hex().encode(), _guard_label((forbidden_reason, None, True))
+
+
 read, write = os.pipe()
 if (child := os.fork()) == 0:
-    os.write(write, _guard_label((Check(), None, True)))
+    os.close(read)
+    os.write(write, b"\n".join(labels()))
     os._exit(0)
+os.close(write)
+with os.fdopen(read, "rb") as answer:
+    own, default = answer.read().split(b"\n")
 os.waitpid(child, 0)
-print(os.read(read, 64) != _guard_label((Check(), None, True)))
+mine, parents_default = labels()
+print(own != mine, default == parents_default)
 """
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="only a platform with fork() forks a process")
-async def test_a_forked_process_never_draws_a_label_its_parent_draws() -> None:
-    """Draw each guard's label at random, so a process forked from another draws labels of its own.
+async def test_a_forked_process_draws_labels_of_its_own_but_the_default_guards() -> None:
+    """Draw a guard's label at random, so a forked process draws its own, and fix the default guard's, which it shares.
 
     Labels were counted from 0 in each process, so the first guard built in each worker forked after the import (by a
     server that preloads its app) drew the label of every sibling's first, whatever its check: a strict worker's
-    client was served, from a storage they shared, what a laxer worker's had fetched.
+    client was served, from a storage they shared, what a laxer worker's had fetched. The default guard decides alike
+    in every process on one headgate and one Python, so its workers share its entries, as in 0.12.1.
     """
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-c", _FORKED_LABELS, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
     )
-    stdout, stderr = await process.communicate()
+    async with asyncio.timeout(60):
+        stdout, stderr = await process.communicate()
 
     assert process.returncode == 0, stderr.decode()
-    assert stdout.decode().strip() == "True"
+    assert stdout.decode().split() == ["True", "True"]
+
+
+def test_the_default_guard_has_one_label_on_one_headgate_and_python_for_each_pinning() -> None:
+    """Label the default guard's entries by headgate's and Python's versions and the pinning, the same in each process.
+
+    The default check's verdicts come from headgate's code and Python's ``ipaddress``, so processes on other versions
+    keep apart, and a client whose transport looks names up again keeps apart from one whose transport pins.
+    """
+    pinned = _guard_label((forbidden_reason, None, True))
+
+    assert pinned == _guard_label((forbidden_reason, None, True))
+    assert pinned != _guard_label((forbidden_reason, None, False))
+    assert headgate_version().encode() in pinned
+    assert platform.python_version().encode() in pinned
 
 
 class _Rebinding:

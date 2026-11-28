@@ -44,8 +44,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
   are given the same check and resolver objects, and two equal but separate ones (or a C extension's method, read
   twice) keep apart: build each once, and pass that object. A check or a resolver that takes no weak reference (a
   slotted object, or a method of one) gets entries shared with no other client. A guard that reaches its own client,
-  an SDK's own method as the check, does not keep the client alive. Labels are drawn at random, so the workers of a
-  server that imports headgate before it forks them (a preloaded app), sharing one storage, never take each other's.
+  an SDK's own method as the check, does not keep the client alive. The default guard's entries are labeled by
+  headgate's and Python's versions and the pinning, so every process on those versions shares them, as all shared
+  0.12.1's one label. Any other guard's label is drawn at random where its first client is built, so the workers of
+  a server that forks them (a preloaded app) never take each other's, and share that guard's entries only when its
+  first client was built before the fork.
 - `headgate.CallUrl`, `headgate.RawContent`, `headgate.UploadFiles` and `headgate.UploadFile`, the types of a verb's
   URL, of `Raw(content)`, of `Multipart(files)` and of one file in it, which their signatures named but nothing
   exported: a wrapper writes

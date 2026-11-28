@@ -92,7 +92,8 @@ auth is. Labels can be neither reversed nor compared across processes, so creden
 persistent storage are not found again after a restart; they expire by their TTL. That holds for a client-wide header
 that is no credential too (`Accept-Language`, say): only a request with no credential and no client-wide header is
 unpartitioned, and found again after a restart. Processes forked from one that had imported headgate share its key,
-though, so they find each other's entries of one credential.
+though, so they find each other's entries of a credential told by its value (a static key); an auth that is its own
+identity (a `CachedTokenAuth` or a `SigningAuth`, by default) shares them only when it was made before the fork.
 
 A `CachedTokenAuth` partitions by the long-lived credential, not the short-lived token, so a refresh keeps its entries.
 By default each instance is its own identity; override `credential_identity()` to return the credential's secret
@@ -110,7 +111,10 @@ over transports that alike pin each connection to the addresses the guard vetted
 object and its function, so `resolver=dns.resolve` given to two clients is one resolver; two equal but separate
 objects (two `functools.partial` built alike, or a C extension's method read twice) keep apart, so build each once and
 pass that object to every client. A check or a resolver that takes no weak reference (a slotted object, or a method
-of one) gets entries of its own, shared with no other client.
+of one) gets entries of its own, shared with no other client. The default guard (the default check and resolver) is
+the same in every process on one headgate and one Python, so its entries are shared across processes, forked or not;
+any other guard's label is drawn at random where its first client is built, so processes share its entries only when
+they were forked after that.
 
 ## Credentials are never stored
 
