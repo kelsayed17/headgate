@@ -241,9 +241,11 @@ class CredentialScope:
                     credentials.extend((b"client", name.encode("latin-1"), raw_value))
             elif name not in self._represented_headers or name in caller.headers:
                 credentials.extend((b"header", name.encode("latin-1"), raw_value))
-        if "accept" not in request.headers:
-            # Every lookup compares Accept: none sent is a digest too, so it matches no entry another process stored.
-            kept_headers.append((b"accept", _digest(b"absent", b"accept").encode()))
+        if "accept" not in request.headers or "accept" in self._dropped_headers:
+            # Every lookup compares Accept: none sent, or one a credential declares and the view drops, is a digest
+            # too, so it matches no entry a process started apart stored.
+            marker = b"dropped" if "accept" in request.headers else b"absent"
+            kept_headers.append((b"accept", _digest(marker, b"accept").encode()))
         return kept_headers, credentials
 
     def _label(self, credentials: list[bytes], secret_params: list[bytes]) -> str | None:

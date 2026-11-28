@@ -636,7 +636,6 @@ def _curl_timeout(timeout: Mapping[str, float | None]) -> tuple[float, float] | 
 
 
 @functools.cache
-@functools.cache
 def _httpx_default_headers() -> tuple[tuple[str, str], ...]:
     """Return the headers httpx2 and headgate add to a request the caller gave none.
 
