@@ -56,7 +56,7 @@ from headgate._core import (
     ExplicitHeaders,
     check_not_letters,
     origin_text,
-    refuse_never_credentials,
+    refuse_undeclarable,
 )
 from headgate._url import register_secret_params
 from headgate.errors import ForbiddenDestinationError
@@ -83,6 +83,7 @@ _ALWAYS_WITHHELD: Final = frozenset({"authorization", "proxy-authorization", "co
 def check_declarations(owner: str, **declared: object) -> None:
     """Raise ``TypeError`` unless every value in *declared* is a frozenset of names (``str``), naming *owner*.
 
+    A declared header that is never a credential raises ``ValueError`` (:func:`~headgate._core.refuse_undeclarable`).
     A bare ``str`` iterates as its letters, so ``credential_headers = "x-api-key"`` would withhold no real header, and
     so would ``frozenset("x-api-key")``, a set of nothing but letters (:func:`~headgate._core.check_not_letters`).
     """
@@ -92,7 +93,7 @@ def check_declarations(owner: str, **declared: object) -> None:
             raise TypeError(msg)
         check_not_letters(f"{owner}.{attribute}", names)
         if attribute == "credential_headers":
-            refuse_never_credentials(f"{owner}.{attribute}", names)
+            refuse_undeclarable(f"{owner}.{attribute}", names)
 
 
 class CredentialGuard:
@@ -122,6 +123,7 @@ class CredentialGuard:
         declare are registered as secret, so every URL headgate shows, httpx2's own log line included, redacts them.
 
         :raises TypeError: for an *auth* whose declarations are not frozensets of names.
+        :raises ValueError: for an *auth* that declares a header that is never a credential.
         """
         headers = set(_ALWAYS_WITHHELD)
         headers.update({name.lower() for name in http.headers} - NEVER_CREDENTIALS)

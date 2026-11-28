@@ -38,6 +38,7 @@ import httpx2
 
 from headgate._body import read_capped
 from headgate._core import (
+    UNDECLARABLE,
     CallContext,
     Clock,
     Slot,
@@ -49,7 +50,7 @@ from headgate._core import (
     current_timing,
     named,
     origin_text,
-    refuse_never_credentials,
+    refuse_undeclarable,
     sealed,
     type_text,
 )
@@ -461,7 +462,8 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
     attempt.
     """
     headers, query = before
-    added = frozenset(request.headers.keys()) - headers
+    # A header that is never a credential (and httpx2's own) is one a hook may set without declaring it.
+    added = frozenset(request.headers.keys()) - headers - UNDECLARABLE
     undeclared = set(added - {name.lower() for name in auth.credential_headers}) if added else set[str]()
     if request.url.query != query:
         params = frozenset(request.url.params) - frozenset(httpx2.QueryParams(query))
@@ -545,11 +547,11 @@ class StaticHeaderAuth(Auth):
         :raises TypeError: for *headers* that do not map names to ``str`` values, such as a list of pairs.
         :raises ValueError: for no headers, which would stamp nothing: pass ``auth=None`` for a client without a key;
             for a header named more than once, in any case; for a name that is not an HTTP token, or a value holding
-            CR, LF or NUL, which no request can carry; and for ``User-Agent``, ``Content-Type`` or an ``Accept``
-            header, which name the client, the body or the format it wants, never a credential.
+            CR, LF or NUL, which no request can carry; and for ``User-Agent``, ``Content-Type``, an ``Accept`` header
+            or one httpx2 sets itself (``Host``, ``Connection``, ...), never a credential.
         """
         check_default_headers("headers", headers)
-        refuse_never_credentials("StaticHeaderAuth(headers=)", headers)
+        refuse_undeclarable("StaticHeaderAuth(headers=)", headers)
         _refuse_empty(self, headers, "header")
         self._headers = dict(headers)
 
@@ -724,7 +726,8 @@ class SigningAuth(Auth):
         a signer whose client is built under ``TestClock.install()`` signs on the test clock: sign with it rather than
         ``time.time()``. It
         runs once per attempt, so it may run several times on one request. The body is read (``request.content``). Set
-        only the headers and parameters this class declares.
+        only the headers and parameters this class declares, but for ``User-Agent``, ``Content-Type`` and the
+        ``Accept`` headers, which are never a credential and need no declaration.
         """
 
     def skips(self, request: httpx2.Request) -> bool:

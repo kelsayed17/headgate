@@ -31,6 +31,7 @@ from headgate._core._events import (
 from headgate._core._home import rehome
 from headgate._core._kinds import (
     NEVER_CREDENTIALS,
+    UNDECLARABLE,
     check_callable,
     check_collection,
     check_default_headers,
@@ -50,9 +51,9 @@ from headgate._core._kinds import (
     is_type,
     named,
     option_text,
-    refuse_never_credentials,
     refuse_pickle,
     refuse_subclass,
+    refuse_undeclarable,
     sealed,
     type_text,
 )
@@ -89,6 +90,7 @@ __all__ = [
     "SENDING",
     "SILENT",
     "SYSTEM_TIMING",
+    "UNDECLARABLE",
     "AttemptFinished",
     "BreakerChanged",
     "BreakerState",
@@ -148,9 +150,9 @@ __all__ = [
     "policy_disabled",
     "policy_is_disabled",
     "progress_of",
-    "refuse_never_credentials",
     "refuse_pickle",
     "refuse_subclass",
+    "refuse_undeclarable",
     "rehome",
     "retry_after_of",
     "sealed",

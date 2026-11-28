@@ -12,6 +12,7 @@ import httpx2
 
 __all__ = [
     "NEVER_CREDENTIALS",
+    "UNDECLARABLE",
     "check_callable",
     "check_collection",
     "check_default_headers",
@@ -31,9 +32,9 @@ __all__ = [
     "is_type",
     "named",
     "option_text",
-    "refuse_never_credentials",
     "refuse_pickle",
     "refuse_subclass",
+    "refuse_undeclarable",
     "sealed",
     "type_text",
 ]
@@ -358,23 +359,29 @@ def check_names(option: str, value: object, wanted: str, *, kind: type | tuple[t
 
 
 #: The headers that name the client, the body or the format it wants, never a caller: a client sends them to every
-#: origin, and none is a credential an auth or a middleware may declare. Lower case.
+#: origin. Lower case.
 NEVER_CREDENTIALS: Final = frozenset({"user-agent", "content-type", "accept", "accept-encoding", "accept-language"})
 
+#: The headers no auth or middleware may declare a credential, and a hook may set without declaring: those that are
+#: never one, and those httpx2 itself puts on a request (``Host``, ``Connection``, a body's ``Content-Length`` or
+#: ``Transfer-Encoding``) before any auth runs. Lower case.
+UNDECLARABLE: Final = NEVER_CREDENTIALS | {"host", "connection", "content-length", "transfer-encoding"}
 
-def refuse_never_credentials(where: str, names: Collection[str]) -> None:
-    """Refuse declared credential header *names* that are among :data:`NEVER_CREDENTIALS`, naming *where*.
 
-    Such a header goes to every origin and keeps no cache entry apart; httpx2 sets three of them before an auth does,
-    so an auth's never replaced those. Declared, one was dropped from what the cache compares, which hid a variant.
+def refuse_undeclarable(where: str, names: Collection[str]) -> None:
+    """Refuse declared credential header *names* that are among :data:`UNDECLARABLE`, naming *where*.
 
-    :raises ValueError: naming *where*, the headers, and where to set them instead.
+    The request already carries a header httpx2 sets when an auth runs, so declared, it made every request look
+    signed by its caller: a ``SigningAuth`` signed nothing. And a header that is never a credential, declared, was
+    dropped from what the cache compares, so requests that differed only in it were served one entry.
+
+    :raises ValueError: naming *where*, the headers, and what to write instead.
     """
-    if named := sorted({name.lower() for name in names} & NEVER_CREDENTIALS):
+    if named := sorted({name.lower() for name in names} & UNDECLARABLE):
         msg = (
-            f"{where} declares {', '.join(named)}, which names the client, the body or the format it wants, never a "
-            "credential: set it with HttpOptions(headers=...) or a call's headers= (a User-Agent with "
-            "HttpOptions(user_agent=...)), and declare only what carries a credential"
+            f"{where} declares {', '.join(named)}, which the client or httpx2 sets on requests, never a credential: "
+            "declare only what carries one; a hook may set it without declaring it, and a fixed value goes in "
+            "HttpOptions(headers=...) or a call's headers= (a User-Agent in HttpOptions(user_agent=...))"
         )
         raise ValueError(msg)
 

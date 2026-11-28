@@ -50,7 +50,9 @@ class Middleware(CredentialCarrier, Protocol):
     properties: ``credential_headers: frozenset[str]``, the names of the headers it sets (compared case-insensitively),
     and ``credential_params: frozenset[str]``, the names of the query parameters it sets. An empty frozenset means it
     stamps none of that kind. The client withholds them from any untrusted origin, a cross-origin redirect hop included
-    (see the module docstring). ``Client()`` refuses a middleware that does not declare both, or is not async.
+    (see the module docstring). ``Client()`` refuses a middleware that does not declare both, or is not async, and one
+    that declares ``User-Agent``, ``Content-Type``, an ``Accept`` header or one httpx2 sets itself (``Host``, ...),
+    which is never a credential: it may set such a header without declaring it.
     """
 
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:

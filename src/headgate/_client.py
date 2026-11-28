@@ -385,7 +385,9 @@ class Client:
             whose ``notify`` is, and a *base_url*, *policy* or *http* that is not the kind it names.
         :raises ValueError: for a *base_url* a call's path cannot be joined onto: one with no scheme or host
             (``"api.example.com"``), a scheme other than http and https, a query or fragment, or a user or password;
-            and for an ``HttpOptions(headers=)`` header the *auth* sets itself, which would turn the auth off.
+            for an ``HttpOptions(headers=)`` header the *auth* sets itself, which would turn the auth off; and for an
+            *auth* or a middleware that declares ``User-Agent``, ``Content-Type``, an ``Accept`` header or one httpx2
+            sets itself (``Host``, ``Connection``, ...) as a credential, which it never is.
         """
         check_kind("base_url", base_url, str, "the API root, such as 'https://api.example.com/v1'")
         check_base_url(base_url)

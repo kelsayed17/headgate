@@ -45,7 +45,7 @@ from headgate._core import (
     origin_of,
     origin_text,
     path_has_fragment,
-    refuse_never_credentials,
+    refuse_undeclarable,
     sealed,
 )
 from headgate._failures import DEFAULT_REQUEST_ID_HEADERS, shorten
@@ -587,7 +587,7 @@ def check_middleware(middleware: Iterable[object]) -> None:
                 raise TypeError(msg)
             check_not_letters(f"{name}.{attribute}", names)
             if attribute == "credential_headers":
-                refuse_never_credentials(f"{name}.{attribute}", names)
+                refuse_undeclarable(f"{name}.{attribute}", names)
         # A function or partial is asked itself; an object, through its bound __call__.
         if not (inspect.iscoroutinefunction(item) or (callable(item) and inspect.iscoroutinefunction(item.__call__))):
             msg = (
@@ -676,10 +676,10 @@ class HttpOptions:
       HTTP/2 ``httpx2.AsyncHTTPTransport``. The client closes the transport when it closes; a curl transport that
       several clients share is closed with the last of them, and ``Client()`` raises ``ValueError`` on a closed one.
     * ``headers``: sent on every request to ``base_url``'s origin and the ``trusted_origins``; any other origin gets
-      only ``User-Agent`` and the ``Accept`` headers among them. A call's ``headers=`` wins a clash. They are merged
-      by name, so each is named once: one named twice, in any case, raises ``ValueError``, as does a name that is not
-      an HTTP token and a value holding CR, LF or NUL, which no request can carry. ``Client()`` raises ``ValueError``
-      for one its auth sets itself, since the auth would take it as the caller's credential.
+      only ``User-Agent``, ``Content-Type`` and the ``Accept`` headers among them. A call's ``headers=`` wins a clash.
+      They are merged by name, so each is named once: one named twice, in any case, raises ``ValueError``, as does a
+      name that is not an HTTP token and a value holding CR, LF or NUL, which no request can carry. ``Client()``
+      raises ``ValueError`` for one its auth sets itself, since the auth would take it as the caller's credential.
     * ``follow_redirects`` and ``max_redirects``: the client's default, which a call can override, and the hop limit.
       httpx2 counts an auth flow's hops in the same history as redirects, so each request a
       :class:`~headgate.CachedTokenAuth` mint sends, and a 401 it re-mints after, uses one of ``max_redirects`` too.

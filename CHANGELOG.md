@@ -87,14 +87,17 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ### Changed
 
-- An auth or a middleware may not declare `User-Agent`, `Content-Type`, `Accept`, `Accept-Encoding` or
-  `Accept-Language` as a credential header: `StaticHeaderAuth({..., "Accept": ...})` raises `ValueError` where it is
-  built, an auth class declaring one where it is defined, and a middleware declaring one where a client is built with
-  it. Such a header names the client, the body or the format it wants, never a caller. httpx2 sets `User-Agent`,
-  `Accept` and `Accept-Encoding` before an auth does, so a `StaticHeaderAuth`'s was never sent; and any of them,
-  declared, was dropped from what the cache compares, so requests that differed only in it could be served one
-  another's entry. Set it with `HttpOptions(headers=...)` or a
-  call's `headers=`, and a `User-Agent` with `HttpOptions(user_agent=...)`.
+- An auth or a middleware may not declare `User-Agent`, `Content-Type`, `Accept`, `Accept-Encoding`,
+  `Accept-Language`, or a header httpx2 sets itself (`Host`, `Connection`, `Content-Length`, `Transfer-Encoding`), as
+  a credential header. `StaticHeaderAuth({..., "Accept": ...})` raises `ValueError` where it is built, an auth class
+  declaring one where it is defined, an auth declaring one through a property and a middleware declaring one where a
+  client is built with it, and an auth declaring one where `CassetteFilter(auths=)` is built. The first five name the
+  client, the body or the format it wants, never a caller: httpx2 sets `User-Agent`, `Accept` and `Accept-Encoding`
+  before an auth does, so a `StaticHeaderAuth`'s was never sent, and any of them, declared, was dropped from what the
+  cache compares, so requests that differed only in it could be served one another's entry. Every request carries
+  the last four when an auth runs, so a `SigningAuth` declaring one (a SigV4 signer's `host`) took every request for
+  one its caller had signed, and signed none. A hook may set any of them without declaring it; a fixed value goes in
+  `HttpOptions(headers=...)` or a call's `headers=`, and a `User-Agent` in `HttpOptions(user_agent=...)`.
 - `Client(auth=)` takes a `headgate.Auth`. A plain `httpx2.Auth`, `httpx2.BasicAuth` and `httpx2.DigestAuth` included,
   raises `TypeError` when the client is built, since it declares nothing the guard could withhold from another origin:
   subclass `headgate.Auth` and declare what it stamps, or write `StaticHeaderAuth({"Authorization": ...})` for a fixed
@@ -894,7 +897,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
   header or query parameter it does not declare raises `TypeError` naming it, before the request is sent: the guard
   withholds only declared names, so a signer that also set `X-Api-Key` sent that long-lived key along a cross-origin
   redirect. Add every name the hook sets to `credential_headers` or `credential_params` (headers compared
-  case-insensitively); a name the request already carried is not counted.
+  case-insensitively); a name the request already carried is not counted, and `User-Agent`, `Content-Type`, the
+  `Accept` headers and those httpx2 sets itself (`Host`, `Connection`, ...) need no declaration, and take none.
 - A query parameter a middleware declares in `credential_params`, and one an auth of your own declares there, is
   redacted from every URL headgate shows, httpx2's own `HTTP Request:` log line included: the client registers the
   names its auth and middleware declare when it is built. Only `QueryParamAuth`, `SigningAuth` and `CachedTokenAuth`
