@@ -108,8 +108,8 @@ over transports that alike pin each connection to the addresses the guard vetted
 `HttpOptions(transport=...)` looks a name up again after the guard's look). A method of a Python class counts as its
 object and its function, so `resolver=dns.resolve` given to two clients is one resolver; two equal but separate
 objects (two `functools.partial` built alike, or a C extension's method read twice) keep apart, so build each once and
-pass that object to every client. A check or a resolver that takes no weak reference (a slotted object) gets entries
-of its own, shared with no other client.
+pass that object to every client. A check or a resolver that takes no weak reference (a slotted object, or a method
+of one) gets entries of its own, shared with no other client.
 
 ## Credentials are never stored
 

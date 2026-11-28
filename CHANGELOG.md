@@ -43,8 +43,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
   and its function (`resolver=dns.resolve` given to two clients is one resolver), so clients share entries when they
   are given the same check and resolver objects, and two equal but separate ones (or a C extension's method, read
   twice) keep apart: build each once, and pass that object. A check or a resolver that takes no weak reference (a
-  slotted object) gets entries shared with no other client. A guard that reaches its own client, an SDK's own method
-  as the check, does not keep the client alive.
+  slotted object, or a method of one) gets entries shared with no other client. A guard that reaches its own client,
+  an SDK's own method as the check, does not keep the client alive.
 - `headgate.CallUrl`, `headgate.RawContent`, `headgate.UploadFiles` and `headgate.UploadFile`, the types of a verb's
   URL, of `Raw(content)`, of `Multipart(files)` and of one file in it, which their signatures named but nothing
   exported: a wrapper writes

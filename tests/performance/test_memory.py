@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import itertools
+import sysconfig
 import tracemalloc
 from typing import TYPE_CHECKING, override
 
@@ -231,6 +232,13 @@ async def test_repeated_cache_hits_retain_nothing() -> None:
         await storage.close()
 
 
+@pytest.mark.skipif(
+    bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
+    reason=(
+        "free-threaded CPython counts, at a collection, the containers SQLite's worker thread made and this thread "
+        "dropped as cyclic trash, when its collector merges their counts; a build with a GIL measures a hit exactly"
+    ),
+)
 async def test_a_cache_hit_leaves_no_reference_cycle() -> None:
     """Free everything a GET served from the HTTP cache allocated when it returns, by reference counting alone."""
     storage = AsyncSqliteStorage(connection=await anysqlite.connect(":memory:"))

@@ -46,6 +46,7 @@ import hashlib
 import hmac
 import itertools
 import secrets
+import sys
 import threading
 import types
 import weakref
@@ -301,7 +302,8 @@ def _deciders(part: object) -> tuple[object, ...]:
 
     Each read of ``tenant.resolve`` builds a new method, equal to the last: its object and its function are what stay.
     """
-    if isinstance(part, types.MethodType):
+    # Its exact type, not isinstance: a proxy that forwards __class__ is no method of what it wraps.
+    if type(part) is types.MethodType:
         return (part.__self__, part.__func__)
     return (part,)
 
@@ -320,8 +322,8 @@ def _guard_label(guard: Guard) -> bytes:
     one resolver; separate objects, however equal, are separate guards. An entry is taken only while each of its weak
     references still reaches the object it was made for, so an object built later where one was collected never
     inherits its label, whether or not the entry went: a weak reference's callback may never run, at the
-    interpreter's exit, say. A guard with an object that takes no weak reference (a slotted one) draws a label of its
-    own, shared with no client.
+    interpreter's exit, say. A guard with an object that takes no weak reference (a slotted one, or the object of a
+    method) draws a label of its own, shared with no client.
     """
     objects = [_deciders(part) for part in guard]
     key = tuple(tuple(map(id, group)) for group in objects)
@@ -346,7 +348,13 @@ def _still_reaches(entry: _GuardEntry, objects: list[object]) -> bool:
 
 
 def _forget_guard(key: _GuardKey, gone: weakref.ref[object]) -> None:
-    """Drop *key*'s entry, whose object *gone* reached was collected, unless a newer entry has taken its place."""
+    """Drop *key*'s entry, whose object *gone* reached was collected, unless a newer entry has taken its place.
+
+    Not while the interpreter exits: a daemon thread it froze may hold the lock, which would never be let go, and an
+    entry left behind is never taken, since its reference reaches nothing.
+    """
+    if sys.is_finalizing():
+        return
     with _GUARD_LABELS_LOCK:
         entry = _GUARD_LABELS.get(key)
         if entry is not None and any(ref is gone for ref in entry.refs):

@@ -846,8 +846,19 @@ def test_a_base_url_httpx2_cannot_read_is_refused_without_quoting_it() -> None:
         (httpx2.URL("https://cdn.example/s3cret/path"), "'https://cdn.example/…'"),
         (" https://cdn.example/s3cret", "' https://cdn.example/…'"),
         ('"https://cdn.example/s3cret"', "'\"https://cdn.example/…'"),
+        ("cdn.example//bot1:s3cret/x", "'cdn.example/…'"),
+        ("cdn.example:8443//bot1:s3cret/x", "'cdn.example:8443/…'"),
     ],
-    ids=["password", "query-key", "path-token", "url", "leading-space", "quoted"],
+    ids=[
+        "password",
+        "query-key",
+        "path-token",
+        "url",
+        "leading-space",
+        "quoted",
+        "doubled-slash",
+        "port-doubled-slash",
+    ],
 )
 def test_a_trusted_origin_that_is_no_origin_is_refused_without_its_secret(origin: str | httpx2.URL, shown: str) -> None:
     """Refuse a trusted origin with a user, a query or a path, showing its scheme and host: never a secret in them.

@@ -16,6 +16,7 @@ import asyncio
 import dataclasses
 import gc
 import math
+import sys
 import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast, override
@@ -525,6 +526,27 @@ def test_a_guards_label_is_never_inherited_by_an_object_built_where_one_was_coll
         _GUARD_LABELS.pop(key, None)
 
 
+def test_a_guards_object_collected_while_the_interpreter_exits_leaves_its_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Leave a guard's entry in the table when its object is collected while the interpreter exits.
+
+    A daemon thread frozen at exit may hold the table's lock, so dropping the entry waited on it and the process never
+    exited; an entry left behind is never taken, since its reference reaches nothing.
+    """
+    check, resolver, pinned = _Judge(), _Names(x="8.8.8.8"), True
+    CredentialScope(guard=(check, resolver, pinned))
+    key = ((id(check),), (id(resolver),), (id(pinned),))
+    entry = _GUARD_LABELS[key]
+    monkeypatch.setattr(sys, "is_finalizing", lambda: True)
+    try:
+        del check
+        assert _GUARD_LABELS.get(key) is entry
+    finally:
+        monkeypatch.undo()
+        _GUARD_LABELS.pop(key, None)
+
+
 class _Rebinding:
     """A resolver whose name rebinds: a public address the first time it is asked, a private one after."""
 
@@ -570,8 +592,8 @@ class _Check:
 async def test_a_check_that_takes_no_weak_reference_never_lends_its_label(storage: AsyncSqliteStorage) -> None:
     """Refuse every strict client, though each lax client before it, now gone, fetched the body on the same storage.
 
-    A check that takes no weak reference is held by its label's entry, so a later check never takes its identity, and
-    with it the label: one that did was served what the lax one fetched from a host it refuses.
+    A check that takes no weak reference draws a label of its own, never stored, so a later check at its address never
+    takes it: one that did was served what the lax one fetched from a host it refuses.
     """
     cache = HttpCache(storage=storage, ttl=None)
     names = _Names(x="10.0.0.5")
