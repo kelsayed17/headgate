@@ -592,7 +592,11 @@ async def signed(auth: SigningAuth, request: httpx2.Request, now: float) -> http
     refuse_undeclared(auth, "sign", copy, before)
     refuse_moved(auth, "sign", copy, origin)
     request.extensions[SIGNED_HOP] = weakref.ref(request)
-    return await settled(auth, "sign", copy, before)
+    wire = await settled(auth, "sign", copy, before)
+    # The request's own extensions, not a copy: the retry layer gives the call's own timeout back there once the head
+    # has arrived, which a stream's later reads go by.
+    wire.extensions = request.extensions
+    return wire
 
 
 async def _read(request: httpx2.Request) -> bytes:

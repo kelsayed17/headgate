@@ -214,6 +214,7 @@ class _Sequence:
         self._retry_budget = budget
         self._sent = 0
         self._retries = 0
+        self._clones: list[httpx2.Request] = []
 
     # Attempts.
 
@@ -331,7 +332,9 @@ class _Sequence:
                     timer = None
                     if self._admit_hedge(hedge.after):
                         extra += 1
-                        hedged = self._send(_clone(self._request), hedge=True, paid=True)
+                        clone = _clone(self._request)
+                        self._clones.append(clone)
+                        hedged = self._send(clone, hedge=True, paid=True)
                         task = asyncio.create_task(hedged, eager_start=True)
                         sends.append(task)
                         pending.add(task)
@@ -461,7 +464,9 @@ class _Sequence:
                 attempt = retried
         finally:
             if self._timeout is not None:
-                self._request.extensions["timeout"] = self._timeout
+                # A stream's later reads go by the call's own timeout once its head has arrived, a hedge's too.
+                for request in (self._request, *self._clones):
+                    request.extensions["timeout"] = self._timeout
 
 
 async def _first_answer(

@@ -241,9 +241,10 @@ buffered body; a streamed body is not readable there. A middleware that replaces
 attempt. A `SigningAuth` signs a copy of the request below the last middleware, so no middleware sees the signature,
 and it reads the body to sign it, so a stream a middleware wraps (upload progress) is read whole before it is sent;
 since the attempt it signed is then the replacement, not the request the client made, its one re-send on a 401 is
-lost. A middleware may send to another host, and the [SSRF guard](security.md#the-ssrf-guard)
-vets that host as it vets the hop's own: the default and curl transports where they connect, any other transport
-below the last middleware.
+lost. A stream's reads after its head go by the call's own timeout on the request the client made, so on a
+replacement they keep the timeout the call's deadline cut: change the request in place to keep them. A middleware may
+send to another host, and the [SSRF guard](security.md#the-ssrf-guard) vets that host as it vets the hop's own: the
+default and curl transports where they connect, any other transport below the last middleware.
 
 The two declarations are the `headgate.security.CredentialCarrier` protocol, and one that also gives a
 `credential_identity()` (so a cache can partition by it) is a `headgate.security.CredentialStamper`; implement either
