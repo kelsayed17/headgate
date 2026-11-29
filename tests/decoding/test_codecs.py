@@ -377,6 +377,12 @@ class _UnlistedError(MsgspecCodec):
     errors: ClassVar[tuple[type[Exception], ...]] = (_ShapeError,)
 
 
+class _UnlistedLoneError(MsgspecCodec):
+    """A codec whose ``errors`` is one class, as a codec may give it, which does not list what it raises."""
+
+    errors: ClassVar[Any] = _ShapeError
+
+
 class _RejectsUnknownFields(MsgspecCodec):
     @override
     def decoder[T](self, type_: TypeForm[T], /) -> Callable[[bytes], T]:
@@ -485,6 +491,13 @@ class _ReadsRecordsAsObjects(MsgspecCodec):
             _UnlistedError(),
             r"^_UnlistedError raised ValidationError for a string where an int is declared, which is not one of",
         ),
+        (
+            _UnlistedLoneError(),
+            (
+                r"^_UnlistedLoneError raised ValidationError for a string where an int is declared, which is not one "
+                r"of its errors \['_ShapeError'\]"
+            ),
+        ),
         (_RejectsUnknownFields(), r"^_RejectsUnknownFields refused a body with a field .* does not declare"),
         (_MisreadsRecords(), r"^_MisreadsRecords read _Row\(value=2\) from a body with a field"),
         (_ReadsRecordsAsDicts(), r"^_ReadsRecordsAsDicts read \{'value': 1, .*\} from a body with a field"),
@@ -508,6 +521,7 @@ class _ReadsRecordsAsObjects(MsgspecCodec):
         "quiet-keys",
         "quiet-chain",
         "errors",
+        "lone-error",
         "unknown-field",
         "record",
         "record-shape",

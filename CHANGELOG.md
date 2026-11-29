@@ -24,14 +24,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ### Changed
 
-- An `Auth` subclass whose `async_auth_flow` is not an async generator function was accepted when the class was
-  defined: a plain `def` that returns the request, an `async def` that forgets to `yield` it, or a sync generator. Each
-  failed at its first call with an `AttributeError` from inside the client, and a plain `def` that returns an async
-  generator ran. The class definition now raises `TypeError`, naming the class and saying to write
-  `async def async_auth_flow(self, request): ... yield request`, as a `CachedTokenAuth`'s `mint` is refused; write a
-  flow that returns another's generator as an async generator of its own. A flow behind a decorator that keeps
-  `__wrapped__` (`functools.wraps`) is judged by the function it wraps. An `auth_flow` of an auth that writes no
-  `async_auth_flow`, which httpx2's own async flow runs, is still taken, as is an auth that writes neither.
+- An `Auth` subclass whose `async_auth_flow` is not an async generator function was accepted when the class was defined:
+  a plain `def` that returns the request, an `async def` that forgets to `yield` it, or a sync generator. Each failed at
+  its first call with an `AttributeError` from inside the client, and a plain `def` that returns an async generator ran.
+  The class definition now raises `TypeError`, naming the class and saying to write `async def async_auth_flow(self,
+  request): ... yield request`, as a `CachedTokenAuth`'s `mint` is refused; write a flow that returns another's
+  generator as an async generator of its own. A flow behind a decorator that keeps `__wrapped__` (`functools.wraps`) is
+  judged by the function it wraps, as a `mint` is. An `auth_flow` of an auth that writes no `async_auth_flow`, which
+  httpx2's own async flow runs, is still taken, as is an auth that writes neither.
 - A `CachedTokenAuth` subclass that set `refresh_margin` on an instance (`self.refresh_margin = 30.0` in `__init__`,
   or a dataclass field of that name) was accepted, and its margin ignored: the cache reads the class's. Such a margin
   now raises `TypeError` when a token is cached, as a mint ends or at `seed()`, naming the class and saying to set it
@@ -51,7 +51,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
   the codec's `errors`: write a tuple, `errors = (DecodeError, ValidationError)`. One exception class alone is taken,
   as `except` takes it. A reader catches them with `except`, which takes no list: such a codec read every valid body,
   and a malformed one failed as the server's unreadable body, its message Python's complaint about the `except`
-  clause.
+  clause. `check_codec` names a lone class among a codec's errors in its own refusals, where it failed with
+  `TypeError` iterating it.
 - `Timing(sleep=)` and `SecurityOptions(resolver=)` take an async function, or an object whose `__call__` is one, as
   it is, in a `functools.partial`, or behind a decorator whose plain wrapper `functools.wraps` names after it, and
   refuse anything else with `TypeError` where they are built, naming it. A sync sleep (`time.sleep`) blocked the event
@@ -61,6 +62,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - An observer whose `notify` is an object with an async `__call__`, or a `functools.partial` of one, is refused by
   `Client()`, as one whose `notify` is a coroutine function is: `notify` is called and never awaited, so each of its
   events was dropped. The refusal now says the `notify` is async, where it said it is a coroutine function.
+
+- An empty or blank credential was sent as it was: `StaticHeaderAuth({"x-api-key": ""})` sent an empty header,
+  `QueryParamAuth({"api_key": ""})` sent `?api_key=`, and a token endpoint answering an empty `access_token` was cached
+  and sent as `Authorization: Bearer ` until it expired. `StaticHeaderAuth` and `QueryParamAuth` now raise `ValueError`
+  for an empty or blank value where they are built, naming the header or parameter but not the value, as `BearerAuth`
+  does for its token. `Minted` raises `ValueError` for an empty or blank `str` token, so such a mint fails as
+  `ResponseParseError` and no call is sent; a token of another type is left to the `attach` that sends it. An empty
+  value in a call's `headers=` or in `HttpOptions(headers=)` is still sent.
 
 ### Fixed
 
@@ -75,13 +84,6 @@ change the public API; such changes are listed under **Changed** and **Removed**
   auth to mint a token, raised a `ClientTimeoutError` that was not `retryable`, though a call whose rate-budget turn
   came after its deadline is. It is now retryable too. A deadline that cuts off an attempt on the network, or passes
   once a send of the call may have reached it, is judged as before.
-- An empty or blank credential was sent as it was: `StaticHeaderAuth({"x-api-key": ""})` sent an empty header,
-  `QueryParamAuth({"api_key": ""})` sent `?api_key=`, and a token endpoint answering an empty `access_token` was cached
-  and sent as `Authorization: Bearer ` until it expired. `StaticHeaderAuth` and `QueryParamAuth` now raise `ValueError`
-  for an empty or blank value where they are built, naming the header or parameter but not the value, as `BearerAuth`
-  does for its token. `Minted` raises `ValueError` for an empty or blank `str` token, so such a mint fails as
-  `ResponseParseError` and no call is sent; a token of another type is left to the `attach` that sends it. An empty
-  value in a call's `headers=` or in `HttpOptions(headers=)` is still sent.
 - A token response a mint could not read failed as
   `unreadable token response: Expecting value: line 1 column 1 (char 0)`, or as
   `unreadable token response: 'access_token'` for a missing field, naming neither the token endpoint nor the field,

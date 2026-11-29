@@ -475,8 +475,11 @@ def _not_async_generator(function: object) -> str | None:
 
 
 def _check_mint(cls: type[CachedTokenAuth[Any]]) -> None:
-    """Refuse a ``mint`` *cls* defines that is not an async generator function, which the flow alone can drive."""
-    if (kind := _not_async_generator(cls.mint)) is not None:
+    """Refuse a ``mint`` *cls* defines that is not an async generator function, which the flow alone can drive.
+
+    A mint behind a plain decorator (``functools.wraps``) is judged by what it wraps, as a flow is.
+    """
+    if (kind := _not_async_generator(inspect.unwrap(cls.mint))) is not None:
         msg = (
             f"{cls.__name__}.mint is a {kind}: write async def mint(self, request): ... yield Minted(token, lifetime), "
             "an async generator that yields each request the exchange needs and ends with the Minted"

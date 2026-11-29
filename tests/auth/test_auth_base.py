@@ -198,6 +198,24 @@ async def test_a_flow_behind_a_plain_decorator_is_judged_by_what_it_wraps() -> N
     assert [call.headers.get("x-api-key") for call in fake.calls] == ["decorated"]
 
 
+class _DecoratedMint(CachedTokenAuth):
+    """A token auth whose mint is behind a plain decorator, which returns the async generator the mint makes."""
+
+    @override
+    @_passes_through
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        yield Minted("decorated", 3600.0)
+
+
+async def test_a_mint_behind_a_plain_decorator_is_judged_by_what_it_wraps() -> None:
+    """Accept a mint a decorator wraps with ``functools.wraps``, and send its token, as a decorated flow is."""
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_DecoratedMint(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("authorization") for call in fake.calls] == ["Bearer decorated"]
+
+
 class _FinalFlowKeyAuth(_KeyAuth):
     """A key auth of your own that keeps its flow final, as headgate's ``SigningAuth`` does."""
 
