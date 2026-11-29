@@ -1560,14 +1560,15 @@ def _cut_off_on_the_wire(context: CallContext) -> bool:
 
     The deadline's timer says whether the cancellation is its own rather than the caller's; the attempt was on the
     network once it was handed to the network transport, unless the auth flow was minting (that is the credential
-    host's time). It counts only when the attempt was sent with at least half the call's deadline left.
+    host's time). It counts only when the call first went to the network with at least half its deadline left.
     """
     timer = context.get(_DEADLINE_TIMER)
     if timer is None or not timer.expired() or not context.progress.dispatched or context.get(MINTING) is True:
         return False
-    # An attempt sent with less than half the deadline left, the rest spent on the client's own side (a rate-budget
-    # turn, a middleware, a mint, earlier attempts and their backoff), held the lesser part: its cut proves too little.
-    left, deadline = context.progress.left_at_dispatch, context.deadline
+    # A call whose first send went out with less than half the deadline left, the rest spent on the client's own side
+    # (a rate-budget turn, a middleware, a mint), gave the origin the lesser part: its cut proves too little. The time
+    # its attempts spent on the network after that, retries and hedges, was the origin's.
+    left, deadline = context.first_send_left, context.deadline
     return left is not None and deadline is not None and 2 * left >= deadline - context.started_at
 
 

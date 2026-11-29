@@ -32,7 +32,7 @@ from headgate import (
     nothing,
 )
 from headgate._core import Timing as CoreTiming
-from headgate._core import current_timing
+from headgate._core import current_timing, keep_deadline
 from headgate.breaker import BreakerRegistry
 from headgate.breaker._breaker import CircuitBreaker
 from headgate.breaker._registry import table_of
@@ -583,6 +583,35 @@ async def test_advancing_past_the_deadline_of_a_call_that_ended_moves_only_the_c
     clock.advance(10.0)
 
     assert clock() == pytest.approx(10.0)
+
+
+async def test_a_deadline_the_event_loop_passed_is_left_alone_when_the_clock_reaches_it() -> None:
+    """Leave a deadline the event loop's timer already passed alone when the clock reaches it as the block unwinds.
+
+    The clock's wake rescheduled the timer it found expiring, which raised in the task that waits on the clock for the
+    deadline, a task nobody awaits.
+    """
+    clock = TestClock()
+    watches: list[asyncio.Task[Any]] = []
+
+    async def unwinds_as_the_clock_passes() -> None:
+        before = asyncio.all_tasks()
+        async with keep_deadline(clock, clock() + 0.01):
+            watches.extend(asyncio.all_tasks() - before)
+            try:
+                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                clock.advance(1.0)
+                await asyncio.sleep(0)
+                raise
+
+    with pytest.raises(TimeoutError):
+        await unwinds_as_the_clock_passes()
+    await asyncio.sleep(0)
+
+    [watch] = watches
+    assert watch.done()
+    assert watch.cancelled() or watch.exception() is None
 
 
 async def test_a_deadline_is_kept_on_the_test_clock_under_instant_waits() -> None:

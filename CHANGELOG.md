@@ -6,6 +6,13 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Changed
+
+- Under a `TestClock`, a call waiting on real I/O (a database, a local server) is cut off once the test clock passes
+  its deadline, which another task's sleep or an `advance()` can do, as the clock's time is every call's; it ran on
+  before, the deadline kept in real seconds alone. Build a client that waits on real I/O beside calls that sleep on the
+  clock outside `TestClock.install()`, or give its calls no deadline.
+
 ### Fixed
 
 - A middleware that returned something other than an `httpx2.Response` failed the call with an `AttributeError` from
@@ -43,14 +50,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - `Form({})` was sent with no `Content-Type`, as no body at all, where a form with fields is sent as
   `application/x-www-form-urlencoded`. It is now sent as an empty form: an empty body of that type.
 - Under a `TestClock`, a client's deadline was kept by the event loop alone, though the clock's guide puts deadlines
-  on it: a fake that slept past the deadline on the test clock outlasted it, and a call the event loop cut off read
-  the test clock's elapsed time ("deadline exceeded after 0s"). The deadline passes once the test clock reads it, as a
-  sleep or `advance()` takes the clock there, at its reading, with the event loop's timer kept beneath for a call that
-  waits on anything else. A cache write bounded by its call's deadline keeps it the same way.
-- A deadline cutting off an attempt sent with less than half the call's deadline left counted against the origin's
-  breaker, so calls queued on a paced rate budget, each sent with a sliver of its deadline, opened the breaker against
-  an origin that answered every call it was given time for. Such a cut records nothing; one of an attempt sent with at
-  least half the deadline left still counts, as an origin that hangs is failing.
+  on it, so a fake that slept past the deadline on the test clock outlasted it. The deadline passes once the test
+  clock reads it, as a sleep or `advance()` takes the clock there, at its reading, with the event loop's timer kept
+  beneath for a call that waits on anything else. A cache write bounded by its call's deadline keeps it the same way.
+- A deadline cutting off a call whose first send went out with less than half its deadline left counted against the
+  origin's breaker, so calls queued on a paced rate budget, each sent with a sliver of its deadline, opened the
+  breaker against an origin that answered every call it was given time for. Such a cut records nothing. Once the call
+  has gone to the network, its attempts' time there is the origin's, so an origin that hangs still counts, a retry cut
+  off after the first attempt timed out included.
 
 ## [0.13.3] - 2026-11-29
 

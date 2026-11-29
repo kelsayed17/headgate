@@ -74,16 +74,10 @@ class SendProgress:
     dispatched: bool = False
     connected: bool = False
     bytes_sent: int = 0
-    #: The seconds the call's deadline had left when the attempt was handed to the network (``None``: no deadline).
-    left_at_dispatch: float | None = None
 
-    def mark_dispatched(self, left: float | None = None) -> None:
-        """Record that the attempt was handed to the network transport, past the rate budget, middleware and signer.
-
-        *left* is what the call's deadline had left then.
-        """
+    def mark_dispatched(self) -> None:
+        """Record that the attempt was handed to the network transport, past the rate budget, middleware and signer."""
         self.dispatched = True
-        self.left_at_dispatch = left
 
     def mark_connected(self) -> None:
         """Record that the attempt obtained a connection."""
@@ -118,6 +112,7 @@ class CallContext:
         "_deadline",
         "_earlier",
         "_emitter",
+        "_first_send_left",
         "_notes",
         "_progress",
         "_sent",
@@ -142,6 +137,7 @@ class CallContext:
         self.started_at = clock()
         self._deadline = None if deadline_after is None else self.started_at + deadline_after
         self._emitter = emitter
+        self._first_send_left: float | None = None
         self._attempt = 0
         self._progress = SendProgress()
         # The progress of each attempt begun before the current one, so a withdrawn attempt gives the call its own back.
@@ -196,6 +192,16 @@ class CallContext:
     def remaining(self) -> float | None:
         """Return the seconds left before the deadline (negative once past it), or ``None`` without a deadline."""
         return None if self._deadline is None else self._deadline - self._clock()
+
+    @property
+    def first_send_left(self) -> float | None:
+        """What the deadline had left when the call first went to the network (``None``: not yet, or no deadline)."""
+        return self._first_send_left
+
+    def mark_sending(self) -> None:
+        """Record that one of the call's attempts goes to the network now; the first sets :attr:`first_send_left`."""
+        if self._first_send_left is None:
+            self._first_send_left = self.remaining()
 
     def elapsed(self) -> float:
         """Return the seconds since the call started."""

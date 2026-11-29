@@ -42,6 +42,7 @@ from headgate import (
 from headgate.breaker import BreakerRegistry, BreakerState
 from headgate.breaker._registry import table_of
 from headgate.errors import CircuitOpenError, ClientConfigurationError, ResponseTooLargeError
+from headgate.retry import Backoff
 from headgate.testing import TestClock, breakers_of, policy_disabled
 from tests.support.responses import RESPONSE
 
@@ -362,6 +363,47 @@ async def test_a_deadline_cut_counts_only_when_the_attempt_held_most_of_the_dead
     registry = breakers_of(client)
     assert registry is not None
     assert table_of(registry).breaker_for(_URL).failure_count == failures
+
+
+class _TimesOutThenHangs(httpx2.AsyncBaseTransport):
+    """An origin whose first answer times out after *spent* seconds of the test clock, and that hangs after it."""
+
+    def __init__(self, clock: TestClock, spent: float) -> None:
+        """Time out once after *spent* seconds of *clock*, then hang on it."""
+        self._clock = clock
+        self._spent = spent
+        self.sends = 0
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.sends += 1
+        await self._clock.sleep(self._spent if self.sends == 1 else 3600.0)
+        msg = "the origin did not answer in time"
+        raise httpx2.ReadTimeout(msg, request=request)
+
+
+async def test_a_deadline_cut_counts_when_the_calls_first_send_held_most_of_the_deadline() -> None:
+    """Count an origin that hangs on a retry, its first send having gone out with the whole deadline left.
+
+    Only the last attempt was judged, and a retry goes out after the attempts before it spent the deadline on the
+    origin, so an origin that hangs was never counted once the call had retried, under the default policy too.
+    """
+    clock = TestClock(random=lambda: 1.0)
+    origin = _TimesOutThenHangs(clock, 2.0)
+    retry = RetryPolicy(attempts=2, backoff=Backoff(factor=1.0, max_wait=1.0))
+    with clock.install():
+        client = Client(
+            base_url=_URL,
+            policy=CallPolicy(rate=Rate.per_second(1000), retry=retry, breaker=BreakerPolicy(), deadline=5.0),
+            http=HttpOptions(transport=origin),
+        )
+
+    with pytest.raises(ClientTimeoutError, match="deadline exceeded"):
+        await client.get("x", expect=RESPONSE)
+
+    registry = breakers_of(client)
+    assert registry is not None
+    assert (origin.sends, table_of(registry).breaker_for(_URL).failure_count) == (2, 1)
 
 
 async def test_a_retried_request_counts_one_failure(breaker: CircuitBreaker) -> None:

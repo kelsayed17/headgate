@@ -149,7 +149,9 @@ async def keep_deadline(clock: Clock, deadline: float | None) -> AsyncGenerator[
 
         async def expire() -> None:
             await wake
-            timer.reschedule(loop.time())
+            # The event loop's timer may have passed the deadline first, the block still unwinding.
+            if not timer.expired():
+                timer.reschedule(loop.time())
 
         watch = loop.create_task(expire())
         try:

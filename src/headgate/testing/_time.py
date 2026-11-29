@@ -130,8 +130,15 @@ class TestClock:
         """
         loop = asyncio.get_running_loop()
         wake = cast("asyncio.Future[None]", loop.create_future())
+        self._drop_ended_deadlines()
         heapq.heappush(self._deadlines, (reading, next(self._order), wake))
         return wake
+
+    def _drop_ended_deadlines(self) -> None:
+        """Drop the deadlines at the head whose calls ended, so the clock keeps no wait for a call that is gone."""
+        deadlines = self._deadlines
+        while deadlines and deadlines[0][2].done():
+            heapq.heappop(deadlines)
 
     def _wake_deadlines(self) -> None:
         """Wake every deadline the clock has reached, and drop the ones whose calls ended or whose loop has closed."""
@@ -169,9 +176,8 @@ class TestClock:
         A deadline before the wake stops the clock at the deadline's reading: the call it cuts off may take the sleeper
         with it, so the next quiet turn looks again.
         """
+        self._drop_ended_deadlines()
         deadlines = self._deadlines
-        while deadlines and deadlines[0][2].done():
-            heapq.heappop(deadlines)
         if deadlines and deadlines[0][0] < wake_at:
             self._now = max(self._now, deadlines[0][0])
             self._wake_deadlines()
