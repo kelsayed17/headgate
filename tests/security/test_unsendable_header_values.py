@@ -263,7 +263,7 @@ class _MintsSendable(CachedTokenAuth):
 
 
 async def test_a_held_token_no_header_can_carry_is_dropped() -> None:
-    """Drop a seeded token the default ``attach`` refuses, so the next call mints afresh, as the error says.
+    """Drop a seeded token the default ``attach`` refuses, so the next call mints afresh rather than failing too.
 
     A held token skipped the check made under the mint lock, and a refusal of it kept it held, so every call failed
     with an error saying the token was dropped.
@@ -273,7 +273,7 @@ async def test_a_held_token_no_header_can_carry_is_dropped() -> None:
     fake = FakeTransport().reply("GET", "/v1/x", 200)
     built = Client(base_url=_BASE, auth=auth, http=HttpOptions(transport=fake))
 
-    with pytest.raises(ResponseParseError, match=r"unusable token: .* was dropped, and the next call mints afresh"):
+    with pytest.raises(ResponseParseError, match=r"unusable token: .*, so it is not kept$"):
         await built.get("x", expect=nothing)
     await built.get("x", expect=nothing)
 

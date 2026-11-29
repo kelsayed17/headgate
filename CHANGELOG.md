@@ -30,8 +30,7 @@ change the public API; such changes are listed under **Changed** and **Removed**
   writes one fails the call with `ValueError` naming it, without the value. A minted token no header can carry stayed
   cached and failed every call until it was due for refresh: the default `attach` refuses it, and an override's write
   of one is caught, so the call raises `ResponseParseError` as an unusable token, without it; the calls waiting on
-  that mint share the failure, and the token is dropped, a held one (`seed()`) included, so the next call mints
-  afresh.
+  that mint share the failure, and the token is not kept, a held one (`seed()`) included, so no later call sends it.
 
 ### Changed
 

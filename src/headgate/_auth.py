@@ -1011,8 +1011,7 @@ async def _attached[T](
     if not _encodes(functools.partial(auth.attach, request, token)):
         msg = (
             f"unusable token: {type(auth).__name__}.attach wrote a value from it that no header can carry (a "
-            "character outside ASCII, the encoding httpx2 writes a str value in), so it was dropped, and the next call "
-            "mints afresh"
+            "character outside ASCII, the encoding httpx2 writes a str value in), so it is not kept"
         )
         raise ResponseParseError(msg, source=type(auth).__name__)
     refuse_undeclared(auth, "attach", request, before)
@@ -1394,11 +1393,11 @@ class CachedTokenAuth[TokenT = str](Auth):
 
         An override declares the headers it sets in :attr:`credential_headers`. The default sends a ``str`` token as
         ``Authorization: Bearer <token>``, and raises ``TypeError`` for any other, before setting anything: a token of
-        another type is attached by an override. A ``str`` token no header can carry (a character outside ASCII, a
-        line break) is dropped, and the call raises :class:`~headgate.errors.ResponseParseError` as an unusable token,
-        without it: the next call mints afresh. One that puts the token in the body leaves its ``Content-Length`` to
-        the client, and that body goes to a trusted origin only: a hop to another that would carry it raises
-        :class:`~headgate.errors.ForbiddenDestinationError` before it is sent.
+        another type is attached by an override. A ``str`` token no header can carry (a character outside ASCII, a line
+        break) is not kept, and the call raises :class:`~headgate.errors.ResponseParseError` as an unusable token,
+        without it, as do the calls waiting on its mint. One that puts the token in the body leaves its
+        ``Content-Length`` to the client, and that body goes to a trusted origin only: a hop to another that would carry
+        it raises :class:`~headgate.errors.ForbiddenDestinationError` before it is sent.
         """
         if not isinstance(token, str):
             msg = (
@@ -1409,7 +1408,7 @@ class CachedTokenAuth[TokenT = str](Auth):
         if not sendable_header_value(token):
             msg = (
                 "unusable token: it holds a character no header can carry (one outside ASCII, or a line break), so it "
-                "was dropped, and the next call mints afresh"
+                "is not kept"
             )
             raise ResponseParseError(msg, source=type(self).__name__)
         request.headers["Authorization"] = f"Bearer {token}"
