@@ -385,7 +385,7 @@ async def test_an_unknown_http_version_and_empty_reason_fall_back_to_httpxs_defa
 
 @pytest.mark.parametrize(
     ("connect", "read", "expected"),
-    [(None, None, None), (None, _READ_TIMEOUT, (0.0, _READ_TIMEOUT)), (_CONNECT_TIMEOUT, None, None)],
+    [(None, None, None), (None, _READ_TIMEOUT, (0.0, _READ_TIMEOUT))],
 )
 async def test_an_unlimited_timeout_becomes_curls_no_limit(
     sessions: list[_Session], connect: float | None, read: float | None, expected: tuple[float, float] | None
@@ -395,6 +395,19 @@ async def test_an_unlimited_timeout_becomes_curls_no_limit(
     await _get(transport, limits=httpx2.Timeout(None, connect=connect, read=read))
     (call,) = session.calls
     assert call["timeout"] == expected
+
+
+async def test_a_connect_limit_holds_beside_an_unlimited_read(sessions: list[_Session]) -> None:
+    """Hand curl the connect limit beside a stall window no stream outlasts, for an event stream's unlimited reads.
+
+    curl takes a connect limit only with a stall window, so an unlimited read dropped the connect limit too, and curl
+    waited its own 300 seconds for a host that never answered, one attempt taking the whole deadline.
+    """
+    transport, session = _transport(sessions)
+    await _get(transport, limits=httpx2.Timeout(None, connect=_CONNECT_TIMEOUT, read=None))
+    (call,) = session.calls
+    connect, stall = call["timeout"]
+    assert (connect, stall >= 10**9) == (_CONNECT_TIMEOUT, True)
 
 
 async def test_an_encoded_body_is_not_decoded_a_second_time(sessions: list[_Session]) -> None:

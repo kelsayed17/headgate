@@ -641,18 +641,24 @@ def _timeout_error(message: str) -> type[httpx2.TimeoutException]:
     return httpx2.ReadTimeout
 
 
+#: The stall window, in seconds, curl is given for an unlimited read beside a connect limit: one no stream outlasts, and
+#: one a C ``long`` holds on every platform curl runs on.
+_NO_STALL_LIMIT: Final = 1e9
+
+
 def _curl_timeout(timeout: Mapping[str, float | None]) -> tuple[float, float] | None:
     """Return the ``(connect, read)`` pair curl takes for httpx2's *timeout* extension.
 
     curl has a connect timeout and, in stream mode, a stall window of ``connect + read`` seconds; httpx2's ``write`` and
-    ``pool`` have no curl twin. A ``None`` (no limit) becomes curl's own "no limit" (``0``, or no tuple at all for an
-    unlimited read), which never makes a limit tighter than the one asked for. A missing key means no limit too: a
-    transport above may rebuild the request without the extension, as hishel does.
+    ``pool`` have no curl twin. A ``None`` (no limit) becomes curl's own "no limit" (``0``, or no tuple at all), which
+    never makes a limit tighter than the one asked for. curl takes a connect limit only with a stall window, so an
+    unlimited read beside one is :data:`_NO_STALL_LIMIT`: without it, curl waited its own 300 seconds for a connection.
+    A missing key means no limit too: a transport above may rebuild the request without the extension, as hishel does.
     """
-    read = timeout.get("read")
+    read, connect = timeout.get("read"), timeout.get("connect")
     if read is None:
-        return None
-    return (timeout.get("connect") or 0.0, read)
+        return None if connect is None else (connect, _NO_STALL_LIMIT)
+    return (connect or 0.0, read)
 
 
 @functools.cache
