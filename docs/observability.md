@@ -107,7 +107,8 @@ An observer that alerts on it finds every endpoint a client depends on that is g
 
 ## User-Agent
 
-Every request carries `User-Agent: headgate/<version> httpx2/<version> python/<version>`.
+Every request carries `User-Agent: headgate/<version> httpx2/<version> python/<version>`, an auth flow's own hops (a
+token mint's, an auth's own token exchange) included, unless one sets its own.
 `HttpOptions(user_agent="shop-sync/1.4")` puts your product token first, which is what a provider's support team sees.
 A `User-Agent` in `HttpOptions(headers=...)` replaces it entirely, so the two together raise `ValueError`: give one.
 

@@ -30,10 +30,11 @@ The request is still sent, unsigned: a provider may hand out a signed download U
 those names that the call set itself is removed too, since nothing on the request tells the two apart; a credential
 meant for another origin needs that origin in ``trusted_origins``.
 
-**An auth flow's own hops** (requests a :class:`~headgate.CachedTokenAuth` mint yields, marked with
-:data:`CHAIN_ORIGIN`) carry the credentials the mint needs to the token endpoint the code addressed, so that origin is
-trusted for the hop and for the redirects it is answered with on that origin. A redirect to any other origin is refused
-as :class:`~headgate.errors.ForbiddenDestinationError` before it is sent, rather than followed unsigned: a mint's
+**An auth flow's own hops** (requests a :class:`~headgate.CachedTokenAuth` mint yields, and any other a flow yields
+without the call's extensions, its own token exchange, each marked with :data:`CHAIN_ORIGIN`) carry the credentials the
+mint needs to the token endpoint the code addressed, so that origin is trusted for the hop and for the redirects it is
+answered with on that origin. A redirect to any other origin is refused as
+:class:`~headgate.errors.ForbiddenDestinationError` before it is sent, rather than followed unsigned: a mint's
 credentials are not only what the guard knows to remove (a client secret in a header of the flow's own, or in the form
 body, which httpx2 sends again on a 307 or 308).
 
@@ -80,8 +81,8 @@ if TYPE_CHECKING:
 __all__ = ["CHAIN_ORIGIN", "CredentialGuard", "check_declarations"]
 
 #: The request extension holding the origin (as :func:`~headgate._core.origin_text`) a hop chain may carry credentials
-#: to besides the trusted ones. An auth flow sets it on each request it yields; httpx2 hands a request's extensions to
-#: the redirects that follow it.
+#: to besides the trusted ones. It is set on each request an auth flow yields to acquire a credential (a mint's hop, the
+#: flow's own token exchange); httpx2 hands a request's extensions to the redirects that follow it.
 CHAIN_ORIGIN: Final = "headgate.chain_origin"
 
 #: The request extension naming the hook (``Class.hook``) that rewrote a request's body, which may hold the credential

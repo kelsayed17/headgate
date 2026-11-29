@@ -46,11 +46,14 @@ The flow is held to its declarations: a header or query parameter it sets that i
 naming it before the request is sent, as for a `sign` or an `attach`, since the guard withholds only declared names from
 an origin you do not trust. That holds for every request the flow sends: the call's own, one it builds in its place, and
 one of its own (a token exchange), which may carry the call's headers and parameters but no other undeclared one. A
-token exchange to a host the client does not trust therefore declares its names and trusts the host
-(`SecurityOptions(trusted_origins=...)`), since the guard withholds declared names from an origin it does not trust; a
-`CachedTokenAuth`'s mint needs neither, as its hops go to the origin they address, and no other. The flow answers only
-for what it sets, in the names the client read when it was built: not for what a middleware or the guard changed on a
-request it sends again after a 401, nor for `Authorization`, `Proxy-Authorization` and `Cookie`, which the guard
+request built in the call's place keeps the call's extensions (`extensions=request.extensions`); any other request the
+flow yields is its own exchange, sent as a [`CachedTokenAuth`](#cachedtokenauth) mint's hop is: to the origin it names
+with the credentials it carries, so that host needs no `trusted_origins`, and to no other, a redirect off it refused as
+`ForbiddenDestinationError` (a 307 would send the form, and the client secret in it, again); with the call's timeouts
+and `User-Agent`, unless it sets its own; and kept out of a [`CassetteFilter`](testing.md#recorded-cassettes)'s
+cassettes. A network failure there is the exchange's, named for the auth class, as a mint hop's is. The flow answers
+only for what it sets, in the names the client read when it was built: not for what a middleware or the guard changed
+on a request it sends again after a 401, nor for `Authorization`, `Proxy-Authorization` and `Cookie`, which the guard
 withholds from every origin you do not trust whatever an auth declares (httpx2's `DigestAuth` sends back the cookies a
 401 sets). A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or
 whose names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
@@ -137,7 +140,10 @@ sets; the base class gives it:
 - **a caller's signature left alone.** A request that already carries any of the signed headers or parameters is sent
   as it is, on every attempt;
 - **one re-send on a 401**, signed afresh, and never a loop. A 401 to a request sent without its signature (to an
-  origin the credential guard withheld it from) is not re-sent.
+  origin the credential guard withheld it from) is not re-sent, nor one to a redirect that changed the method (a POST
+  a 303, a 302 or a 301 made a GET): the server answered the call's request, so the 401 is the call's result, raised as
+  `AuthError`, where sending the POST again would repeat it. A redirect that keeps the method and body (a 307, a 308,
+  a GET's) is re-sent as before.
 
 <!-- docs-test: run -->
 ```python
@@ -254,7 +260,12 @@ it:
   re-minted for a 401 to a request sent without it, such as a call to an origin you do not trust, where the credential
   guard withheld it. The re-sent 401's body is dropped unread, and the call's body is re-sent only if it can be: a
   one-shot stream (`body=Raw(...)` of an async iterable) is streamed as it is produced, never held in memory, so its
-  401 reaches the caller and the next call mints a new token. Give `Raw` a factory to have it re-sent.
+  401 reaches the caller and the next call mints a new token. Give `Raw` a factory to have it re-sent. The same goes for
+  a 401 to a redirect that changed the method (a POST a 303, a 302 or a 301 made a GET), as for a
+  [`SigningAuth`](#signingauth): the server answered the call's request, so it is not sent again. When the re-mint
+  itself fails, the rejected token is dropped too, so a call that starts later mints first rather than sending it
+  again: during a token endpoint's outage, each call then fails on the mint alone. A 401 the token did not deserve is
+  then not survived by the held token: the next call needs the token endpoint.
 
 The exchange is the subclass's `mint(request)`: an async generator that yields the requests the exchange needs, so
 they travel through the owning client's own stack (its transport, rate budget, retries, error mapping and, in a test,
@@ -303,6 +314,9 @@ one. What the flow can count on:
 - **Each hop is sent with the call's timeouts** unless it sets a `timeout` extension of its own, and every hop's
   timeouts are cut to what the call's deadline leaves, so a token host that never answers cannot hold the call (or
   the other calls waiting for the token) past it.
+- **Each hop carries the call's `User-Agent`**, the client's (`HttpOptions(user_agent=...)` first), unless it sets
+  one itself: httpx2 adds a client's headers only to the requests it builds, and a provider such as GitHub refuses a
+  request without one.
 - **Each hop is retried under the client's own retry policy**, `CallPolicy(retry=)`, not the call's: a call's
   `retry=None` does not reach its mint. A token request is a POST, so it is re-sent after a 429, a 503 or a dropped
   connection only when it carries an idempotency key (`headers={"Idempotency-Key": ...}` on the request the flow

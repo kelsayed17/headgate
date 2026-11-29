@@ -13,7 +13,7 @@ from __future__ import annotations
 import gzip
 import math
 import traceback
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, ClassVar, cast, override
 
 import httpx2
 import pytest
@@ -580,60 +580,138 @@ _SHORT_DEADLINE = 2.5
 _HOP_TIMEOUTS = {"connect": 1.0, "read": 1.0, "write": 1.0, "pool": 1.0}
 
 
-class _OneHop(CachedTokenAuth):
-    """A mint of one hop, built with *extensions*, whose response is the token itself."""
+#: The product token the hop tests' client sends before headgate's own ``User-Agent``.
+_PRODUCT = "shop-sync/1.4"
 
-    def __init__(self, extensions: dict[str, object] | None = None) -> None:
-        """Build the hop with *extensions*."""
+
+class _OneHop(CachedTokenAuth):
+    """A mint of one hop, built with *extensions* and *headers*, whose response is the token itself."""
+
+    def __init__(self, extensions: dict[str, object] | None = None, headers: dict[str, str] | None = None) -> None:
+        """Build the hop with *extensions* and *headers*."""
         super().__init__()
         self._extensions = extensions or {}
+        self._headers = headers or {}
 
     @override
     async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
-        response = yield httpx2.Request("POST", f"https://{_API_HOST}/token", extensions=self._extensions)
+        hop = httpx2.Request("POST", f"https://{_API_HOST}/token", headers=self._headers, extensions=self._extensions)
+        response = yield hop
         yield Minted(response.text, 3600.0)
 
 
-async def _hop_timeouts(auth: CachedTokenAuth, *, deadline: float | None) -> dict[str, float]:
-    """Make one call minting through *auth* under *deadline*, and return the timeouts its hop was sent with."""
-    seen: dict[str, dict[str, float]] = {}
+class _OwnExchange(Auth):
+    """An auth of one's own whose flow sends a token request of its own first, built as :class:`_OneHop`'s hop is."""
+
+    credential_headers: ClassVar = frozenset({"authorization"})
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(
+        self,
+        extensions: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
+        url: str = f"https://{_API_HOST}/token",
+    ) -> None:
+        """Build the token request to *url* with *extensions* and *headers*."""
+        self._extensions = extensions or {}
+        self._headers = headers or {}
+        self._url = url
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"own-exchange"
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        hop = httpx2.Request("POST", self._url, headers=self._headers, extensions=self._extensions)
+        response = yield hop
+        request.headers["Authorization"] = f"Bearer {(await response.aread()).decode()}"
+        yield request
+
+
+#: Each kind of hop an auth flow sends to acquire its credential: a mint's, and an auth's own token exchange.
+_HOPS = pytest.mark.parametrize("hopping", [_OneHop, _OwnExchange], ids=["mint", "own-exchange"])
+
+
+async def _sent(auth: Auth, *, deadline: float | None = None) -> dict[str, tuple[object, str | None]]:
+    """Make one call through *auth* under *deadline*; return the timeouts and ``User-Agent`` of each path it sent."""
+    seen: dict[str, tuple[object, str | None]] = {}
 
     def handle(request: httpx2.Request) -> httpx2.Response:
-        seen[request.url.path] = request.extensions["timeout"]
+        seen[request.url.path] = (request.extensions.get("timeout"), request.headers.get("user-agent"))
         return httpx2.Response(httpx2.codes.OK, text="t")
 
     client = Client(
         base_url=f"https://{_API_HOST}",
         auth=auth,
         policy=CallPolicy(retry=RetryPolicy(attempts=1), deadline=None, timeout=_CALL_TIMEOUTS),
-        http=HttpOptions(transport=httpx2.MockTransport(handle)),
+        http=HttpOptions(transport=httpx2.MockTransport(handle), user_agent=_PRODUCT),
     )
     async with client:
         # Per call: a client whose own timeouts outlast its deadline is refused when it is built.
         await client.get("series", expect=as_bytes, deadline=deadline)
-    return seen["/token"]
+    return seen
 
 
-async def test_a_hop_takes_the_calls_timeouts() -> None:
-    """Send a hop that sets no timeout with the call's, so a token host that never answers cannot hang the call."""
-    timeouts = await _hop_timeouts(_OneHop(), deadline=None)
+@_HOPS
+async def test_a_hop_takes_the_calls_timeouts(hopping: type[_OneHop | _OwnExchange]) -> None:
+    """Send a hop that sets no timeout with the call's, so a token host that never answers cannot hang the call.
+
+    An auth's own token exchange went out with none: with ``deadline=None``, nothing bounded it.
+    """
+    timeouts, _ = (await _sent(hopping()))["/token"]
 
     assert timeouts == {"connect": 11.0, "read": 22.0, "write": 13.0, "pool": 14.0}
 
 
-async def test_a_hops_timeouts_are_cut_to_the_calls_deadline() -> None:
+@_HOPS
+async def test_a_hops_timeouts_are_cut_to_the_calls_deadline(hopping: type[_OneHop | _OwnExchange]) -> None:
     """Cut every phase of a hop's timeouts to the time the call's deadline leaves."""
-    timeouts = await _hop_timeouts(_OneHop(), deadline=_SHORT_DEADLINE)
+    timeouts, _ = (await _sent(hopping(), deadline=_SHORT_DEADLINE))["/token"]
 
+    assert isinstance(timeouts, dict)
     assert set(timeouts) == {"connect", "read", "write", "pool"}
     assert all(0 < limit <= _SHORT_DEADLINE for limit in timeouts.values())
 
 
-async def test_a_hop_that_sets_its_own_timeouts_keeps_them() -> None:
+@_HOPS
+async def test_a_hop_that_sets_its_own_timeouts_keeps_them(hopping: type[_OneHop | _OwnExchange]) -> None:
     """Keep the timeouts a hop was built with, rather than the call's."""
-    timeouts = await _hop_timeouts(_OneHop({"timeout": _HOP_TIMEOUTS}), deadline=None)
+    timeouts, _ = (await _sent(hopping({"timeout": _HOP_TIMEOUTS})))["/token"]
 
     assert timeouts == _HOP_TIMEOUTS
+
+
+@_HOPS
+async def test_a_hop_carries_the_calls_user_agent(hopping: type[_OneHop | _OwnExchange]) -> None:
+    """Send a hop with the ``User-Agent`` the call carries, the client's, which httpx2 adds only to a call's request.
+
+    A hop went out with none: a provider that refuses a request without one (GitHub's API) refused the mint.
+    """
+    sent = await _sent(hopping())
+
+    _, agent = sent["/token"]
+    assert agent == sent["/series"][1]
+    assert agent is not None
+    assert agent.startswith(f"{_PRODUCT} headgate/")
+
+
+@_HOPS
+async def test_a_hop_that_sets_its_own_user_agent_keeps_it(hopping: type[_OneHop | _OwnExchange]) -> None:
+    """Keep the ``User-Agent`` a hop was built with, rather than the call's."""
+    _, agent = (await _sent(hopping(headers={"User-Agent": "token-client/2"})))["/token"]
+
+    assert agent == "token-client/2"
+
+
+async def test_an_auths_own_exchange_to_a_relative_url_is_refused_naming_the_flow() -> None:
+    """Refuse an exchange with no scheme and host as a mint's hop is, naming the flow, before anything is sent.
+
+    The credential guard refused it as httpx2's bare ``ValueError: URL must be absolute to have an origin``.
+    """
+    message = r"^_OwnExchange\.async_auth_flow yielded a request to a relative URL, token: a hop needs an absolute URL"
+    with pytest.raises(ValueError, match=message):
+        await _sent(_OwnExchange(url="token"))
 
 
 class _Tracked(httpx2.AsyncByteStream):

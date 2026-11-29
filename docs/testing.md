@@ -296,27 +296,32 @@ per attempt, below the whole stack. `CassetteFilter` keeps credentials out of th
 ```python
 import pytest
 
-from headgate import HttpOptions
 from headgate.testing import CassetteFilter
 
-CASSETTES = CassetteFilter(auths=(partner_auth,), headers=("x-partner-signature",))
+CASSETTES = CassetteFilter(auths=(partner_auth,), headers=("x-partner-signature",), params=("partner_sig",))
 
 
 @pytest.fixture(scope="module")
 def vcr_config() -> dict[str, object]:
     return CASSETTES.vcr_config()
-
-
-middleware = (CASSETTES,)  # the client under test's middleware=
 ```
 
 It filters `Authorization`, `Proxy-Authorization`, `Cookie`, every header and parameter the `auths=` declare (each an
-auth or a middleware; anything that declares nothing raises `TypeError`) and the names given (each a collection, such as
-`("x-partner-signature",)`: a bare `str` raises `TypeError`, since it would be read one letter at a time), redacts
-secret query values and userinfo before a request is recorded or matched, and drops `Set-Cookie` from recorded
-responses. Installed as middleware, it marks a `CachedTokenAuth` mint's hops so they are not recorded: a token response
-is a credential. When replaying, seed the auth with a token (`auth.seed(Minted("test-token", 3600))`). A custom
-transport (`FakeTransport`, the curl transport) is not patched by vcrpy, so it is neither recorded nor replayed.
+auth or a middleware; anything that declares nothing raises `TypeError`), the headers named in `headers=` and the query
+parameters named in `params=` (each a collection, such as `("x-partner-signature",)`: a bare `str` raises `TypeError`,
+since it would be read one letter at a time), redacts secret query values and userinfo before a request is recorded or
+matched, and drops `Set-Cookie` from recorded responses. It keeps every request an auth flow sends to acquire its
+credential out of the cassette, a `CachedTokenAuth` mint's hops and an auth's own token exchange, since a token
+response is a credential and the request may carry the client secret. The configuration alone does all of it, so a
+client an SDK builds is tested as it is, with no middleware of the filter's; giving the filter to the client as
+`middleware=(CASSETTES,)` too, as earlier releases needed, still works.
+
+A skipped mint is not recorded, so it cannot be replayed: when replaying, seed the auth with a token
+(`auth.seed(Minted("test-token", 3600))`), and build the replay's filter with `replaying=True`, as
+`CassetteFilter(auths=(partner_auth,), replaying=True)` for `record_mode="none"`. An unseeded mint then fails the test
+with an `AssertionError` that says to seed the auth; without it, vcrpy sends the mint it skips on to the real token
+host, the client secret with it. A custom transport (`FakeTransport`, the curl transport) is not patched by vcrpy, so it
+is neither recorded nor replayed.
 `RecordedRequest` is the protocol of the vcrpy request `before_record_request` reads, for a hook of your own that calls
 it first.
 

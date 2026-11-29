@@ -1,12 +1,15 @@
 # Copyright (c) 2026 Khaled Elsayed
 # SPDX-License-Identifier: MIT
 
-"""What an auth's one re-send on a 401 costs: the 401's body is not read, and the call's own body is not buffered.
+"""An auth's one re-send on a 401: what it costs, and when the server's answer rules it out.
 
 httpx2 reads in full every response an auth flow answers with another request, below the client's
 ``max_response_bytes`` cap, so an auth drops the 401's body before re-sending, as a followed redirect's is dropped. A
 ``CachedTokenAuth`` under a headgate client does not buffer the call's body for that re-send either: a body that can be
 sent again (bytes, a factory) is re-sent, and a one-shot stream is not, so a large upload is never held in memory.
+
+A 401 that answered a redirect which changed the call's method (a POST a 303 made a GET) is the call's result: the
+server answered the call's request, so sending it again would repeat what it did, an order placed twice.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from typing import TYPE_CHECKING, ClassVar, override
 import httpx2
 import pytest
 
-from headgate import Auth, AuthError, CachedTokenAuth, Client, HttpOptions, Minted, Raw, SigningAuth
+from headgate import Auth, AuthError, CachedTokenAuth, Client, HttpOptions, Json, Minted, Raw, SigningAuth
 from headgate._responses import nothing
 from tests.support.tokens import premint
 
@@ -102,7 +105,7 @@ def _nothing_produced() -> None:
     _PRODUCED.clear()
 
 
-def _client(auth: Auth, network: _Network) -> Client:
+def _client(auth: Auth, network: httpx2.AsyncBaseTransport) -> Client:
     return Client(
         base_url=_BASE,
         auth=auth,
@@ -180,3 +183,67 @@ async def test_concurrent_one_shot_uploads_rejected_together_each_reach_the_call
 
     assert [type(result) for result in results] == [AuthError, AuthError]
     assert auth.mints == 0
+
+
+#: The order a call places, answered with a redirect.
+_ORDER = Json({"qty": 1})
+
+
+def _redirected(status: int, sent: list[tuple[str, str, str | None]]) -> httpx2.MockTransport:
+    """Answer ``/orders`` with a *status* redirect to ``/orders/1``, which answers 401; record each send.
+
+    Each send is recorded as its method, its path and the bearer it carried.
+    """
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append((request.method, request.url.path, request.headers.get("Authorization")))
+        if request.url.path == "/orders":
+            return httpx2.Response(status, headers={"Location": f"{_BASE}/orders/1"})
+        return httpx2.Response(httpx2.codes.UNAUTHORIZED)
+
+    return httpx2.MockTransport(answer)
+
+
+@pytest.mark.parametrize("auth", [_Signer, lambda: premint(_Minting(), "stale")], ids=["signing", "cached-token"])
+@pytest.mark.parametrize(
+    ("method", "status", "re_sent"),
+    [
+        pytest.param("POST", httpx2.codes.SEE_OTHER, False, id="post-303"),
+        pytest.param("POST", httpx2.codes.FOUND, False, id="post-302"),
+        pytest.param("POST", httpx2.codes.MOVED_PERMANENTLY, False, id="post-301"),
+        pytest.param("PUT", httpx2.codes.SEE_OTHER, False, id="put-303"),
+        pytest.param("POST", httpx2.codes.TEMPORARY_REDIRECT, True, id="post-307"),
+        pytest.param("POST", httpx2.codes.PERMANENT_REDIRECT, True, id="post-308"),
+        pytest.param("PUT", httpx2.codes.MOVED_PERMANENTLY, True, id="put-301"),
+        pytest.param("GET", httpx2.codes.SEE_OTHER, True, id="get-303"),
+        pytest.param("GET", httpx2.codes.FOUND, True, id="get-302"),
+    ],
+)
+async def test_a_401_is_re_sent_only_to_a_redirect_that_kept_the_calls_method(
+    auth: Callable[[], Auth], method: str, status: int, *, re_sent: bool
+) -> None:
+    """Re-send the call on a 401 its redirect got only when the redirect sent it on as it was, method and body.
+
+    A 301, 302 or 303 that made a POST a GET left the server's answer to the POST behind it: the POST was re-sent after
+    the GET's 401, so an order the server had processed was placed twice.
+    """
+    sent: list[tuple[str, str, str | None]] = []
+    options = {} if method == "GET" else {"body": _ORDER}
+    async with _client(auth(), _redirected(status, sent)) as client:
+        with pytest.raises(AuthError):
+            await getattr(client, method.lower())("orders", expect=nothing, **options)
+
+    assert [path for _, path, _ in sent].count("/orders") == (2 if re_sent else 1)
+
+
+async def test_a_token_auth_forgets_the_stale_token_a_401_it_cannot_re_send_rejected() -> None:
+    """Answer the 401 a 303's GET got without a re-send, forgetting the stale token, so the next call mints."""
+    auth = premint(_Minting(), "stale")
+    sent: list[tuple[str, str, str | None]] = []
+    async with _client(auth, _redirected(httpx2.codes.SEE_OTHER, sent)) as client:
+        for _ in range(2):
+            with pytest.raises(AuthError):
+                await client.post("orders", body=_ORDER, expect=nothing)
+
+    assert [bearer for *_, bearer in sent] == ["Bearer stale"] * 2 + ["Bearer fresh"] * 2
+    assert auth.mints == 1, "the fresh token's own 401 is a permissions problem: no second mint"

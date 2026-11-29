@@ -32,6 +32,7 @@ from headgate.errors import ForbiddenDestinationError
 from headgate.msgspec import reader
 from headgate.pagination import LinkHeader
 from headgate.security._credentials import CHAIN_ORIGIN, CredentialGuard
+from headgate.testing import FakeTransport
 from tests.security._web import BASE, Web
 from tests.support.responses import RESPONSE
 from tests.support.tokens import premint
@@ -333,6 +334,61 @@ async def test_a_mint_hops_redirect_off_its_origin_is_refused(target: str) -> No
             await client.get("data", expect=RESPONSE)
 
     assert [str(request.url) for request in web.sent] == ["https://login.example/token"]
+
+
+class _ExchangingAuth(Auth):
+    """An auth of one's own whose flow posts a client secret, in a header and the form, to a token host of its own."""
+
+    credential_headers: ClassVar = frozenset({"authorization", "x-client-secret"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"s3cret"
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        response = yield httpx2.Request(
+            "POST",
+            "https://login.example/token",
+            headers={"X-Client-Secret": "s3cret"},
+            data={"client_secret": "s3cret"},
+        )
+        request.headers["Authorization"] = f"Bearer {(await response.aread()).decode()}"
+        yield request
+
+
+async def test_an_auths_own_exchange_carries_its_credential_to_the_origin_it_named() -> None:
+    """Send an auth's own token exchange to its token host as a mint hop goes, with the credential it carries."""
+    web = Web()
+    async with web.client(auth=_ExchangingAuth()) as client:
+        await client.get("data", expect=RESPONSE)
+
+    exchange, call = web.sent
+    assert exchange.headers["X-Client-Secret"] == "s3cret"
+    assert exchange.extensions[CHAIN_ORIGIN] == "https://login.example"
+    assert call.headers["Authorization"] == "Bearer ok"
+
+
+@pytest.mark.parametrize("trusted", [frozenset[str](), frozenset({"https://login.example"})], ids=["host", "trusted"])
+@pytest.mark.parametrize(
+    "target",
+    ["https://evil.example/steal", "https://api.example/token"],
+    ids=["foreign", "base-origin"],
+)
+async def test_an_auths_own_exchanges_redirect_off_its_origin_is_refused(target: str, trusted: frozenset[str]) -> None:
+    """Refuse an auth's own exchange's redirect to another origin, as a mint hop's, the token host trusted or not.
+
+    A 307 re-sent the exchange's form, the client secret in it, to whatever origin the token host named.
+    """
+    redirect = httpx2.Response(httpx2.codes.TEMPORARY_REDIRECT, headers={"Location": target})
+    fake = FakeTransport().reply("POST", "https://login.example/token", redirect).reply("POST", target, 200)
+    http = HttpOptions(transport=fake, security=SecurityOptions(trusted_origins=trusted))
+    async with Client(base_url=BASE, auth=_ExchangingAuth(), http=http) as client:
+        with pytest.raises(ForbiddenDestinationError, match=r"refused to follow a token mint's redirect"):
+            await client.get("data", expect=RESPONSE)
+
+    assert [str(call.url) for call in fake.calls] == ["https://login.example/token"]
 
 
 @pytest.mark.parametrize("marker", [None, 1, "https://other.example"], ids=["absent", "not-text", "other-origin"])

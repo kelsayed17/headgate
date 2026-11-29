@@ -60,7 +60,16 @@ from typing import TYPE_CHECKING, Final, override
 
 import httpx2
 
-from headgate._auth import CachedTokenAuth, Stamped, refuse_names, refuse_undeclared, stamped_names
+from headgate._auth import (
+    AUTH_HOP,
+    SENDING_AUTH_HOP,
+    CachedTokenAuth,
+    Stamped,
+    mark_hop,
+    refuse_names,
+    refuse_undeclared,
+    stamped_names,
+)
 from headgate._core import (
     EXPLICIT_HEADERS,
     UNDECLARABLE,
@@ -129,6 +138,11 @@ class _CallerMarking(httpx2.Auth):
     read when the client was built. A ``CachedTokenAuth``'s mint hop (marked with the
     :data:`~headgate.security._credentials.CHAIN_ORIGIN`) is not held to them: the guard keeps whatever it carries (a
     client secret, in a header or the body) to the origin its flow addressed, and refuses a redirect off it.
+
+    Any other flow's request that is not the call's (one the flow built without the call's extensions, such as its own
+    token exchange) is held to them, then marked as a mint hop is (:func:`~headgate._auth.mark_hop`), so the guard
+    keeps it to its origin too. Each request the flow yields is sent with :data:`~headgate._auth.SENDING_AUTH_HOP` set
+    for a hop, so a recorder's hooks can tell one.
     """
 
     def __init__(self, auth: Auth, *, headers: frozenset[str], params: frozenset[str]) -> None:
@@ -141,7 +155,7 @@ class _CallerMarking(httpx2.Auth):
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        request.extensions[CALLER_CREDENTIALS] = CallerCredentials(
+        caller = request.extensions[CALLER_CREDENTIALS] = CallerCredentials(
             headers=frozenset(name for name in self._headers if name in request.headers),
             params=frozenset(name for name in self._params if name in request.url.params),
         )
@@ -157,7 +171,11 @@ class _CallerMarking(httpx2.Auth):
             while True:
                 if not (self._mints and CHAIN_ORIGIN in sent.extensions):
                     self._refuse_undeclared(hook, sent, held, carried)
-                response = yield sent
+                    if sent is not request and sent.extensions.get(CALLER_CREDENTIALS) is not caller:
+                        # Without the call's extensions it is no replacement of the call's: the flow's own exchange.
+                        mark_hop(sent, request, type(self._auth).__name__, hook)
+                with SENDING_AUTH_HOP.set(bool(sent.extensions.get(AUTH_HOP))):
+                    response = yield sent
                 held[id(sent)] = (sent, stamped_names(sent))
                 if sent is request:
                     carried[0].update(request.headers.keys())
