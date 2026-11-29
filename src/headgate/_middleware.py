@@ -27,7 +27,7 @@ goes); the default and curl transports vet the host they connect to themselves.
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Generator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final, Protocol, override
 
@@ -59,10 +59,10 @@ class Middleware(CredentialCarrier, Protocol):
 
     A request it builds in place of the one it was given carries ``extensions=request.extensions``, where the call's
     state rides, and the one it changes keeps them: ``call_next`` refuses a request without them. Once the middleware
-    has returned, ``call_next`` works only from the body it returned, as that body is read or closed, in the task doing
-    it (to resume a download, or release a lease); from another task, one it or that body started, it raises
-    ``RuntimeError``. A request of its own beside the call's (a token refresh, a shadow copy) goes through a client of
-    its own.
+    has returned, ``call_next`` works only within a read or the close of the body it returned (to resume a download,
+    fetch two ranges at once, or release a lease), from the task doing it or one it started there that has not
+    outlived it; from any other, such as a task the middleware left running, it raises ``RuntimeError``. A request of
+    its own beside the call's (a token refresh, a shadow copy) goes through a client of its own.
     """
 
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
@@ -90,9 +90,9 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
     and the headers the call set), which the cache, the credential guard, the breaker and the call's options read: a
     request without the call's own context, a new one or its own with its extensions replaced or cleared, is refused
     with ``TypeError`` before anything is sent. A ``call_next`` begun after the middleware returned is refused too, with
-    ``RuntimeError``, unless the body it returned makes it as it is read or closed, in the task reading or closing it
-    (:data:`_READING`): one a task begins, whether the middleware or that body started it, is a send no retry policy
-    decided on, a POST without an idempotency key sent twice.
+    ``RuntimeError``, unless it is begun within a read or the close of the body it returned, which still lasts
+    (:data:`_READING`): one a task the middleware left running begins, or one a task begins after the read it was
+    started in ended, is a send no retry policy decided on, a POST without an idempotency key sent twice.
     """
 
     async def step(request: httpx2.Request) -> httpx2.Response:
@@ -101,12 +101,11 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
         tie: _Tie | None = None
 
         async def tracked(sent: httpx2.Request) -> httpx2.Response:
-            # The mark and the running task are compared as a pair: neither type defines equality, so it is identity.
-            if tie is not None and _READING.get() != (tie, asyncio.current_task()):
+            if tie is not None and not _within(tie):
                 msg = (
-                    f"middleware {callable_name(middleware)} called call_next after it returned, from a task that is "
-                    "not reading or closing the body it returned: await every call_next before returning, or make it "
-                    "in that body as it is read or closed; send a request of its own through a client of its own"
+                    f"middleware {callable_name(middleware)} called call_next after it returned, outside a read or the "
+                    "close of the body it returned: await every call_next before returning, or make it within one, "
+                    "awaiting there any task that makes it; send a request of its own through a client of its own"
                 )
                 raise RuntimeError(msg)
             if CallContext.find(sent) is not context:
@@ -225,11 +224,41 @@ class _Tie:
         await _close_all(self._responses)
 
 
-#: The tie of the body that is making its next chunk, or closing, in this context, and the task doing it, set by
-#: :class:`_ClosesTied` around each step of its iteration and around its close: a ``call_next`` begun after its
-#: middleware returned is that body's own only in that task while it names the body's tie. A task the middleware
-#: started before it returned copied its context without it; one the body starts copies it, but is another task.
-_READING: Final = ContextVar[tuple[_Tie, object] | None]("headgate_middleware_reading", default=None)
+class _Step:
+    """One read or the close of the body a middleware returned, which is on while it lasts (see :data:`_READING`)."""
+
+    __slots__ = ("on", "tie")
+
+    def __init__(self, tie: _Tie) -> None:
+        """Begin a read or the close of the body *tie* belongs to."""
+        self.tie = tie
+        self.on = True
+
+
+#: The read or the close of a body a middleware returned that this context runs within, set by :class:`_ClosesTied`
+#: around each step of its iteration and around its close, and switched off as it ends: a ``call_next`` begun after its
+#: middleware returned is that body's own only while it names the body's tie and is on. A task started within it copies
+#: it, so one that read awaits (``gather``, a ``TaskGroup``) may send, and one that outlives it may not; a task the
+#: middleware started before it returned copied its context without it.
+_READING: Final = ContextVar[_Step | None]("headgate_middleware_reading", default=None)
+
+
+def _within(tie: _Tie) -> bool:
+    """Return whether this context runs within a read or the close, still lasting, of the body *tie* belongs to."""
+    step = _READING.get()
+    return step is not None and step.on and step.tie is tie
+
+
+@contextlib.contextmanager
+def _marked(tie: _Tie) -> Generator[None]:
+    """Run the block as a read or the close of the body *tie* belongs to, switched off as the block ends."""
+    step = _Step(tie)
+    token = _READING.set(step)
+    try:
+        yield
+    finally:
+        step.on = False
+        _READING.reset(token)
 
 
 class _ClosesTied(httpx2.AsyncByteStream):
@@ -244,12 +273,9 @@ class _ClosesTied(httpx2.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         chunks = aiter(self._stream)
         while True:
-            # Set for one step at a time, while the body makes its chunk: held across a yield, it would be the reader's.
-            reading = _READING.set((self._tie, asyncio.current_task()))
-            try:
+            # Marked for one step at a time, as the body makes its chunk: held across a yield, it would be the reader's.
+            with _marked(self._tie):
                 chunk = await anext(chunks, None)
-            finally:
-                _READING.reset(reading)
             if chunk is None:
                 return
             yield chunk
@@ -258,13 +284,12 @@ class _ClosesTied(httpx2.AsyncByteStream):
     async def aclose(self) -> None:
         """Close the body, then each response tied to it, even if closing the body raised.
 
-        The body may send as it closes (to release a lease), as it may while it is read: in the task closing it.
+        The body may send as it closes (to release a lease), as it may while it is read.
         """
-        closing = _READING.set((self._tie, asyncio.current_task()))
         try:
-            await self._stream.aclose()
+            with _marked(self._tie):
+                await self._stream.aclose()
         finally:
-            _READING.reset(closing)
             await self._tie.close()
 
 

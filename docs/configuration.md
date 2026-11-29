@@ -208,12 +208,14 @@ instead, since it may still read from them. The one it returns is left open and 
 middleware returned, to a `call_next` it left running in a task or one the body it returned makes as it is read (to
 resume a download whose connection dropped, with a `Range` request), is closed with the response the middleware
 returned, which may read it, or as it arrives once that one is closed. Only that body may begin a `call_next` once
-the middleware has returned, as it is read or closed (to release a lease) and in the task reading or closing it: one
-another task begins then, whether the middleware or the body started it (a shadow copy of the request), raises
-`RuntimeError` naming the middleware, before anything is sent, since no retry policy decided on that send and a POST
-would reach the server twice. Await every `call_next` before returning, and send a request of the middleware's own
-through a client of its own. A middleware that asks again under a budget with a single slot closes the first response
-itself (`await response.aclose()`) before it does, or the second send waits for that slot until the call's deadline.
+the middleware has returned, within a read or its close (to release a lease): from the task doing it, or from tasks
+that read or close starts and awaits (two ranges fetched at once with `asyncio.gather` or a `TaskGroup`). One begun
+anywhere else, in a task the middleware left running or one that outlived the read it was started in (a shadow copy of
+the request), raises `RuntimeError` naming the middleware, before anything is sent, since no retry policy decided on
+that send and a POST would reach the server twice. Await every `call_next` before returning, and send a request of the
+middleware's own through a client of its own. A middleware that asks again under a budget with a single slot closes the
+first response itself (`await response.aclose()`) before it does, or the second send waits for that slot until the
+call's deadline.
 
 A signature that must be fresh on every attempt (a timestamp, a nonce) belongs in a
 [`SigningAuth`](auth.md#signingauth) passed as the client's `auth=`, not in a middleware: it signs each attempt inside

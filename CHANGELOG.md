@@ -44,13 +44,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
   (`request.url = request.url.copy_with(host=...)`), adding to `request.extensions` rather than replacing it. A request
   of the middleware's own beside the call's (a token refresh, a JWKS fetch) goes through a client of its own.
 - A `call_next` begun in a task after the middleware had returned, one the middleware left running or one the body it
-  returned started (a shadow copy of the request sent in the background), went out beside the call, where no retry
-  policy decided on it: a POST without an idempotency key reached the server twice, and no breaker saw the copy. It
-  now raises `RuntimeError` naming the middleware, before anything is sent. The body the middleware returned may still
-  call `call_next` as it is read or closed, in the task reading or closing it (to resume a download whose connection
-  dropped, with a `Range` request, or to release a lease), and a task's `call_next` begun before the middleware
-  returned is sent as before. Await every `call_next` before the middleware returns; a shadow copy, or any request of
-  the middleware's own, goes through a client of its own.
+  returned started that outlived the read it was started in (a shadow copy of the request sent in the background),
+  went out beside the call, where no retry policy decided on it: a POST without an idempotency key reached the server
+  twice, and no breaker saw the copy. It now raises `RuntimeError` naming the middleware, before anything is sent. The
+  body the middleware returned may still call `call_next` within a read or its close, from the task doing it or from
+  tasks it starts and awaits there (to resume a download whose connection dropped with a `Range` request, to fetch two
+  ranges at once with `asyncio.gather` or a `TaskGroup`, or to release a lease), and a task's `call_next` begun before
+  the middleware returned is sent as before. Await every `call_next` before the middleware returns; a shadow copy, or
+  any request of the middleware's own, goes through a client of its own.
 - The `ClientTimeoutError` a call's deadline raised was judged by the retry policy's verdict on the last attempt it
   had judged, and was not `retryable` when it had judged none: a GET the deadline cut off on its first attempt, or in
   its body read, was not retryable, though one cut off after a 503 was; a POST whose one attempt the deadline cut off
