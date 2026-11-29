@@ -1356,6 +1356,8 @@ class Client:
         """Return where *prepared*'s call is now, for an error raised about it: the attempt count is read now."""
         context = prepared.context
         info = context.info
+        # The policy the retry layer runs the call under: its own, else the client's, which retry=None makes SEND_ONCE.
+        retry = context.get(RETRY_POLICY) or self._policy.retry or SEND_ONCE
         return CallSite(
             self._source,
             info.method,
@@ -1364,6 +1366,7 @@ class Client:
             self._request_id_headers,
             context.get(RETRY_OUTCOME),
             self._timing.wall_clock,
+            max_attempts=retry.attempts,
         )
 
     def _unsent_site(self, prepared: _Prepared) -> CallSite:

@@ -64,6 +64,17 @@ def _client(script: Script | httpx2.MockTransport) -> Client:
     )
 
 
+#: The default retry policy, which allows three sends.
+_RESENDS = RetryPolicy()
+
+
+def _resending(fake: FakeTransport, retry: RetryPolicy = _RESENDS) -> Client:
+    """Build a client over *fake* under *retry*, a policy that allows more than one send."""
+    return Client(
+        base_url=_BASE, policy=CallPolicy(rate=Rate.per_second(1000), retry=retry), http=HttpOptions(transport=fake)
+    )
+
+
 async def _raised(client: Client) -> ClientError:
     """Return what one GET through *client* raises."""
     with pytest.raises(ClientError) as raised:
@@ -193,30 +204,56 @@ async def test_a_redirect_loop_is_not_retried_nor_charged_to_the_breaker() -> No
 
 
 async def test_a_post_without_a_key_that_survived_a_503_is_not_retryable() -> None:
-    """Mark a surviving 503 on a POST without an idempotency key not retryable: sending it again is not safe."""
+    """Mark a surviving 503 on a POST without an idempotency key not retryable: sending it again is not safe.
+
+    Its policy sends every call once (``retry=None``), so the message names no key: a keyed POST is sent once too.
+    """
     with pytest.raises(UpstreamStatusError) as raised:
         await _client(Script(503)).post("orders", expect=nothing, body=Json({"sku": "a"}))
 
     assert raised.value.retryable is False
+    assert str(raised.value) == "[api.example.test] transient 503 for POST orders (status=503)"
 
 
 async def test_a_post_without_a_key_that_survived_a_503_says_why_it_was_not_re_sent() -> None:
-    """Say the POST was not re-sent, though the policy re-sends a 503, and why: it carries no idempotency key."""
+    """Say the POST was not re-sent, though its policy re-sends a 503, and why: the policy asks for a key first."""
     fake = FakeTransport().reply("POST", "/orders", 503)
-    client = Client(base_url=_BASE, policy=CallPolicy(rate=Rate.per_second(1000)), http=HttpOptions(transport=fake))
     with pytest.raises(UpstreamStatusError) as raised:
-        await client.post("orders", expect=nothing, body=Json({"sku": "a"}))
+        await _resending(fake).post("orders", expect=nothing, body=Json({"sku": "a"}))
 
     assert str(raised.value) == (
-        "[api.example.test] transient 503 for POST orders, not re-sent: a POST without an idempotency key is not safe "
-        "to send again (status=503)"
+        "[api.example.test] transient 503 for POST orders, not re-sent: the retry policy re-sends a POST only with an "
+        "idempotency key (status=503)"
     )
     assert len(fake.calls) == 1
 
 
+async def test_a_put_left_out_of_the_policy_methods_is_worded_by_the_policy() -> None:
+    """Word the clause from the policy, whose ``methods`` leave a PUT out: a PUT is idempotent all the same."""
+    fake = FakeTransport().reply("PUT", "/orders/1", 503)
+    client = _resending(fake, RetryPolicy(attempts=2, methods=frozenset({"GET"})))
+    with pytest.raises(UpstreamStatusError) as raised:
+        await client.put("orders/1", expect=nothing, body=Json({"sku": "a"}))
+
+    assert str(raised.value) == (
+        "[api.example.test] transient 503 for PUT orders/1, not re-sent: the retry policy re-sends a PUT only with an "
+        "idempotency key (status=503)"
+    )
+
+
+async def test_a_post_its_own_call_sends_once_names_no_key() -> None:
+    """Name no key for a POST whose call says ``retry=None``, over a client's policy that re-sends: it is sent once."""
+    fake = FakeTransport().reply("POST", "/orders", 503)
+    with pytest.raises(UpstreamStatusError) as raised:
+        await _resending(fake).post("orders", expect=nothing, body=Json({"sku": "a"}), retry=None)
+
+    assert str(raised.value) == "[api.example.test] transient 503 for POST orders (status=503)"
+
+
 async def test_a_503_the_server_says_not_to_retry_is_not_retryable() -> None:
     """Follow the server's ``x-should-retry: false``, as the retry policy does, and blame no method in the message."""
-    error = await _raised(_client(Script(httpx2.Response(503, headers={"x-should-retry": "false"}))))
+    fake = FakeTransport().reply("GET", "/orders", httpx2.Response(503, headers={"x-should-retry": "false"}))
+    error = await _raised(_resending(fake))
 
     assert error.retryable is False
     assert str(error) == "[api.example.test] transient 503 for GET orders (status=503)"
@@ -227,9 +264,9 @@ async def test_a_post_the_server_says_not_to_retry_is_held_back_by_its_word_not_
 
     No idempotency key would have had it re-sent.
     """
-    client = _client(Script(httpx2.Response(503, headers={"x-should-retry": " False "})))
+    fake = FakeTransport().reply("POST", "/orders", httpx2.Response(503, headers={"x-should-retry": " False "}))
     with pytest.raises(UpstreamStatusError) as raised:
-        await client.post("orders", expect=nothing, body=Json({"sku": "a"}))
+        await _resending(fake).post("orders", expect=nothing, body=Json({"sku": "a"}))
 
     assert str(raised.value) == "[api.example.test] transient 503 for POST orders (status=503)"
 

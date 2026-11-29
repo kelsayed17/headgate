@@ -153,7 +153,8 @@ class CallSite:
     ``url`` is already sanitized and bounded (:func:`loggable_url`). ``retry`` is the retry layer's verdict on the
     call's last attempt, if it made one. It decides whether the error is retryable (see :meth:`details`), and supplies
     the delay the upstream asked for when the builder has none of its own. ``wall_clock`` is the client's, which a
-    ``Retry-After`` HTTP-date is read against.
+    ``Retry-After`` HTTP-date is read against. ``max_attempts`` is how many sends the call's retry policy allows (its
+    ``attempts``): 1 where no retry layer runs the call.
     """
 
     source: str
@@ -163,6 +164,7 @@ class CallSite:
     request_id_headers: Sequence[str] = DEFAULT_REQUEST_ID_HEADERS
     retry: RetryOutcome | None = None
     wall_clock: Clock = time.time
+    max_attempts: int = 1
 
     def details(
         self,
@@ -414,11 +416,12 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
     summary, as it does for :func:`status_error`. The message calls the status ``transient`` when the retry policy
     counts it as a failure to re-send (:meth:`CallSite.retries_status`), and ``upstream`` otherwise (a 501, a 505). The
     error is retryable when the retry policy would re-send after *resp* (see :meth:`CallSite.details`): a 5xx outside
-    its ``statuses`` is not, nor is a 503 on a POST without an idempotency key. When the call's method kept a transient
-    status from being re-sent, the message says so and names the remedy: ``transient 503 for POST orders, not re-sent:
-    a POST without an idempotency key is not safe to send again``; not when the server marked it ``x-should-retry:
-    false``, which no key would have re-sent. A 429's or 503's ``retry-after-ms`` or ``Retry-After`` is its
-    ``retry_after``.
+    its ``statuses`` is not, nor is a 503 on a POST without an idempotency key. When a policy that allows more than one
+    send did not re-send a transient status because of the call's method, the message says so in the policy's terms:
+    ``transient 503 for POST orders, not re-sent: the retry policy re-sends a POST only with an idempotency key``, and
+    likewise for a PUT its ``methods`` leave out. It adds nothing under ``retry=None``, which sends a keyed call once
+    too, nor when the server marked the status ``x-should-retry: false``, which no key would have had re-sent. A 429's
+    or 503's ``retry-after-ms`` or ``Retry-After`` is its ``retry_after``.
     """
     code = resp.status_code
     kind = RateLimitError if code == httpx2.codes.TOO_MANY_REQUESTS else UpstreamStatusError
@@ -429,8 +432,8 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
     # shortcut: "false" is read as the server's word, which no key overrides, even under a policy that ignores the
     # header (CallSite does not carry respect_should_retry); carry it if such a policy's POSTs need the clause.
     said_no = resp.headers.get("x-should-retry", "").strip().lower() == "false"
-    if failure and not details["retryable"] and not said_no:
-        message += f", not re-sent: a {site.method} without an idempotency key is not safe to send again"
+    if failure and site.max_attempts > 1 and not details["retryable"] and not said_no:
+        message += f", not re-sent: the retry policy re-sends a {site.method} only with an idempotency key"
     return kind(message, status_code=code, body=_summary(resp, problem), problem=problem, **details)
 
 

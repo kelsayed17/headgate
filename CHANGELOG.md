@@ -35,10 +35,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
   malformed date. Such a date is now treated as unreadable, as a malformed one is: the header is ignored and the call
   succeeds.
 - A surviving 503 (or another status the retry policy re-sends) on a POST without an idempotency key read
-  `transient 503 for POST orders`, though the policy did not re-send it and the error is not `retryable`. The message
-  now says why, and so what would make it safe to re-send: `transient 503 for POST orders, not re-sent: a POST without
-  an idempotency key is not safe to send again`. A status the server marked `x-should-retry: false` keeps its
-  message, since no key would have had it re-sent.
+  `transient 503 for POST orders`, though a policy that allows more than one send did not re-send it and the error is
+  not `retryable`. The message now says why, in the policy's terms: `transient 503 for POST orders, not re-sent: the
+  retry policy re-sends a POST only with an idempotency key`, as it does for a PUT the policy's `methods` leave out.
+  Under `retry=None`, which sends a keyed call once too, and for a status the server marked `x-should-retry: false`,
+  which no key would have had re-sent, the message is as it was.
 - `Form({})` was sent with no `Content-Type`, as no body at all, where a form with fields is sent as
   `application/x-www-form-urlencoded`. It is now sent as an empty form: an empty body of that type.
 - Under a `TestClock`, a client's deadline was kept by the event loop alone, though the clock's guide puts deadlines
