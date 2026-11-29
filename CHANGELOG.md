@@ -25,11 +25,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - A response `call_next` returned that the middleware did not return held its `max_in_flight` slot for good, so a
   budget whose slots were spent that way sent no call again, from any client. That happened when a middleware asked
   again without closing the first response, answered with another, returned nothing or raised. The middleware layer
-  now closes each such response, giving back its connection and its slot: once the middleware has returned or raised,
-  or, when the response it returns streams, as that one is closed, since a body the middleware wrapped (to count, log
-  or decompress it) may still read from it. The response the middleware returns is left open and unread, as is one it
-  built around the same body. A middleware that asks again while the first response holds a budget's only slot still
-  waits for that slot until the deadline, which now gives it back.
+  now closes each such response, giving back its connection and its slot, once the middleware has returned or raised;
+  when the middleware returns a streamed body of its own making (one that counts, logs or decompresses the body it was
+  sent), as that one is closed instead, since it may still read from one dropped. The response the middleware returns
+  is left open and unread, as is one it built around the same body. A middleware that asks again while the first
+  response holds a budget's only slot still waits for that slot until the deadline, which now gives it back.
 - A URL's own query was dropped when `params=` was given too: `client.get("items?status=open", params={"limit": 10})`
   sent `items?limit=10`, on every verb, `stream()`, `events()` and every page of a walk. A pager that followed a
   page's next URL and kept the caller's filters with `PageRequest(url, filters)` lost the cursor that URL carried, and

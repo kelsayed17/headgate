@@ -68,9 +68,9 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
 
     Each response *call_next* returned that the middleware does not return (it asked again, answered with one of its
     own, returned nothing or raised) is closed, giving back its connection and its ``max_in_flight`` slot: once the
-    middleware has returned, or with the response it returns when that one streams, since a body the middleware wrapped
-    (to count, log or decompress it) may still read from one it dropped. The one it returns, and one it built around
-    the same body, are left open and unread.
+    middleware has returned, or, when it returns a streamed body of its own making, with that one, since such a body
+    (one that counts, logs or decompresses another) may read from one it dropped. The one it returns, and one it built
+    around the same body, are left open and unread.
 
     What the middleware returns must be a response: anything else (``None`` from a forgotten ``return``, the unawaited
     ``call_next(request)``, a task running it) is a mistake, refused with ``TypeError`` rather than taken for a network
@@ -109,8 +109,11 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
 async def _close_dropped(answered: list[httpx2.Response], result: object) -> None:
     """Close each response in *answered* that the middleware did not return as *result*: at once, or with *result*.
 
-    One whose body is *result*'s own is left open. The rest are closed at once when the middleware returned no response,
-    or one whose body is read (closed) or in memory, since nothing reads from them then; otherwise when *result* is.
+    One whose body is *result*'s own is left open. The rest are closed with *result* when its body is one the
+    middleware made itself, shared by none of them, and neither read (closed) nor in memory: such a body may wrap one of
+    them, to count, log or decompress it. Otherwise (call_next's own response, one around its body, or no response)
+    they are closed at once, since nothing reads from them then; cut short (the call cancelled while one closes), that
+    closes *result* too, since the step then returns nothing.
     """
     if not isinstance(result, httpx2.Response):
         await _close_all(answered)
@@ -119,13 +122,19 @@ async def _close_dropped(answered: list[httpx2.Response], result: object) -> Non
     dropped = [response for response in answered if response.stream is not stream]
     if (
         dropped
+        # No response call_next returned has the body returned: the middleware made it.
+        and len(dropped) == len(answered)
         and not result.is_closed
         and isinstance(stream, httpx2.AsyncByteStream)
         and not isinstance(stream, httpx2.ByteStream)
     ):
         result.stream = _ClosesDropped(stream, dropped)
-    else:
+        return
+    try:
         await _close_all(dropped)
+    except BaseException:
+        await _close(result)
+        raise
 
 
 async def _close_all(responses: list[httpx2.Response]) -> None:

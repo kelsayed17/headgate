@@ -201,12 +201,12 @@ and raises as the network's 503 would once the retries are spent.
 What a middleware returns must be a response. One that returns anything else, `None` from a forgotten `return`, the
 unawaited `call_next(request)` or a task running it, raises `TypeError` naming it, and the request is not sent again.
 A response `call_next` returned that the middleware does not return (it asked again, answered with its own, returned
-nothing or raised) is closed, giving back its connection and its [`max_in_flight`](rate-budgets.md#rates-and-budgets)
-slot: once the middleware has returned, or, when the response it returns streams, with that one, since a body the
-middleware wrapped (to count, log or decompress it) may still read from it. The one it returns is left open and
-unread. A middleware that asks again closes the first response itself (`await response.aclose()`) before it does:
-otherwise the first holds its slot until the one returned is closed, and under a budget with a single slot the second
-send waits for that slot until the call's deadline.
+nothing or raised) is closed once the middleware has returned, giving back its connection and its
+[`max_in_flight`](rate-budgets.md#rates-and-budgets) slot. When the middleware returns a streamed body of its own
+making (one that counts, logs or decompresses the body it was sent), the responses it dropped are closed with that one
+instead, since it may still read from them. The one it returns is left open and unread. A middleware that asks again
+under a budget with a single slot closes the first response itself (`await response.aclose()`) before it does, or the
+second send waits for that slot until the call's deadline.
 
 A signature that must be fresh on every attempt (a timestamp, a nonce) belongs in a
 [`SigningAuth`](auth.md#signingauth) passed as the client's `auth=`, not in a middleware: it signs each attempt inside
