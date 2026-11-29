@@ -12,7 +12,7 @@ refuses one that runs past its length or ends short of it, on every transport.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar, override
+from typing import TYPE_CHECKING, ClassVar, cast, override
 
 import httpx2
 import pytest
@@ -75,9 +75,16 @@ _CASES: list[tuple[type[Auth] | None, tuple[Middleware, ...], dict[str, str], bo
     (None, (_Misframes(),), {}, False),
     (None, (), {"Content-Length": "5"}, False),
     (None, (), {"Content-Length": "20"}, False),
+    (None, (), {"Content-Length": "5, 5"}, False),
     (_WrapsUpload, (), {"Content-Length": str(len(_FORM))}, True),
 ]
-_IDS = ["middleware-runs-past-it", "call-runs-past-it", "call-ends-short-of-it", "hook-on-an-upload"]
+_IDS = [
+    "middleware-runs-past-it",
+    "call-runs-past-it",
+    "call-ends-short-of-it",
+    "call-runs-past-a-length-given-twice",
+    "hook-on-an-upload",
+]
 
 
 @pytest.mark.parametrize(("auth", "middleware", "headers", "streamed"), _CASES, ids=_IDS)
@@ -110,3 +117,38 @@ async def test_a_body_its_length_misstates_fails_over_any_transport(
     with pytest.raises(TransportError, match=_REFUSAL):
         await built.post("x", body=Raw(_upload() if streamed else _FORM), headers=headers, expect=nothing)
     assert fake.calls == ()
+
+
+class _Takes(httpx2.AsyncBaseTransport):
+    """A network that records each chunk of the body it takes."""
+
+    def __init__(self) -> None:
+        """Record nothing yet."""
+        self.taken: list[bytes] = []
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        async for chunk in cast("httpx2.AsyncByteStream", request.stream):
+            self.taken.append(chunk)
+        return httpx2.Response(200, request=request)
+
+
+@pytest.mark.parametrize(
+    "chunks", [[b"amount=10", b"0"], [b"amount=10", b"", b"0"]], ids=["next", "after-an-empty-one"]
+)
+async def test_an_upload_that_runs_past_its_length_in_a_later_chunk_sends_none_of_it(chunks: list[bytes]) -> None:
+    """Refuse an upload its first chunk fills to the stated length and a later one runs past, before any of it is sent.
+
+    A server that has the length it was told takes the request as it was cut short, and acts on it.
+    """
+
+    async def upload() -> AsyncIterator[bytes]:
+        for chunk in chunks:
+            yield chunk
+
+    network = _Takes()
+    built = Client(base_url="https://api.example.test/v1", http=HttpOptions(transport=network))
+
+    with pytest.raises(TransportError, match=_REFUSAL):
+        await built.post("orders", body=Raw(upload()), headers={"Content-Length": "9"}, expect=nothing)
+    assert network.taken == []

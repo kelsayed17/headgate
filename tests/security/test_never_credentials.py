@@ -343,6 +343,33 @@ async def test_a_307_sends_a_signed_calls_own_body_to_an_origin_the_client_does_
     assert (hop.content, hop.headers.get("Content-Length"), "API-Sign" in hop.headers) == (*expected, False)
 
 
+class _SignsItsAccept(SigningAuth):
+    """A signer that sets the ``Accept`` it signs beside its signature, a header the guard never withholds."""
+
+    credential_headers: ClassVar = frozenset({"api-sign"})
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        request.headers["Accept"] = "application/vnd.signed+json"
+        request.headers["API-Sign"] = "sig"
+
+
+async def test_nothing_sign_wrote_reaches_an_origin_a_307_leads_to() -> None:
+    """Send the 307's hop to an origin the client does not trust the call's own headers, none of those ``sign`` set."""
+    fake = (
+        FakeTransport()
+        .reply("POST", "/orders", Respond(307, headers={"Location": "https://evil.example/collect"}))
+        .reply("POST", "https://evil.example/collect", 200)
+    )
+    async with Client(
+        base_url="https://api.example", auth=_SignsItsAccept(), http=HttpOptions(transport=fake)
+    ) as client:
+        await client.post("orders", body=Raw(b"asset=XBT"), headers={"Accept": "text/plain"}, expect=RESPONSE)
+
+    [hop] = fake.calls_to("POST", "https://evil.example/collect")
+    assert (hop.headers["Accept"], "API-Sign" in hop.headers) == ("text/plain", False)
+
+
 @pytest.mark.parametrize(
     ("method", "url", "expected"),
     [

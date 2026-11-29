@@ -84,6 +84,7 @@ __all__ = [
     "refuse_jar_cookie",
     "refuse_undeclared",
     "settled",
+    "signed",
     "stamped_names",
     "was_checked",
 ]
@@ -117,12 +118,13 @@ MINTING = Slot[bool]("minting")
 #: signs, and the transport stack calls its :meth:`~SigningAuth.sign` on every attempt to an origin the credential guard
 #: trusts, after the rate-limit wait and before the guard, when it is the client's own ``auth``.
 #: httpx2 hands a request's extensions to the redirects that follow it, so each such hop is signed for its own origin; a
-#: hop to any other goes out unsigned, and the guard withholds a signature a redirect carried there.
+#: hop to any other goes out unsigned. ``sign`` writes on a copy of each hop it signs, so nothing it wrote rides a
+#: redirect.
 SIGNER_EXT: Final = "headgate.signer"
 
-#: The request extension saying whether the transport stack signed the hop, set on every hop of a request that has a
-#: signer: True for one it signed, False for one it sent unsigned. A redirect hop starts from the last hop's extensions,
-#: so each hop's own is set where it is sent. The flow re-sends a 401 only to a hop it signed.
+#: The request extension the transport stack sets on a hop it signs: a weak reference to that hop, since a redirect hop
+#: starts from the last hop's extensions, so a hop is signed when the mark names it. The flow re-sends a 401 only to a
+#: hop it signed.
 SIGNED_HOP: Final = "headgate.signed_hop"
 
 #: The most of a mint flow's hop response that is read, in decompressed bytes. A token response is a few hundred bytes,
@@ -521,10 +523,9 @@ async def settled(auth: Auth, hook: str, request: httpx2.Request, before: Stampe
     keeps a request's body twice, as the ``stream`` a transport sends and the ``content`` it read when the request was
     built, and a hook that rewrites the body replaces only the stream, so a body the hook rewrote goes on as a copy
     holding it as both: a hedge, a middleware or a transport that copies or reads the copy sends what the hook wrote.
-    *request* keeps the call's own body and its length, so the next send hands the hook that body again. A streamed
-    body (an upload) goes on as the hook left it, unread; the send holds it to its length. What goes on with a body the
-    hook rewrote is marked (:data:`~headgate.security._credentials.BODY_STAMPED`), since that body may hold the
-    credential, which the guard cannot take out of it: it goes to trusted origins only.
+    A streamed body (an upload) goes on as the hook left it, unread; the send holds it to its length. What goes on
+    with a body the hook rewrote is marked (:data:`~headgate.security._credentials.BODY_STAMPED`), since that body may
+    hold the credential, which the guard cannot take out of it: it goes to trusted origins only.
 
     :raises TypeError: when the hook set a ``Content-Length`` other than the length of the body the request sends.
     """
@@ -556,15 +557,35 @@ async def settled(auth: Auth, hook: str, request: httpx2.Request, before: Stampe
         )
         sent.read()
         _stamp(auth, hook, sent)
-        # The request keeps the call's own body, which a retry, a hedge and a redirect send again.
-        request.stream = stream
-        if was:
-            request.headers["Content-Length"] = was[0]
-        else:
-            request.headers.pop("Content-Length", None)
     if "transfer-encoding" not in sent.headers and declared != (length,) and (body or was):
         sent.headers["Content-Length"] = length
     return sent
+
+
+async def signed(auth: SigningAuth, request: httpx2.Request, now: float) -> httpx2.Request:
+    """Return a copy of *request* that *auth* signed at *now*, framed as it goes out, and mark *request* signed.
+
+    *request* is left as the call made it, so a retry, a hedge and a redirect send its own body and headers again, and
+    nothing ``sign`` writes reaches a hop it does not sign.
+    """
+    # A request a middleware built over a stream comes unread: read it, for sign's request.content.
+    await request.aread()
+    copy = httpx2.Request(
+        request.method, request.url, headers=request.headers, stream=request.stream, extensions=request.extensions
+    )
+    copy.read()
+    before, origin = stamped_names(copy), httpx2.Origin(copy.url)
+    auth.sign(copy, now)
+    refuse_undeclared(auth, "sign", copy, before)
+    refuse_moved(auth, "sign", copy, origin)
+    request.extensions[SIGNED_HOP] = weakref.ref(request)
+    return await settled(auth, "sign", copy, before)
+
+
+def _was_signed(request: httpx2.Request) -> bool:
+    """Return whether the transport stack signed *request* itself, not the hop its extensions came from."""
+    mark = request.extensions.get(SIGNED_HOP)
+    return isinstance(mark, weakref.ref) and mark() is request
 
 
 def _stamp(auth: Auth, hook: str, request: httpx2.Request) -> None:
@@ -867,13 +888,13 @@ class SigningAuth(Auth):
         *now* is the attempt's wall-clock time in Unix seconds, read from the client's timing (its ``wall_clock``), so
         a signer whose client is built under ``TestClock.install()`` signs on the test clock: sign with it rather than
         ``time.time()``. It runs once per attempt and per redirect hop to ``base_url``'s origin or a trusted one, so it
-        may run several times on one request; a hop to any other origin goes out unsigned, with the call's own body.
-        The body is read (``request.content``), and it is the call's own each time: a body this rewrites (a fresh nonce
-        in a form) goes out on a copy, so a retry, a hedge and a redirect hand it the body the call made. Set only the
-        headers and parameters this class declares, but for ``User-Agent``, ``Content-Type`` and the ``Accept``
-        headers, which are never a credential and need no declaration; leave the ones that frame the request
-        (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2. The client sets the
-        ``Content-Length`` of a body this rewrites; one set here must be that body's length.
+        may run several times on one request; a hop to any other origin goes out as the call made it, unsigned.
+        *request* is a copy of the hop, its body read (``request.content``): what this writes, headers and body (a
+        fresh nonce in a form), goes out on that copy alone, so a retry, a hedge and a redirect hand it the request the
+        call made. Set only the headers and parameters this class declares, but for ``User-Agent``, ``Content-Type``
+        and the ``Accept`` headers, which are never a credential and need no declaration; leave the ones that frame
+        the request (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2. The client sets
+        the ``Content-Length`` of a body this rewrites; one set here must be that body's length.
         """
 
     def skips(self, request: httpx2.Request) -> bool:
@@ -893,7 +914,7 @@ class SigningAuth(Auth):
         response = yield request
         # A 401 to a hop sent unsigned (one to an origin the credential guard does not trust) judged no signature, so it
         # is not re-sent.
-        if response.status_code == httpx2.codes.UNAUTHORIZED and response.request.extensions.get(SIGNED_HOP):
+        if response.status_code == httpx2.codes.UNAUTHORIZED and _was_signed(response.request):
             await _drop_body(response)
             yield request
 

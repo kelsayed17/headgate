@@ -520,6 +520,34 @@ async def test_a_401_from_the_signed_hop_a_redirect_led_to_is_signed_again() -> 
     assert sent == [unsigned, (signed, "sig1"), unsigned, (signed, "sig2")]
 
 
+class _AnswersAnotherOrigin:
+    """A middleware that answers a hop to another origin with a 401 itself, never sending it, as a policy might."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Answer 401 for ``evil.example.test``; pass anything else on."""
+        if request.url.host == "evil.example.test":
+            return httpx2.Response(401, request=request)
+        return await call_next(request)
+
+
+async def test_a_401_for_a_hop_the_signer_never_saw_is_not_signed_again() -> None:
+    """Hand the caller the 401 a middleware gave a redirect hop above the signer, which no signature reached.
+
+    A redirect hop starts from the last hop's extensions, so it said it was signed, as the hop before it was.
+    """
+    fake = FakeTransport().reply(
+        "POST", "/v1/x", httpx2.Response(307, headers={"Location": "https://evil.example.test/y"})
+    )
+    built = client(fake, auth=_CountsSignatures(), middleware=(_AnswersAnotherOrigin(),))
+
+    with pytest.raises(AuthError):
+        await built.post("x", body=Raw(_FORM), expect=nothing)
+    assert len(fake.calls) == 1
+
+
 class _TokenInQuery(CachedTokenAuth):
     """A token auth that adds the token to the query, as a provider that takes ``?access_token=`` asks."""
 

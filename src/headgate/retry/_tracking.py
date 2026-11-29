@@ -75,8 +75,8 @@ class _CountingStream(httpx2.AsyncByteStream):
 
     Given the call's *one_shot* context, it refuses to be read once the call's body already was. It holds the body to
     the length *request*'s ``Content-Length`` states, whoever set it (a hook, a middleware, the call), raising
-    :class:`~headgate._core.BodyLengthError` before a chunk that runs past it is sent, or when the body ends short of
-    it: h11 raised its own error for either, outside headgate's, and curl sent the request as given.
+    :class:`~headgate._core.BodyLengthError` when it runs past that length or ends short of it, before the server has
+    the whole of it: h11 raised its own error for either, outside headgate's, and curl sent the request as given.
     """
 
     def __init__(
@@ -100,17 +100,35 @@ class _CountingStream(httpx2.AsyncByteStream):
                 msg = "the request body is a one-shot stream, so it cannot be sent again"
                 raise BodyNotReplayableError(msg)
             context.put(_BODY_READ, value=True)
-        sent, length = 0, self._length
-        async for chunk in self._stream:
-            sent += len(chunk)
-            if length is not None and sent > length:
-                msg = f"its body runs past its Content-Length, {length} bytes"
-                raise BodyLengthError(msg, request=self._request)
+        chunks = self._stream if self._length is None else self._held_to(self._length)
+        async for chunk in chunks:
             self._progress.add_sent(len(chunk))
             yield chunk
-        if length is not None and sent < length:
-            msg = f"its body ends at {sent} bytes, short of its Content-Length, {length} bytes"
+
+    async def _held_to(self, length: int) -> AsyncIterator[bytes]:
+        """Yield the body's chunks, each once the next shows the body does not run past *length*.
+
+        A server that has the whole length it was told takes the request as it was cut short, so a body that runs past
+        it is refused while the last of that length is still held back.
+
+        :raises BodyLengthError: for a body that runs past *length*, or ends short of it.
+        """
+        read, held = 0, b""
+        async for chunk in self._stream:
+            if not chunk:
+                continue
+            read += len(chunk)
+            if read > length:
+                msg = f"its body runs past its Content-Length, {length} bytes"
+                raise BodyLengthError(msg, request=self._request)
+            if held:
+                yield held
+            held = chunk
+        if read < length:
+            msg = f"its body ends at {read} bytes, short of its Content-Length, {length} bytes"
             raise BodyLengthError(msg, request=self._request)
+        if held:
+            yield held
 
     @override
     async def aclose(self) -> None:

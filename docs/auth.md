@@ -172,9 +172,9 @@ class ExchangeAuth(SigningAuth):
   client frames a body `sign` rewrites (a fresh nonce in a form) with its `Content-Length`; a `Content-Length` that
   `sign` sets must be the length of the body sent, or it raises `TypeError` saying both, and a chunked upload takes
   none. `sign` signs a hop to `base_url`'s origin or a trusted one, and runs again on each redirect hop there, each
-  time over the call's own body: a body it rewrites goes out on a copy, so a retry, a hedge and a redirect hand it the
-  body the call made. A hop to any other origin goes out unsigned, with the call's own body, a 307's or 308's too:
-  the body `sign` wrote never goes there.
+  time on a copy of the request the call made: what it writes, headers and body, goes out on that copy alone, so a
+  retry, a hedge and a redirect hand it the call's own request. A hop to any other origin goes out as the call made
+  it, unsigned, a 307's or 308's too: nothing `sign` wrote goes there.
 - `skips(request)` says a request is sent unsigned: by default, one already carrying a signed header or parameter.
   Override it for requests that need no signature, such as a provider's public reads.
 - `sign` and `skips` are the hooks. The flow, `async_auth_flow`, is final: it holds the guarantees above, so a subclass

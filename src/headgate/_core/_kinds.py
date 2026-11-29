@@ -384,9 +384,10 @@ class BodyLengthError(httpx2.LocalProtocolError):
 def declared_length(request: httpx2.Request) -> int | None:
     """Return the body length *request*'s ``Content-Length`` states, or ``None`` when it states none, or no one length.
 
-    Each value is decimal digits, and the header may be given more than once with one length, as HTTP allows.
+    Each value is decimal digits, and the header may be given more than once, or as a list, with one length, as HTTP
+    allows and h11 reads it.
     """
-    values = request.headers.get_list("content-length")
+    values = [part.strip() for value in request.headers.get_list("content-length") for part in value.split(",")]
     if not values or not all(value.isascii() and value.isdecimal() for value in values):
         return None
     lengths = {int(value) for value in values}

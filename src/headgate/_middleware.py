@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Protocol, override
 
 import httpx2
 
-from headgate._auth import SIGNED_HOP, SIGNER_EXT, SigningAuth, refuse_moved, refuse_undeclared, settled, stamped_names
+from headgate._auth import SIGNER_EXT, SigningAuth, signed
 from headgate._core import CredentialCarrier
 from headgate.security._transport import VETTED_ORIGIN
 
@@ -101,27 +101,20 @@ class MiddlewareTransport(httpx2.AsyncBaseTransport):
         self._transport = transport
 
         async def guarded(request: httpx2.Request) -> httpx2.Response:
+            sent = request
             if signer is not None:
                 auth, wall_clock, trusts = signer
                 # A hop to an origin the guard does not trust goes unsigned, as the guard would send it.
-                signs = request.extensions.get(SIGNER_EXT) is auth and trusts(request)
-                request.extensions[SIGNED_HOP] = signs
-                if signs:
-                    # A request a middleware built over a stream comes unread: read it, for sign's request.content.
-                    await request.aread()
-                    before, origin = stamped_names(request), httpx2.Origin(request.url)
-                    auth.sign(request, wall_clock())
-                    refuse_undeclared(auth, "sign", request, before)
-                    refuse_moved(auth, "sign", request, origin)
-                    request = await settled(auth, "sign", request, before)
+                if request.extensions.get(SIGNER_EXT) is auth and trusts(request):
+                    sent = await signed(auth, request, wall_clock())
             for guard in guards:
-                await guard(request)
+                await guard(sent)
             # Vetted again unless the guard admitted this very origin: a request a middleware moved, or built afresh
             # (no mark), or a retry or a hedge of one it moved before the guard had admitted the move.
-            if vets and request.extensions.get(VETTED_ORIGIN) != httpx2.Origin(request.url):
+            if vets and sent.extensions.get(VETTED_ORIGIN) != httpx2.Origin(sent.url):
                 for vet in vets:
-                    await vet(request)
-            return await transport.handle_async_request(request)
+                    await vet(sent)
+            return await transport.handle_async_request(sent)
 
         chain: Next = guarded
         for item in reversed(middleware):
