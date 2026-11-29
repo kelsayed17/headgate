@@ -1158,7 +1158,9 @@ class Client:
         (:func:`~headgate._core.keep_deadline`), so everything in it (rate-budget waits, every attempt and backoff, auth
         hops, the body read) counts. The error is retryable when the call's last attempt never went to the network and
         no send of the call may have reached it (it waited for a ``max_in_flight`` slot, say, or for its auth to mint),
-        as after a rate-budget turn past the deadline; otherwise it is the retry policy's verdict on the last attempt.
+        as after a rate-budget turn past the deadline. Otherwise it is what :meth:`~headgate._failures.CallSite.details`
+        reads: the retry policy's verdict on the last attempt it judged, and ``False`` when it judged none, as for a
+        first attempt the deadline cut off on the network, whatever its method.
         """
         deadline = prepared.context.deadline
         if deadline is None:

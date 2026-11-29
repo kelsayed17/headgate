@@ -63,9 +63,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 - A `CachedTokenAuth` mint whose token endpoint answered 503 or 429 failed the call with an error that was not
   `retryable` and had no `retry_after`, even when the endpoint sent `Retry-After`, though nothing of the call had been
-  sent. A status the default retry policy re-sends (408, 425, 429, 500, 502, 503, 504) now makes the mint's error
-  `retryable`, with the endpoint's `retry-after-ms` or `Retry-After` as its `retry_after`. A 401 or 403 stays an
-  `AuthError` that is not retryable, as does any other 4xx.
+  sent (or, on a re-mint, the server had refused it with a 401). The mint's error is now `retryable` when the default
+  retry policy would re-send the endpoint's status: as the endpoint's `x-should-retry: true` or `false` says, as on any
+  call, else for a status in the policy's `statuses` (408, 425, 429, 500, 502, 503, 504). A 429's or a 503's
+  `retry-after-ms` or `Retry-After` is its `retry_after`. A 401 or 403 stays an `AuthError` that is not retryable, as
+  does any other 4xx, unless the endpoint marks it `x-should-retry: true`.
 - A deadline that passed before anything of the call was sent, while it waited for a `max_in_flight` slot or for its
   auth to mint a token, raised a `ClientTimeoutError` that was not `retryable`, though a call whose rate-budget turn
   came after its deadline is. It is now retryable too. A deadline that cuts off an attempt on the network, or passes

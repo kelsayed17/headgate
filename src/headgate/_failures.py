@@ -37,7 +37,8 @@ from headgate._errors import (
 )
 from headgate._url import redact_secrets, sanitize_url
 from headgate.errors import DecodeError, ErrorDetails, Problem, ResponseParseError
-from headgate.retry._policy import RETRY_STATUSES, UNRETRYABLE_ERRORS
+from headgate.retry._classify import _should_retry
+from headgate.retry._policy import UNRETRYABLE_ERRORS, RetryPolicy
 
 if TYPE_CHECKING:
     from headgate._core import Clock
@@ -89,6 +90,10 @@ _MISREAD_RESPONSE_ERRORS: tuple[type[Exception], ...] = (httpx2.StreamError, htt
 
 #: The statuses that name our own credential as the failure.
 _AUTH_STATUSES = frozenset({httpx2.codes.UNAUTHORIZED, httpx2.codes.FORBIDDEN})
+
+#: What a token endpoint's status is judged by, as no retry layer of the call judged it: the default retry policy,
+#: whose ``statuses`` and reading of ``x-should-retry`` no client's own policy changes.
+_MINT_JUDGE: Final = RetryPolicy()
 
 #: What a reader or a token mint raises for a body that is not the shape it expected: a codec's ``DecodeError``, and
 #: what hand-written code over ``response.json()`` raises (``JSONDecodeError`` is a ``ValueError``; a missing key, an
@@ -447,9 +452,11 @@ def mint_error(exc: Exception, *, source: str, reading: httpx2.Request | None = 
 
     * a ``ClientError`` is returned as it is;
     * ``httpx2.HTTPStatusError`` (a mint's ``raise_for_status()``) becomes the status ladder's error for the token
-      endpoint: ``AuthError`` for 401/403, ``UpstreamStatusError`` otherwise. Nothing of the call was sent, so it is
-      retryable for a status the default retry policy re-sends (:data:`~headgate.retry._policy.RETRY_STATUSES`), after
-      the endpoint's ``retry-after-ms`` or ``Retry-After``;
+      endpoint: ``AuthError`` for 401/403, ``UpstreamStatusError`` otherwise. Nothing of the call was sent, or the
+      server refused it with the 401 the flow mints again after, so it is retryable when the default retry policy
+      would re-send the status: as the endpoint's ``x-should-retry`` on it says, read as the policy reads it, else for
+      one of its ``statuses`` (:data:`~headgate.retry._policy.RETRY_STATUSES`). Its ``retry_after`` is a 429's or a
+      503's ``retry-after-ms`` or ``Retry-After``;
     * any other ``httpx2.HTTPError`` or an ``OSError`` becomes ``TransportError`` / ``ClientTimeoutError``;
     * one of :data:`SHAPE_ERRORS` (an unreadable token response), or an ``httpx2.StreamError`` or
       ``httpx2.CookieConflict`` (a response handled out of order, a cookie name two cookies share), becomes
@@ -470,6 +477,7 @@ def mint_error(exc: Exception, *, source: str, reading: httpx2.Request | None = 
             body = body_snippet(resp)
         except httpx2.ResponseNotRead:  # a mint that checked the status of a streamed response before reading it
             body = None
+        should = _should_retry(resp, _MINT_JUDGE)
         return kind(
             f"token mint failed for {method} {log_url}",
             status_code=resp.status_code,
@@ -477,7 +485,7 @@ def mint_error(exc: Exception, *, source: str, reading: httpx2.Request | None = 
             source=source,
             method=method,
             url=log_url,
-            retryable=resp.status_code in RETRY_STATUSES,
+            retryable=resp.status_code in _MINT_JUDGE.statuses if should is None else should,
             retry_after=retry_after_of(resp),
         )
     if isinstance(exc, httpx2.HTTPError | OSError):

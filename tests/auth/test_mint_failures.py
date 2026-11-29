@@ -175,19 +175,23 @@ async def test_a_checked_token_response_is_the_status_it_was(status: int, kind: 
     [
         pytest.param(httpx2.codes.SERVICE_UNAVAILABLE, {"Retry-After": "7"}, True, 7.0, id="503-retry-after"),
         pytest.param(httpx2.codes.TOO_MANY_REQUESTS, {"retry-after-ms": "1500"}, True, 1.5, id="429-retry-after-ms"),
-        pytest.param(httpx2.codes.INTERNAL_SERVER_ERROR, {}, True, None, id="500"),
+        pytest.param(httpx2.codes.INTERNAL_SERVER_ERROR, {"Retry-After": "3"}, True, None, id="500-retry-after-unread"),
         pytest.param(httpx2.codes.NOT_IMPLEMENTED, {}, False, None, id="501"),
         pytest.param(httpx2.codes.BAD_REQUEST, {"Retry-After": "7"}, False, None, id="400"),
         pytest.param(httpx2.codes.UNAUTHORIZED, {"Retry-After": "7"}, False, None, id="401"),
+        pytest.param(httpx2.codes.SERVICE_UNAVAILABLE, {"x-should-retry": "false"}, False, None, id="503-said-false"),
+        pytest.param(httpx2.codes.CONFLICT, {"x-should-retry": " True "}, True, None, id="409-said-true"),
+        pytest.param(httpx2.codes.UNAUTHORIZED, {"x-should-retry": "true"}, True, None, id="401-said-true"),
     ],
 )
-async def test_a_token_endpoints_transient_status_is_retryable_after_its_retry_after(
+async def test_a_token_endpoints_status_is_retryable_as_the_default_retry_policy_judges_it(
     status: int, headers: dict[str, str], *, retryable: bool, retry_after: float | None
 ) -> None:
-    """Say ``retryable`` for a status the default retry policy re-sends, with the token endpoint's ``Retry-After``.
+    """Say ``retryable`` when the default retry policy would re-send the token endpoint's status.
 
-    Nothing of the call was sent, so sending it again later is safe whatever its method. A 401, a 403 or another 4xx
-    is the credential's or the exchange's own fault, which sending again cannot cure.
+    The endpoint's ``x-should-retry`` decides, read as the policy reads it, else the policy's ``statuses``. A 401, a
+    403 or another 4xx it does not mark is the credential's or the exchange's own fault, which sending again cannot
+    cure. ``retry_after`` is a 429's or a 503's ``Retry-After``, which no other status gives a meaning.
     """
     with pytest.raises(UpstreamStatusError) as raised:
         await _call(_MintsOver(lambda _r: httpx2.Response(status, headers=headers)))

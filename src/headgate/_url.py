@@ -89,6 +89,14 @@ SECRET_QUERY_PARAMS: Final = frozenset(
         "session",
         "sessionid",
         "crumb",
+        # what an OAuth grant sends the token endpoint as its credential: the JWT bearer grant's assertion, token
+        # exchange's subject and actor tokens, the device grant's code and PKCE's verifier. Not "code", the
+        # authorization code's name: far too common a name (a country, currency or error code) to redact everywhere.
+        "assertion",
+        "subjecttoken",
+        "actortoken",
+        "devicecode",
+        "codeverifier",
         # signatures, including AWS SigV4 and Google Cloud Storage signed URLs
         "sig",
         "signature",
