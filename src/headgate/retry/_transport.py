@@ -557,6 +557,10 @@ class RetryTransport(httpx2.AsyncBaseTransport):
 
     @override
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        # httpx2 builds a redirect hop over the last hop's body unread; read one in memory, so a hedge copies it and a
+        # middleware reads request.content on every hop.
+        if isinstance(request.stream, httpx2.ByteStream):
+            await request.aread()
         context = CallContext.of(request)
         policy = context.get(RETRY_POLICY) or self.policy
         sequence = _Sequence(request, context, policy, via=self._via, budget=self._budget(policy.budget))

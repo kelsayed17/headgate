@@ -92,7 +92,7 @@ from typing import Any, Final, cast, final, get_args, override
 
 import httpx2
 
-from headgate._core import CallContext, check_int, check_kind, sealed
+from headgate._core import BodyLengthError, CallContext, check_int, check_kind, declared_length, sealed
 from headgate._user_agent import DEFAULT_USER_AGENT
 from headgate.retry._policy import IDEMPOTENT_METHODS, RETRY_POLICY, is_keyed
 from headgate.security._addresses import AddressGuard
@@ -354,6 +354,23 @@ class _Hold(httpx2.AsyncBaseTransport):
 _UNSENDABLE: Final = re.compile(rb"[\r\n\0]")
 
 
+def _refuse_misframed(request: httpx2.Request, body: bytes) -> None:
+    """Refuse *request* when curl would send *body* under a ``Content-Length`` that is not its length, as h11 does.
+
+    curl sends the header as given and the whole body after it, and no body with a HEAD request, so a server that
+    reads the stated length takes the rest, or the next request, as the body.
+
+    :raises BodyLengthError: before anything is sent.
+    """
+    if request.method == "HEAD" and body:
+        msg = f"curl sends no body with a HEAD request ({len(body)} bytes)"
+        raise BodyLengthError(msg, request=request)
+    stated = request.headers.get_list("content-length")
+    if stated and declared_length(request) != len(body):
+        msg = f"Content-Length {', '.join(stated)} is not the body's length, {len(body)} bytes"
+        raise BodyLengthError(msg, request=request)
+
+
 def _refuse_unsendable_headers(request: httpx2.Request) -> None:
     """Refuse *request* when a header's name or value holds a line break or a NUL, as httpx2's own transport does.
 
@@ -495,6 +512,7 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
         # shortcut: the body counts as written before curl connects, so an unkeyed POST that never connected is not
         # retried; stream it to curl once curl_cffi's read-callback errors are tested to reach the caller.
         body = b"".join([chunk async for chunk in cast("httpx2.AsyncByteStream", request.stream)])
+        _refuse_misframed(request, body)
         headers = request.headers
         if self._default_headers:
             # From a copy: a retry sends this request again, and a cache stores it, each with the headers it was given.

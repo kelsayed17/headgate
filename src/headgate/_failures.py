@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Final
 
 import httpx2
 
-from headgate._core import retry_after_of
+from headgate._core import BodyLengthError, retry_after_of
 from headgate._errors import (
     AuthError,
     ClientError,
@@ -392,6 +392,9 @@ def _unsendable_detail(exc: httpx2.LocalProtocolError) -> str:
     is what an operator needs to find the bad setting; a name that is not itself a legal token is not repeated.
     """
     detail = "the request could not be encoded (LocalProtocolError)"
+    if isinstance(exc, BodyLengthError):
+        # Its message states lengths, never a header's value.
+        return f"{detail}: {exc}"
     try:
         request = exc.request
     except RuntimeError:  # httpx2 raises when the error was built without a request

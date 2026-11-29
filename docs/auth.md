@@ -168,13 +168,13 @@ class ExchangeAuth(SigningAuth):
   secret, so error messages redact them. A `sign` that sets a header or parameter it does not declare raises
   `TypeError` naming it, before the request is sent; the same holds for a `CachedTokenAuth`'s `attach`. A header that
   is never a credential (`User-Agent`, `Content-Type`, the `Accept` headers) needs no declaration, and one that frames
-  the request (`Host`, `Connection`, `Content-Length`, `Transfer-Encoding`) is httpx2's: setting or changing it raises
-  `TypeError`, but for the `Content-Length` of a body `sign` rewrites (a fresh nonce in a form) on a request that is
-  not chunked. `sign` signs a hop to `base_url`'s origin or a trusted one, and runs again on each redirect hop there,
-  over the body as it left it, so one that rewrites the body replaces what it added before rather than adding to it. A
-  hop to any other origin goes out unsigned, with the body it had; one that would send there again a body `sign`
-  rewrote (a 307 or 308) raises `ForbiddenDestinationError` before it is sent, since the
-  [credential guard](security.md#credentials-stay-on-your-origin) cannot take a credential out of a body.
+  the request (`Host`, `Connection`, `Transfer-Encoding`) is httpx2's: setting or changing it raises `TypeError`. The
+  client frames a body `sign` rewrites (a fresh nonce in a form) with its `Content-Length`; a `Content-Length` that
+  `sign` sets must be the length of the body sent, or it raises `TypeError` saying both, and a chunked upload takes
+  none. `sign` signs a hop to `base_url`'s origin or a trusted one, and runs again on each redirect hop there, each
+  time on a copy of the request the call made: what it writes, headers and body, goes out on that copy alone, so a
+  retry, a hedge and a redirect hand it the call's own request. A hop to any other origin goes out as the call made
+  it, unsigned, a 307's or 308's too: nothing `sign` wrote goes there.
 - `skips(request)` says a request is sent unsigned: by default, one already carrying a signed header or parameter.
   Override it for requests that need no signature, such as a provider's public reads.
 - `sign` and `skips` are the hooks. The flow, `async_auth_flow`, is final: it holds the guarantees above, so a subclass
@@ -274,8 +274,9 @@ endpoint. The API host's breaker records nothing for it.
   `attach` must keep `authorization` in its declaration, or the class definition fails: a 401 re-mints only for a
   request that carried a declared name. The parameters are withheld from untrusted origins like the headers, a 401 to a
   request carrying one re-mints, and error messages redact them. An `attach` that puts the token in the form body (an
-  `access_token` field) sets the body's new `Content-Length`, and that body goes to a trusted origin only, as a
-  signer's does.
+  `access_token` field) leaves its `Content-Length` to the client, as a `sign` does, and that body goes to a trusted
+  origin only, as a signer's does. A 401 to a request whose body carried the token re-mints, when `attach` set no
+  declared header or parameter, and the re-send attaches to the call's own body again.
 - `skips(request)` says a request needs no token (by default, one that already carries a token header or parameter).
 - `mint`, `attach` and `skips` are the hooks. The flow, `async_auth_flow`, and `reject_credential_rotation` are final:
   a subclass that overrides either fails when it is defined, and ty reports `override-of-final-method`. A header every

@@ -25,7 +25,7 @@ from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callab
 from dataclasses import dataclass, field
 from datetime import date, time
 from decimal import Decimal
-from typing import IO, Final, NoReturn, final, override
+from typing import IO, Final, NoReturn, cast, final, override
 from uuid import UUID
 
 import httpx2
@@ -517,7 +517,7 @@ def lowered(body: Body | None) -> Lowered:
         case Form(fields=fields):
             return Lowered(data=fields)
         case Multipart(files=files, fields=fields):
-            return Lowered(data=fields, files=files, replayable=body.replayable)
+            return Lowered(data=fields, files=_sized(files), replayable=body.replayable)
         case Raw(content=content):
             return Lowered(_as_content(content), replayable=body.replayable)
         case _:
@@ -547,6 +547,14 @@ def _body_hint(body: object) -> str | None:
     return None
 
 
+def _descriptor(file: IO[bytes]) -> int | None:
+    """Return *file*'s descriptor, or ``None`` for a file without one."""
+    try:
+        return file.fileno()
+    except AttributeError, OSError:  # no descriptor: a BytesIO's io.UnsupportedOperation, or no fileno at all
+        return None
+
+
 def _rewinds(file: IO[bytes]) -> bool:
     """Return whether *file* can be read again from its start: a regular file, or an in-memory one that can seek.
 
@@ -555,12 +563,57 @@ def _rewinds(file: IO[bytes]) -> bool:
     descriptor rewinds only when it says it can seek and has the ``seek`` httpx2 rewinds it with: one with only its
     ``read``, which httpx2 sends in chunks, cannot be rewound.
     """
-    try:
-        descriptor = file.fileno()
-    except AttributeError, OSError:  # no descriptor: a BytesIO's io.UnsupportedOperation, or no fileno at all
+    descriptor = _descriptor(file)
+    if descriptor is None:
         seekable = getattr(file, "seekable", None)
         return callable(seekable) and bool(seekable()) and callable(getattr(file, "seek", None))
     return stat.S_ISREG(os.fstat(descriptor).st_mode)
+
+
+class _Unsized:
+    """A file whose descriptor states no length (a pipe, a socket), handed to httpx2 by its ``read`` and its name alone.
+
+    httpx2 sizes a file by its descriptor's ``st_size``, which is a regular file's length and no other's (a pipe's is 0
+    on Linux), so such an upload went under a ``Content-Length`` its body ran past. Without a descriptor or a ``seek``,
+    httpx2 sends it chunked and reads it once, as it can only be read.
+    """
+
+    __slots__ = ("_file", "name")
+
+    def __init__(self, file: IO[bytes]) -> None:
+        """Read *file*, under the name httpx2 gives its part when it has no filename of its own."""
+        self._file = file
+        self.name = getattr(file, "name", "upload")
+
+    def read(self, size: int = -1, /) -> bytes:
+        """Read up to *size* bytes from the file, all of it when *size* is negative."""
+        return self._file.read(size)
+
+
+def _sized_part[T](content: T) -> T | _Unsized:
+    """Return *content* as httpx2 can size it truthfully: a file with a descriptor but no length, by its ``read``."""
+    if isinstance(content, bytes | str):
+        return content
+    file = cast("IO[bytes]", content)
+    descriptor = _descriptor(file)
+    if descriptor is None or stat.S_ISREG(os.fstat(descriptor).st_mode):
+        return content
+    return _Unsized(file)
+
+
+def _sized_file(file: UploadFile) -> UploadFile:
+    """Return the :data:`UploadFile` *file* with its content as :func:`_sized_part` hands it to httpx2."""
+    if not isinstance(file, tuple):
+        return cast("UploadFile", _sized_part(file))
+    filename, content, *rest = file
+    return cast("UploadFile", (filename, _sized_part(content), *rest))
+
+
+def _sized(files: UploadFiles) -> UploadFiles:
+    """Return *files* with each file httpx2 would size by a descriptor that states no length handed over unsized."""
+    if isinstance(files, Mapping):
+        return {name: _sized_file(file) for name, file in files.items()}
+    return [(name, _sized_file(file)) for name, file in files]
 
 
 def files_replayable(files: UploadFiles) -> bool:

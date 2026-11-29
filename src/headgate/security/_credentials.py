@@ -37,11 +37,12 @@ as :class:`~headgate.errors.ForbiddenDestinationError` before it is sent, rather
 credentials are not only what the guard knows to remove (a client secret in a header of the flow's own, or in the form
 body, which httpx2 sends again on a 307 or 308).
 
-**A body an auth's hook rewrote** (marked with :data:`BODY_STAMPED`: a nonce, a key or a token a ``sign`` or an
-``attach`` put in the form) goes to trusted origins only, for the same reason: a hop to any other origin that sends
-it, a 307 or 308 redirect or a call naming that origin, is refused as
-:class:`~headgate.errors.ForbiddenDestinationError` before it is sent, since nothing here can take a credential out of
-a body. A hop sends a body when its stream holds one, whatever frames it: curl frames a body itself.
+**A body an auth's hook rewrote** (marked with :data:`BODY_STAMPED`: a token an ``attach`` put in the form) goes to
+trusted origins only, for the same reason: a hop to any other origin that sends it, a 307 or 308 redirect or a call
+naming that origin, is refused as :class:`~headgate.errors.ForbiddenDestinationError` before it is sent, since nothing
+here can take a credential out of a body. A hop sends a body when its stream holds one, whatever frames it: curl frames
+a body itself. What a ``sign`` writes goes out on a copy of the hop, to a trusted origin alone, so a redirect sends the
+call's own request again, with nothing ``sign`` wrote.
 
 **A middleware's credentials**, and a :class:`~headgate.SigningAuth`'s signature, follow the same rule. Both are
 stamped inside the transport stack, once per attempt, after the request hooks, so they would reach a cross-origin
@@ -198,7 +199,7 @@ class CredentialGuard:
             _remove(request, self._middleware_headers, self._middleware_params)
         if not self.trusts(request):
             stamped = request.extensions.get(BODY_STAMPED)
-            if stamped and _sends_body(request):
+            if stamped and sends_body(request):
                 msg = (
                     f"refused to send {origin_text(origin)} the body {stamped} rewrote: the guard takes a credential "
                     "off an origin it does not trust from the headers and the query, never from a body. Trust the "
@@ -218,7 +219,7 @@ class CredentialGuard:
                 httpx2.Cookies(self._cookie_jar).set_cookie_header(request)
 
 
-def _sends_body(request: httpx2.Request) -> bool:
+def sends_body(request: httpx2.Request) -> bool:
     """Return whether *request* sends a body: its stream is anything but an empty ``httpx2.ByteStream``.
 
     Its framing headers do not tell: curl frames the stream itself, so a body a hook wrote with no ``Content-Length``

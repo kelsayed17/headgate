@@ -31,7 +31,7 @@ from headgate import (
 )
 from headgate.retry import Hedge
 from headgate.testing import FakeTransport, TestClock
-from tests.integration._support import client
+from tests.integration._support import BASE, client
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
@@ -133,6 +133,26 @@ async def test_an_upload_of_a_file_that_cannot_rewind_is_not_sent_again(pipe: Bi
     assert "the request body is a one-shot stream, so it is not sent again" in raised.value.__notes__
 
 
+@pytest.mark.parametrize("paired", [False, True], ids=["mapping-of-a-named-file", "pairs-of-a-bare-file"])
+async def test_an_upload_of_a_file_no_descriptor_sizes_goes_chunked(pipe: BinaryIO, *, paired: bool) -> None:
+    """Send a pipe's upload chunked, read once, rather than under a length its descriptor made up.
+
+    httpx2 sizes a file by its descriptor's ``st_size``, which is no file's length but a regular one's (a pipe's is 0 on
+    Linux), so the upload went under a ``Content-Length`` its body ran past, and the client refused it. A bare file
+    keeps the name httpx2 gives its part.
+    """
+    fake = FakeTransport().reply("POST", "/v1/upload", 201)
+    files = Multipart([("file", pipe)]) if paired else Multipart({"file": ("data.bin", pipe)})
+
+    await client(fake).post("upload", body=files, expect=nothing)
+
+    [sent] = fake.calls
+    assert (sent.headers.get("Transfer-Encoding"), "Content-Length" in sent.headers) == ("chunked", False)
+    filename = str(pipe.name) if paired else "data.bin"
+    assert _BODY in sent.content
+    assert f'filename="{filename}"'.encode() in sent.content
+
+
 @pytest.fixture(params=["in-memory", "regular-file"])
 def rewindable(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[BinaryIO]:
     """Yield a file holding the body that can be read again from its start: a ``BytesIO``, or a file on disk."""
@@ -226,6 +246,42 @@ async def test_a_hedge_can_be_read_by_middleware() -> None:
     await built.get("x", expect=nothing)
 
     assert middleware.read == [b"", b""]
+
+
+async def test_a_hedge_of_a_hop_a_redirect_led_to_answers_the_call() -> None:
+    """Hedge the slow hop a 302 led to, which httpx2 builds over the last hop's body, unread: the copy reads it."""
+    clock = TestClock()
+
+    async def slow(_request: httpx2.Request) -> httpx2.Response:
+        await clock.sleep(_SLOW)
+        return httpx2.Response(200)
+
+    fake = (
+        FakeTransport()
+        .reply("GET", "/v1/x", httpx2.Response(302, headers={"Location": f"{BASE}/y"}))
+        .reply("GET", "/v1/y", slow, 200)
+    )
+    with clock.install():
+        built = client(fake, policy=CallPolicy(retry=RetryPolicy(hedge=_HEDGE, budget=None)))
+
+    await built.get("x", expect=nothing)
+
+    assert [request.url.path for request in fake.calls] == ["/v1/x", "/v1/y", "/v1/y"]
+
+
+async def test_a_middleware_reads_the_body_a_307_sends_again() -> None:
+    """Read ``request.content`` on the hop a 307 led to, which carries the call's body again, unread."""
+    middleware = _ReadsContent()
+    fake = (
+        FakeTransport()
+        .reply("POST", "/v1/x", httpx2.Response(307, headers={"Location": f"{BASE}/y"}))
+        .reply("POST", "/v1/y", 201)
+    )
+
+    await client(fake, http=HttpOptions(), middleware=(middleware,)).post("x", body=Raw(_BODY), expect=nothing)
+
+    assert middleware.read == [_BODY, _BODY]
+    assert [request.content for request in fake.calls] == [_BODY, _BODY]
 
 
 @pytest.mark.parametrize("key", ["", "  "], ids=["empty", "blank"])
