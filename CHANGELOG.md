@@ -20,6 +20,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
   the response the middleware returns is left open and unread, as is one it built around the same body. A middleware
   that asks again while the first response holds a budget's only slot still waits for that slot until the deadline,
   which now gives it back.
+- A URL's own query was dropped when `params=` was given too: `client.get("items?status=open", params={"limit": 10})`
+  sent `items?limit=10`, on every verb, `stream()`, `events()` and every page of a walk. A pager that followed a
+  page's next URL and kept the caller's filters with `PageRequest(url, request.params)` lost the cursor that URL
+  carried, and a `Cursor`, `Offset` or `PageNumber` walk of a URL with a query lost it once the walk added its
+  parameter. httpx2 replaces a URL's query with `params=`; the client now merges `params=` into it as httpx2's
+  `URL.copy_merge_params` does: the URL's parameters first, and a name `params=` gives too takes its values there.
 
 ## [0.13.3] - 2026-11-29
 

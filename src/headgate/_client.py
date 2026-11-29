@@ -959,19 +959,20 @@ class Client:
         if self._response_check is not None and follow:
             msg = f"the client of {self._source} has a response_check=, so no call may follow redirects"
             raise ValueError(msg)
-        params = options.get("params")
         body = lowered(options.get("body"))
+        pairs = _query_pairs(options.get("params") or {})
         try:
             request = self._http_client.build_request(
                 call.method,
                 url,
-                params=None if params is None else _query_pairs(params),
                 headers=self._view.headers_for(options.get("headers")),
                 data=body.data,
                 content=body.content,
                 files=body.files,
                 timeout=httpx_timeout(self._timeout, options.get("timeout")),
             )
+            # httpx2 would replace the URL's own query with params=, so they are merged into it, the URL's first.
+            request.url = request.url.copy_merge_params(pairs) if pairs else request.url
         except httpx2.InvalidURL as exc:
             raise _invalid_url(exc, CallSite(self._source, call.method, log_url)) from exc
         content_type = body.content_type if body.content_type is not None else _encoded_type(request, body)

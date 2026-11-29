@@ -49,6 +49,19 @@ async def test_a_url_object_is_sent_verbatim() -> None:
     assert finished.call.template is None
 
 
+async def test_a_url_objects_own_query_is_kept_beside_params() -> None:
+    """Merge ``params=`` into an ``httpx2.URL``'s own query, and name the merged query, its secrets redacted."""
+    sent: list[httpx2.Request] = []
+    recorder = Recorder()
+    async with _client(sent, recorder) as client:
+        url = httpx2.URL("https://api.test/items?cursor=abc&token=t0k")
+        await client.get(url, expect=nothing, params={"q": "z", "api_key": "s3cret"})
+
+    assert str(sent[0].url) == "https://api.test/items?cursor=abc&token=t0k&q=z&api_key=s3cret"
+    (finished,) = recorder.of(CallFinished)
+    assert finished.call.full_url == "https://api.test/items?cursor=abc&token=***&q=z&api_key=***"
+
+
 async def test_an_absolute_url_object_is_sent_as_given() -> None:
     """Send an absolute ``httpx2.URL`` to its own origin, withholding the client's credential there."""
     sent: list[httpx2.Request] = []

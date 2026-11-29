@@ -324,6 +324,12 @@ parameter, before anything is sent (a `Form` or `Multipart` when it is built): a
 a model, whose text would be its Python `repr`, and a list or tuple inside a list or tuple. Encode such a value into
 text first, with `json.dumps` or the API's own format.
 
+A URL with a query of its own keeps it: `params=` is merged into it as httpx2's `URL.copy_merge_params` merges, the
+URL's parameters first and a name `params=` gives too taking its values there, so
+`get("items?status=open&limit=5", expect=..., params={"limit": 10})` sends `items?status=open&limit=10`. The merged
+query is encoded as `params=` is, so the URL's `ids=a,b` goes out as `ids=a%2Cb`; without `params=`, or with `params=`
+that add no parameter, the URL goes out as written.
+
 `cache_ttl=None` removes headgate's lifetime only: the cache is TTL-only and never reads a response's own cache headers,
 so an entry stored with `cache_ttl=None` is served until its storage evicts it, past any `Cache-Control: max-age` and
 even past `no-store`, as an entry of `HttpCache(ttl=None)` is.

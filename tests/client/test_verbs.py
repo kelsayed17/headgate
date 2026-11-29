@@ -349,3 +349,22 @@ async def test_every_verb_renders_a_tstring_path(verb: str) -> None:
         await getattr(c, verb)(t"/v2/positions/{symbol}", expect=nothing)
 
     assert wire.last.url.raw_path == b"/v2/positions/BRK%2FB"
+
+
+@pytest.mark.parametrize("verb", ["get", "post", "put", "patch", "delete", "head"])
+async def test_every_verb_merges_params_into_the_urls_own_query(verb: str) -> None:
+    """Keep the URL's own query and merge ``params=`` into it: a name both give takes the params' values, in place."""
+    wire = _Wire()
+    async with _client(wire) as c:
+        await getattr(c, verb)("items?status=open&limit=5", expect=nothing, params={"limit": 10, "tag": ["a", "b"]})
+
+    assert wire.last.url.raw_path == b"/items?status=open&limit=10&tag=a&tag=b"
+
+
+async def test_params_that_add_nothing_leave_the_urls_own_query_as_written() -> None:
+    """Send the URL's own query byte for byte when ``params=`` adds no parameter, as a call without them does."""
+    wire = _Wire()
+    async with _client(wire) as c:
+        await c.get("items?ids=a,b", expect=nothing, params={})
+
+    assert wire.last.url.raw_path == b"/items?ids=a,b"
