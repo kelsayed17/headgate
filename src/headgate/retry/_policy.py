@@ -10,8 +10,10 @@ request). Each value is frozen and validates on construction, so a bad configura
 
 The values the retry layer exchanges with the rest of the stack through a call's
 :class:`~headgate._core.CallContext` are declared here as slots: :data:`RETRY_POLICY` (a call's own policy),
-:data:`REPLAYABLE_BODY` (``False`` for a body that cannot be sent twice) and :data:`RETRY_OUTCOME` (what the retry
-layer concluded about the call's last attempt, which the client folds into the error it raises).
+:data:`REPLAYABLE_BODY` (``False`` for a body that cannot be sent twice), :data:`FRESH_KEY` (the call's idempotency
+key is one the policy made, not the caller's), :data:`PROCESSED` (a send of the call may have been processed) and
+:data:`RETRY_OUTCOME` (what the retry layer concluded about the call's last attempt, which the client folds into the
+error it raises).
 """
 
 import math
@@ -43,10 +45,12 @@ if TYPE_CHECKING:
     from headgate._core import CallContext
 
 __all__ = [
+    "FRESH_KEY",
     "IDEMPOTENCY_HEADER",
     "IDEMPOTENT_METHODS",
     "NETWORK_ERRORS",
     "NEVER_SENT_ERRORS",
+    "PROCESSED",
     "REPLAYABLE_BODY",
     "RETRY_OUTCOME",
     "RETRY_POLICY",
@@ -61,7 +65,9 @@ __all__ = [
     "RetryShare",
     "backoff_delay",
     "is_keyed",
+    "keyed_by_caller",
     "ledger_of",
+    "repeatable",
     "wait_after",
 ]
 
@@ -345,20 +351,24 @@ def wait_after(policy: RetryPolicy, retry_after: float | None, retry: int, draw:
 
 @dataclass(frozen=True, slots=True)
 class RetryOutcome:
-    """What the retry layer concluded about a call's last attempt: whether it was retryable, and any delay asked.
+    """What the retry layer concluded about a call's last attempt: whether the call is retryable, and any delay asked.
 
     ``failure`` says whether the policy counts the result as a failure at all (a status in ``statuses``, the server's
     ``x-should-retry: true``, or a network failure), as opposed to an answer it passes on. ``retryable`` is the
-    policy's verdict: the result is a failure re-sending can cure (not one of :data:`UNRETRYABLE_ERRORS`), and sending
-    the request again is safe for its method. *judge*, when the retry layer supplies it, applies the same rules to
-    another result of the call (a failure reading the body, which happens after the retry layer has returned): see
-    :meth:`about`.
+    policy's verdict on the call: the result is a failure re-sending can cure (not one of :data:`UNRETRYABLE_ERRORS`),
+    and sending the call again is safe as it stands, by the call's own method and a key the caller gave it
+    (:func:`repeatable`), or because none of its attempts may have been processed. ``resends`` is the verdict the retry
+    layer acted on: whether it re-sends the request the attempt sent, by that request's own method and key, a fresh
+    key of the policy's included. So the GET a 303 made of a POST is re-sent after a 503, though the POST is not
+    retryable. *judge*, when the retry layer supplies it, applies the same rules to another result of the call (a
+    failure reading the body, which happens after the retry layer has returned): see :meth:`about`.
     """
 
     retryable: bool
     retry_after: float | None = None
     judge: Callable[[httpx2.Response | Exception], RetryOutcome] | None = field(default=None, compare=False, repr=False)
     failure: bool = True
+    resends: bool = False
 
     def about(self, result: httpx2.Response | Exception) -> RetryOutcome:
         """Return the policy's verdict on *result*: judged by :attr:`judge` when there is one, else this verdict."""
@@ -381,8 +391,33 @@ def is_keyed(context: CallContext, request: httpx2.Request) -> bool:
     return bool(key and key.strip())
 
 
+def keyed_by_caller(context: CallContext, request: httpx2.Request) -> bool:
+    """Return whether *request*, of the call *context*, carries a key the caller gave the call (:func:`is_keyed`).
+
+    A :data:`FRESH_KEY` is none: it keeps the call's own re-sends safe, but a later call is given another.
+    """
+    return context.get(FRESH_KEY) is not True and is_keyed(context, request)
+
+
+def repeatable(context: CallContext, request: httpx2.Request, policy: RetryPolicy) -> bool:
+    """Return whether the call *context* is safe to send again whatever it sent, *request* being one of its hops.
+
+    It is when the call's own method is one of *policy*'s ``methods``, or it carries a key of the caller's
+    (:func:`keyed_by_caller`), which a later call sends again.
+    """
+    return context.info.method.upper() in policy.methods or keyed_by_caller(context, request)
+
+
 #: The call's own retry policy, when it overrides the client's (``retry=None`` or a ``RetryPolicy``).
 RETRY_POLICY = Slot[RetryPolicy]("retry")
+
+#: ``True`` when the call's idempotency key is a fresh one the policy's ``IdempotencyKeys`` made, not the caller's.
+FRESH_KEY = Slot[bool]("fresh_idempotency_key")
+
+#: ``True`` once a send of the call, on any hop, may have been processed: it may have written something, and nothing
+#: that answered it proves no server took it (a 425, a refused stream, a 401, a 307 or 308). Until then the call is safe
+#: to send again whatever its method.
+PROCESSED = Slot[bool]("processed")
 
 #: ``False`` when the call's body cannot be sent a second time (a one-shot stream); absent means replayable.
 REPLAYABLE_BODY = Slot[bool]("replayable_body")

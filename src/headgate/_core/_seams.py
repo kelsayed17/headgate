@@ -58,8 +58,11 @@ class CredentialStamper(CredentialCarrier, Protocol):
     """A seam that declares the credentials it stamps on a request, and names the credential they stand for.
 
     Every :class:`~headgate.Auth` is one by its shape (``Auth`` is this contract as the base class ``auth=`` takes,
-    with the three members abstract, and does not derive from this protocol), and a middleware that has a credential
-    identity of its own implements it, so the cache partitions by it.
+    with the three members abstract, and does not derive from this protocol), and a middleware that stamps one
+    credential on every request implements it, so the cache partitions by that credential rather than by what it
+    stamps (a signature that changes each time). A client with a cache reads :meth:`credential_identity` once, as it is
+    built, so it names that one credential: a middleware whose credential differs by caller (each tenant's key, read
+    from a ``ContextVar``) is a :class:`CredentialCarrier` alone, and the cache partitions by the value it stamps.
     """
 
     def credential_identity(self) -> bytes:

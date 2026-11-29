@@ -181,12 +181,15 @@ class CallSite:
     ) -> ErrorDetails:
         """Return the :class:`~headgate.errors.ErrorDetails` of an error raised here, about *resp* if there is one.
 
-        ``retryable`` is the retry policy's verdict on what failed: *failure* if given, else *resp*, else the call's
-        last attempt. So it is ``True`` exactly when the active :class:`~headgate.RetryPolicy` would re-send after this
-        outcome: a status in its ``statuses`` or a network failure, and only when sending the request again is safe for
-        its method, unless the server's ``x-should-retry`` on an error status, which the policy follows by default
-        (``respect_should_retry``), says otherwise: ``false`` makes it ``False``, ``true`` makes it ``True``. The
-        *retryable* argument is the fallback for a call no retry layer judged (a token mint on a client of its own).
+        ``retryable`` is the retry policy's verdict on the call after what failed: *failure* if given, else *resp*,
+        else the call's last attempt. So it is ``True`` exactly when the outcome is one the active
+        :class:`~headgate.RetryPolicy` re-sends after (a status in its ``statuses`` or a network failure) and sending
+        the call again is safe as it stands: its method is idempotent, it carries a key the caller gave it, or none of
+        its attempts may have been processed. The server's ``x-should-retry`` on an error status, which the policy
+        follows by default (``respect_should_retry``), overrides that: ``false`` makes it ``False``, ``true`` makes it
+        ``True`` while no earlier attempt may have been processed. A failure after a redirect is judged as the call,
+        not as the GET a 303 made of it. The *retryable* argument is the fallback for a call no retry layer judged (a
+        token mint on a client of its own).
         """
         if self.retry is not None:
             result = failure if failure is not None else resp
@@ -210,6 +213,14 @@ class CallSite:
         plays no part: a 503 to a POST is a failure the policy would re-send were the POST safe to send again.
         """
         return self.retry is not None and self.retry.about(resp).failure
+
+    def resends(self, resp: httpx2.Response) -> bool:
+        """Return whether the call's retry layer re-sends the request *resp* answers, as it judged that request.
+
+        That request's own method and key decide, a fresh key of the policy's included: a POST keyed by
+        ``IdempotencyKeys()`` is re-sent, as is the GET a 303 made of a POST, though neither call is retryable.
+        """
+        return self.retry is not None and self.retry.about(resp).resends
 
     def _request_id(self, resp: httpx2.Response) -> str | None:
         """Return the first request-id header *resp* carries, bounded, or ``None``."""
@@ -421,13 +432,15 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
     :class:`~headgate.UpstreamStatusError`. *resp* carries a bounded head of the body, which becomes the
     summary, as it does for :func:`status_error`. The message calls the status ``transient`` when the retry policy
     counts it as a failure to re-send (:meth:`CallSite.retries_status`), and ``upstream`` otherwise (a 501, a 505). The
-    error is retryable when the retry policy would re-send after *resp* (see :meth:`CallSite.details`): a 5xx outside
-    its ``statuses`` is not, nor is a 503 on a POST without an idempotency key. When a policy that allows more than one
-    send did not re-send a transient status because of the call's method, the message says so in the policy's terms:
+    error is retryable when the retry policy would re-send the call after *resp* (see :meth:`CallSite.details`): a 5xx
+    outside its ``statuses`` is not, nor is a 503 on a POST without a key the caller gave it. When a policy that allows
+    more than one send did not re-send a transient status because of the request's method
+    (:meth:`CallSite.resends`), the message says so in the policy's terms:
     ``transient 503 for POST orders, not re-sent: the retry policy re-sends a POST only with an idempotency key``, and
     likewise for a PUT its ``methods`` leave out. It adds nothing under ``retry=None``, which sends a keyed call once
-    too, nor when the server marked the status ``x-should-retry: false``, which no key would have had re-sent. A 429's
-    or 503's ``retry-after-ms`` or ``Retry-After`` is its ``retry_after``.
+    too, nor when the server marked the status ``x-should-retry: false``, which no key would have had re-sent, nor for
+    a request that was re-sent (one the policy keyed, the GET a 303 made). A 429's or 503's ``retry-after-ms`` or
+    ``Retry-After`` is its ``retry_after``.
     """
     code = resp.status_code
     kind = RateLimitError if code == httpx2.codes.TOO_MANY_REQUESTS else UpstreamStatusError
@@ -438,7 +451,7 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
     # shortcut: "false" is read as the server's word, which no key overrides, even under a policy that ignores the
     # header (CallSite does not carry respect_should_retry); carry it if such a policy's POSTs need the clause.
     said_no = resp.headers.get("x-should-retry", "").strip().lower() == "false"
-    if failure and site.max_attempts > 1 and not details["retryable"] and not said_no:
+    if failure and site.max_attempts > 1 and not details["retryable"] and not site.resends(resp) and not said_no:
         message += f", not re-sent: the retry policy re-sends a {site.method} only with an idempotency key"
     return kind(message, status_code=code, body=_summary(resp, problem), problem=problem, **details)
 

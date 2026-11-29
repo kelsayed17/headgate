@@ -149,3 +149,33 @@ async def test_a_factory_body_follows_a_307() -> None:
     await built.post("upload", expect=nothing, body=Raw(_chunks))
 
     assert [request.content for request in fake.calls] == [_BODY, _BODY]
+
+
+async def test_the_get_a_303_makes_of_a_one_shot_upload_is_retried_as_any_get() -> None:
+    """Re-send the GET a 303 answers a one-shot upload with: it carries none of the body, so nothing is sent twice."""
+    moved = httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": "/v1/done"})
+    fake = FakeTransport().reply("POST", "/v1/upload", moved).reply("GET", "/v1/done", 503, 200)
+    built = client(fake)
+
+    await built.post("upload", expect=nothing, body=Raw(_chunks()))
+
+    assert [request.method for request in fake.calls] == ["POST", "GET", "GET"]
+
+
+async def test_the_get_a_303_makes_of_a_one_shot_upload_follows_a_307() -> None:
+    """Follow a 307 answering that GET: it asks for the GET's body again, which is none."""
+    fake = (
+        FakeTransport()
+        .reply("POST", "/v1/upload", httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": "/v1/a"}))
+        .reply("GET", "/v1/a", httpx2.Response(httpx2.codes.TEMPORARY_REDIRECT, headers={"Location": "/v1/b"}))
+        .reply("GET", "/v1/b", 200)
+    )
+    built = client(fake)
+
+    await built.post("upload", expect=nothing, body=Raw(_chunks()))
+
+    assert [(request.method, request.url.path) for request in fake.calls] == [
+        ("POST", "/v1/upload"),
+        ("GET", "/v1/a"),
+        ("GET", "/v1/b"),
+    ]

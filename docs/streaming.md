@@ -122,9 +122,10 @@ from, and a change to that value afterwards is not sent; `copy.replace(body, val
 `Raw` takes a `RawContent`:
 
 - `bytes`, sent as they are, and retryable;
-- an async iterable of `bytes`, streamed once. The call is then **never re-sent**, and a redirect that asks for the
-  body again (a 307 or 308, or a 301 answering anything but a POST) is not followed but raised as its 3xx, both with
-  a note saying why;
+- an async iterable of `bytes`, streamed once. The body is then **never sent again**: the request carrying it is not
+  re-sent, and a redirect that asks for the body again (a 307 or 308, or a 301 answering anything but a POST) is not
+  followed but raised as its 3xx, both with a note saying why. The GET a 303 makes of the call carries no body, so it
+  is re-sent, and its redirects followed, as any GET's are;
 - a callable returning such an iterable: a **factory**, called once for each send, so the call stays retryable and
   redirects are followed. Prefer this for a file.
 

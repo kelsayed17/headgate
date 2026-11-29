@@ -23,10 +23,12 @@ from headgate import (
     Client,
     ClientTimeoutError,
     HttpOptions,
+    IdempotencyKeys,
     Json,
     Minted,
     Rate,
     Route,
+    as_bytes,
     nothing,
 )
 from headgate._core import CallContext
@@ -34,7 +36,7 @@ from headgate.testing import TestClock
 from tests.support.breakers import failures
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, AsyncIterator
 
     from headgate import Next
 
@@ -67,7 +69,10 @@ def _client(policy: CallPolicy, delay: float = 3600.0) -> Client:
 
 
 async def test_the_policy_deadline_bounds_a_call_that_hangs() -> None:
-    """Raise ``ClientTimeoutError`` naming the request once the policy's deadline passes, and charge the host."""
+    """Raise ``ClientTimeoutError`` naming the request once the policy's deadline passes, and charge the host.
+
+    A deadline is a timeout, which sending again later may beat, and a GET is safe to send again: it is retryable.
+    """
     client = _client(CallPolicy(deadline=_SHORT, retry=None))
 
     with pytest.raises(ClientTimeoutError, match="deadline exceeded") as raised:
@@ -75,7 +80,7 @@ async def test_the_policy_deadline_bounds_a_call_that_hangs() -> None:
 
     error = raised.value
     assert (error.method, error.url, error.attempts) == ("GET", "series", 1)
-    assert error.retryable is False
+    assert error.retryable is True
     assert failures(client, _HOST) == 1, "the host never answered the attempt the deadline cut off"
 
 
@@ -115,19 +120,25 @@ class _HoldsTheRedirect:
         return await call_next(request)
 
 
-async def test_a_deadline_passing_once_part_of_the_call_was_sent_keeps_the_verdict_on_it() -> None:
-    """Leave ``retryable`` to the retry policy's verdict once a send of the call reached the server.
+@pytest.mark.parametrize(
+    ("status", "retryable"),
+    [pytest.param(303, False, id="303-took-the-POST"), pytest.param(307, True, id="307-asked-for-it-elsewhere")],
+)
+async def test_a_deadline_passing_before_a_redirects_send_judges_the_call_by_the_redirect(
+    status: int, *, retryable: bool
+) -> None:
+    """Judge a POST whose deadline passed while its redirect's send waited in a middleware by what the redirect says.
 
-    The POST's first send was answered with a redirect, and the deadline passed while the redirect's send waited in a
-    middleware: the POST reached the server, so without an idempotency key it is not safe to send again.
+    A 303 answers a POST the server took, so without an idempotency key it is not safe to send again; a 307 asks for
+    the same request elsewhere, so no server took it, and nothing of the redirect's send left.
     """
-    network = httpx2.MockTransport(lambda _r: httpx2.Response(307, headers={"Location": "/orders/new"}))
+    network = httpx2.MockTransport(lambda _r: httpx2.Response(status, headers={"Location": "/orders/new"}))
     client = Client(base_url=f"https://{_HOST}", http=HttpOptions(transport=network), middleware=(_HoldsTheRedirect(),))
 
     with pytest.raises(ClientTimeoutError, match="before attempt 2 was sent") as raised:
         await client.post("orders", expect=nothing, body=Json({"sku": "a"}), deadline=_SHORT)
 
-    assert (raised.value.sent, raised.value.retryable) == (True, False)
+    assert (raised.value.sent, raised.value.retryable) == (True, retryable)
 
 
 class _ConnectsThenHangs(httpx2.AsyncBaseTransport):
@@ -139,18 +150,114 @@ class _ConnectsThenHangs(httpx2.AsyncBaseTransport):
         return await asyncio.Future[httpx2.Response]()  # never resolved: the deadline cancels it
 
 
-async def test_a_deadline_cutting_off_an_attempt_on_the_network_keeps_the_verdict_though_nothing_was_written() -> None:
-    """Leave ``retryable`` to the verdict on the call for an attempt the deadline cut off once it was on the network.
+async def test_a_deadline_cutting_off_an_attempt_that_wrote_nothing_is_retryable() -> None:
+    """Say ``retryable`` for a POST whose one attempt the deadline cut off before it wrote a byte.
 
-    The attempt had its connection and had written no byte, so ``sent`` is ``False``; it was still a send the host did
-    not answer in time, judged as one the deadline cut off rather than as one that never left.
+    The attempt had its connection and had written no byte, so ``sent`` is ``False`` and the POST is safe to send again,
+    though it was a send the host did not answer in time, which the breaker counts.
     """
     client = Client(base_url=f"https://{_HOST}", http=HttpOptions(transport=_ConnectsThenHangs()))
 
     with pytest.raises(ClientTimeoutError, match="deadline exceeded after") as raised:
         await client.post("orders", expect=nothing, body=Json({"sku": "a"}), deadline=_SHORT)
 
-    assert (raised.value.attempts, raised.value.sent, raised.value.retryable) == (1, False, False)
+    assert (raised.value.attempts, raised.value.sent, raised.value.retryable) == (1, False, True)
+    assert failures(client, _HOST) == 1
+
+
+#: A deadline on the test clock, which a hang runs past at once.
+_DEADLINE = 5.0
+
+#: The policy a client on the test clock runs under when a test names none.
+_UNPACED = CallPolicy()
+
+
+class _HangsMidBody(httpx2.AsyncByteStream):
+    """A response body that sends its first chunk, then nothing until long past any deadline on *clock*."""
+
+    def __init__(self, clock: TestClock) -> None:
+        """Hang on *clock*."""
+        self._clock = clock
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"["
+        await self._clock.sleep(3600)
+
+
+class _Plays(httpx2.AsyncBaseTransport):
+    """A network on *clock* that plays *steps*, one per send: a status, a refused connection, a hang, a hung body.
+
+    ``"refused"`` fails to connect before any byte is written; ``"hang"`` takes the whole body, then answers long past
+    any deadline; ``"hang-mid-body"`` answers 200 and never finishes the body in time.
+    """
+
+    def __init__(self, clock: TestClock, *steps: int | str) -> None:
+        """Play *steps* in order, hanging on *clock*."""
+        self._clock = clock
+        self._steps = iter(steps)
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        step = next(self._steps)
+        if step == "refused":
+            msg = "connection refused"
+            raise httpx2.ConnectError(msg, request=request)
+        if step == "hang-mid-body":
+            return httpx2.Response(200, stream=_HangsMidBody(self._clock))
+        if step == "hang":
+            body = request.stream
+            assert isinstance(body, httpx2.AsyncByteStream)
+            async for _ in body:  # the whole body goes out
+                pass
+            await self._clock.sleep(3600)
+        return httpx2.Response(200 if step == "hang" else int(step))
+
+
+def _playing(clock: TestClock, *steps: int | str, policy: CallPolicy = _UNPACED) -> Client:
+    """Return a client on *clock* over a network playing *steps*, under *policy*."""
+    return Client(base_url=f"https://{_HOST}", policy=policy, http=HttpOptions(transport=_Plays(clock, *steps)))
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        pytest.param(("hang",), id="first-attempt"),
+        pytest.param((503, "hang"), id="retry-after-a-503"),
+        pytest.param(("hang-mid-body",), id="body-read"),
+    ],
+)
+async def test_a_deadline_cutting_off_a_get_is_retryable_wherever_it_cut(steps: tuple[int | str, ...]) -> None:
+    """Judge a GET the deadline cut off as the call stands: safe to send again, so retryable whatever came first."""
+    with TestClock().install() as clock:
+        client = _playing(clock, *steps)
+        with pytest.raises(ClientTimeoutError, match="deadline exceeded after") as raised:
+            await client.get("series", expect=as_bytes, deadline=_DEADLINE)
+
+    assert (raised.value.attempts, raised.value.sent, raised.value.retryable) == (len(steps), True, True)
+
+
+@pytest.mark.parametrize(
+    ("policy", "steps"),
+    [
+        pytest.param(_UNPACED, ("refused", "hang"), id="unsent-then-written"),
+        pytest.param(CallPolicy(idempotency=IdempotencyKeys()), (503, "hang"), id="keyed-by-the-policy"),
+    ],
+)
+async def test_a_deadline_cutting_off_a_post_that_may_have_been_processed_is_not_retryable(
+    policy: CallPolicy, steps: tuple[int | str, ...]
+) -> None:
+    """Judge a POST the deadline cut off by what any attempt may have done, not by the attempt judged before the cut.
+
+    The retry the deadline cut wrote the whole body; the attempt before it either never connected or carried the key
+    the policy made for this call, which a later call would not carry.
+    """
+    with TestClock().install() as clock:
+        client = _playing(clock, *steps, policy=policy)
+        with pytest.raises(ClientTimeoutError, match="deadline exceeded after") as raised:
+            await client.post("orders", expect=nothing, body=Json({"sku": "a"}), deadline=_DEADLINE)
+
+    assert (raised.value.attempts, raised.value.sent, raised.value.retryable) == (2, True, False)
 
 
 async def test_a_route_deadline_applies_to_its_paths() -> None:
