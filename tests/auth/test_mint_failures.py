@@ -714,6 +714,23 @@ async def test_an_auths_own_exchange_to_a_relative_url_is_refused_naming_the_flo
         await _sent(_OwnExchange(url="token"))
 
 
+async def test_an_auths_own_exchange_that_cannot_connect_is_named_as_an_exchange() -> None:
+    """Name an own exchange's network failure for the auth class and its request, as an exchange, not a token mint."""
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            return _refused(request)
+        return httpx2.Response(httpx2.codes.OK)
+
+    client = _api(_OwnExchange(), handle)
+    with pytest.raises(TransportError) as raised:
+        async with client:
+            await client.get("series", expect=as_bytes)
+
+    assert str(raised.value) == f"[_OwnExchange] POST https://{_API_HOST}/token (token exchange): connection refused"
+    assert failures(client, _API_HOST) == 0
+
+
 class _Tracked(httpx2.AsyncByteStream):
     """A token response body that records whether it was closed."""
 

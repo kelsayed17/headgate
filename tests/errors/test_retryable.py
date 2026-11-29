@@ -527,15 +527,22 @@ async def test_a_re_mint_after_the_post_may_have_been_processed_is_not_retryable
     assert (error.retryable, error.sent) == (False, True)
 
 
-async def test_an_exchange_after_a_303_took_the_post_is_not_retryable() -> None:
-    """Judge an auth's own exchange that failed after a 303 took the POST by the call: not retryable."""
+async def test_a_401_after_a_303_took_the_post_ends_the_flow_before_its_own_exchange() -> None:
+    """Raise the 401 the 303's GET got as the call's, not retryable, and send nothing the flow yields after it.
+
+    The flow answers a 401 with an exchange of its own and then the POST again, which the server had already taken.
+    """
     see_other = Respond(303, headers={"Location": "/orders/1"})
     network = FaultyTransport(schedule=[see_other, Respond(401), ConnectFail(), ConnectFail()])
 
     error = await _raised(_over(network, _ReAuthenticates()).post("orders", expect=nothing, body=_ORDER))
 
-    assert type(error) is TransportError
-    assert error.retryable is False
+    assert type(error) is AuthError
+    assert (error.retryable, error.sent) == (False, True)
+    assert [(call.method, str(call.url)) for call in network.calls] == [
+        ("POST", f"{_BASE}/orders"),
+        ("GET", f"{_BASE}/orders/1"),
+    ]
 
 
 async def test_a_rebuilt_post_the_server_took_before_the_connection_dropped_is_not_retryable() -> None:

@@ -341,10 +341,13 @@ A failed mint is reported as the token endpoint's failure, never the API call's:
 `AuthError` (401, 403) or `UpstreamStatusError`, a network failure (in the send or reading the body) `TransportError`,
 an oversized token response `ResponseTooLargeError`, and an unreadable one (a body that is not the expected shape, a
 response read out of order, an ambiguous cookie) `ResponseParseError`, each naming the auth class and the token
-endpoint. The API host's breaker records nothing for it. Nothing of the call was sent, or, on a re-mint, the server
-refused it with a 401, so a token endpoint's status is `retryable` when the default retry policy would re-send it: as
-the endpoint's `x-should-retry: true` or `false` says, as on any call, else when it is one of the policy's `statuses`
-(408, 425, 429, 500, 502, 503, 504); any other (a 401, a 403, a 404, a 501) is not. A 429's or a 503's `Retry-After`
+endpoint. The API host's breaker records nothing for it. A token endpoint's status is `retryable` when the default
+retry policy would re-send it, as the endpoint's `x-should-retry: true` or `false` says, as on any call, else when it
+is one of the policy's `statuses` (408, 425, 429, 500, 502, 503, 504); any other (a 401, a 403, a 404, a 501) is not.
+That holds while the call is still safe to send again, as any error's `retryable` does: nothing of it was sent, or the
+server refused it with a 401 before a re-mint, or its method is idempotent, or it carries an idempotency key you gave
+it. A call a server may have processed before its re-mint failed (a POST answered 503, then 401 on its retry) is not
+retryable, whatever the endpoint answered. A 429's or a 503's `Retry-After`
 is its `retry_after`, as no other status gives that header a meaning. A call that starts after the failure mints
 afresh, so a retry around the call mints again. An unreadable response names the hop it came back to and
 the key it lacked: `unreadable token response for POST https://login.partner.example/token: missing key 'access_token'`.

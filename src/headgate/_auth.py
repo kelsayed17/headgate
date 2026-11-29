@@ -229,13 +229,15 @@ def mint_hop_failure(exc: httpx2.HTTPError | OSError) -> ClientError | None:
     """Return the ``ClientError`` a network failure on a mint flow's hop means, or ``None`` for any other failure.
 
     httpx2 raises a hop's network failure outside the auth flow, so the client maps it here: as the token endpoint's
-    failure, named for the auth class and the hop's request, never the API call's.
+    failure, named for the auth class and the hop's request, never the API call's, and as a token mint's hop (the one
+    a mint's trust is set on, :data:`~headgate.security.CHAIN_ORIGIN`) or an auth flow's own token exchange.
     """
     if not (isinstance(exc, httpx2.RequestError) and failed_on_auth_hop(exc)):
         return None
     request = exc.request
-    source = str(request.extensions.get(_MINTED_BY, "token mint"))
-    return transport_error(exc, CallSite(source, request.method, f"{loggable_url(str(request.url))} (token mint)"))
+    kind = "token mint" if CHAIN_ORIGIN in request.extensions else "token exchange"
+    source = str(request.extensions.get(_MINTED_BY, kind))
+    return transport_error(exc, CallSite(source, request.method, f"{loggable_url(str(request.url))} ({kind})"))
 
 
 def failed_on_auth_hop(exc: BaseException) -> bool:
