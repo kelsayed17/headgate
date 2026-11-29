@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import re
-from importlib.metadata import metadata, requires
+from importlib.metadata import metadata, requires, version
 from pathlib import Path
 
 import headgate
@@ -35,6 +35,11 @@ def test_core_dependencies_are_httpx2_based_and_extras_are_optional() -> None:
     assert not any(re.match(r"httpx(?!2)", r) for r in reqs), "headgate must not depend on upstream httpx"
     assert any("extra=='curl'" in r and r.startswith("curl-cffi") for r in reqs)
     assert any("extra=='pydantic'" in r and r.startswith("pydantic") for r in reqs)
+
+
+def test_the_package_reports_the_installed_version() -> None:
+    """Report the installed distribution's version as ``headgate.__version__``."""
+    assert headgate.__version__ == version("headgate")
 
 
 def test_the_package_is_marked_typed() -> None:

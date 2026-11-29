@@ -114,6 +114,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
   every event silently, but for Python's warning that a coroutine was never awaited. Each such event now counts as a
   failure in `observer_failures()`, as an event `notify` raises on does, and the coroutine is closed unrun, so Python
   no longer warns.
+- `expect=None` raised `TypeError` saying only that `expect=` takes a `Reader` or an `Expect`; it now says to pass
+  `expect=nothing`, the reader of a response whose body is ignored. `Expect(None)`, `Expect(reader).on(404, None)` and
+  `conditional(None)` say so too, as `pass ok=nothing`, `pass read=nothing` and `pass reader=nothing`.
 
 ## [0.13.4] - 2026-11-29
 

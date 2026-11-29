@@ -179,8 +179,9 @@ class CallSite:
         ``retryable`` is the retry policy's verdict on what failed: *failure* if given, else *resp*, else the call's
         last attempt. So it is ``True`` exactly when the active :class:`~headgate.RetryPolicy` would re-send after this
         outcome: a status in its ``statuses`` or a network failure, and only when sending the request again is safe for
-        its method. The *retryable* argument is the fallback for a call no retry layer judged (a token mint on a client
-        of its own).
+        its method, unless the server's ``x-should-retry`` on an error status, which the policy follows by default
+        (``respect_should_retry``), says otherwise: ``false`` makes it ``False``, ``true`` makes it ``True``. The
+        *retryable* argument is the fallback for a call no retry layer judged (a token mint on a client of its own).
         """
         if self.retry is not None:
             result = failure if failure is not None else resp

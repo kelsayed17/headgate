@@ -68,8 +68,9 @@ class ErrorDetails(TypedDict, total=False):
     ``source`` names the client that raised it, by its ``base_url``'s host. ``url`` is sanitized and bounded.
     ``attempts`` counts the call's sends; ``retryable`` says whether the call's retry policy would re-send after the
     outcome that raised the error (a status in its ``statuses`` or a network failure, and only when sending again is
-    safe for the method); ``retry_after`` is the delay the upstream asked for, in seconds; ``sent`` says whether any
-    byte of the call can have reached the network.
+    safe for the method, unless the server's ``x-should-retry: true`` or ``false`` on an error status, which a policy
+    follows by default, says otherwise); ``retry_after`` is the delay the upstream asked for, in seconds; ``sent`` says
+    whether any byte of the call can have reached the network.
     """
 
     source: str | None

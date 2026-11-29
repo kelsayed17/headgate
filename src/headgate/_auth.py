@@ -1408,14 +1408,14 @@ class CachedTokenAuth[TokenT = str](Auth):
     by httpx2 outside the flow, so it is neither shared nor answered with the held token.
 
     **A failed mint is reported as the token endpoint's failure**, never the API call's: an exception the mint code
-    raises (a ``ConnectError`` from a vendor SDK,
-    a ``raise_for_status()``, an unreadable token response) becomes the ``ClientError`` it means, named for this auth
-    class and the token endpoint, chained to the original. It is raised from the auth flow, so the API host's circuit
-    breaker records nothing for it. A hop :meth:`mint` yields travels the owning client's stack; a network
-    failure there is reported the same way, as ``TransportError`` naming this auth class and the hop's endpoint, and
-    reading its response (bounded at 1 MiB) fails
-    through the same mapping, so a body that is too large is ``ResponseTooLargeError`` and a dropped connection
-    ``TransportError``.
+    raises (a ``ConnectError`` from a vendor SDK, a ``raise_for_status()``, an unreadable token response) becomes the
+    ``ClientError`` it means, named for this auth class and the token endpoint. It is raised without a cause, since the
+    original's message may carry the token URL's secrets, and a note names the original by its type and its message,
+    redacted. It is raised from the auth flow, so the API host's circuit breaker records nothing for it. A hop
+    :meth:`mint` yields travels the owning client's stack; a network failure there is reported as the token endpoint's
+    too, as ``TransportError`` naming this auth class and the hop's endpoint, and reading its response (bounded at
+    1 MiB) fails through the same mapping, so a body that is too large is ``ResponseTooLargeError`` and a dropped
+    connection ``TransportError``.
     """
 
     #: The headers :meth:`attach` sets (compared case-insensitively). A subclass whose :meth:`attach` sets others

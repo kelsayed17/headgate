@@ -140,23 +140,37 @@ def test_as_text_decodes_with_the_charset(content_type: str, body: bytes, text: 
     assert as_text(httpx2.Response(200, headers={"content-type": content_type}, content=body)) == text
 
 
-@_NOT_READERS
-@pytest.mark.parametrize(
+#: Each place a reader goes, built with a value, and the option the refusal names.
+_READER_PLACES = pytest.mark.parametrize(
     ("build", "option"),
     [
-        (Expect, "ok= takes a Reader"),
-        (lambda value: Expect(nothing).on(404, value), "read= takes a Reader"),
-        (conditional, "reader= takes a Reader"),
+        (Expect, "ok"),
+        (lambda value: Expect(nothing).on(404, value), "read"),
+        (conditional, "reader"),
     ],
     ids=["ok", "on", "conditional"],
 )
+
+
+@_NOT_READERS
+@_READER_PLACES
 def test_expect_refuses_a_callable_that_is_not_a_reader(
     build: Callable[[Any], object], option: str, value: object, named: str
 ) -> None:
     """Refuse a class, a type or a bare function where a reader goes, naming the option and what it got."""
     with pytest.raises(TypeError) as caught:
         build(cast("Any", value))
-    assert str(caught.value) == f"{option} (got {named})"
+    assert str(caught.value) == f"{option}= takes a Reader (got {named})"
+
+
+@_READER_PLACES
+def test_a_reader_place_given_none_names_nothing(build: Callable[[Any], object], option: str) -> None:
+    """Refuse ``None`` where a reader goes, saying to pass ``nothing``, the reader of a body that is ignored."""
+    with pytest.raises(TypeError) as caught:
+        build(None)
+    assert str(caught.value) == (
+        f"{option}= takes a Reader (got NoneType): pass {option}=nothing for a response whose body is ignored"
+    )
 
 
 #: Each call that takes ``expect=``, given one.

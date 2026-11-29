@@ -85,7 +85,8 @@ fake = (
   matches nothing. The query and the fragment are not part of the match: a route with either, a relative path
   (`v1/series`), or an absolute URL that is malformed or neither `http` nor `https` raises `ValueError` saying what
   to write.
-- A route's replies are served in order, the last repeating, so a retry sequence is one route.
+- A route's replies are served in order, the last repeating, so a retry sequence is one route. A second `reply` for the
+  same method and path, or URL, replaces the route, even one already answered: its replies are served from the first.
 - A reply is a `Respond` (the step `FaultyTransport` answers with), an `httpx2.Response` built with `content=`, `json=`
   or `text=` (copied for each request), a bare status, or a function of the request returning a response, sync or
   async (the type `Reply` names all four). A status, bare or a `Respond`'s, is 100 to 599: any other raises

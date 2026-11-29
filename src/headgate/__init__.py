@@ -93,6 +93,7 @@ from headgate._responses import (
     nothing,
 )
 from headgate._url import CallUrl
+from headgate._user_agent import headgate_version as _headgate_version
 from headgate._view import ViewOptions
 from headgate.breaker._policy import BreakerPolicy
 from headgate.cache._policy import HttpCache
@@ -100,6 +101,9 @@ from headgate.pagination._paginated import Paginated
 from headgate.ratelimit._budget import RateBudget
 from headgate.ratelimit._rate import Rate
 from headgate.retry._policy import RetryPolicy
+
+#: The installed distribution's version, as ``importlib.metadata`` reads it; ``"unknown"`` for a copy not installed.
+__version__ = _headgate_version()
 
 __all__ = [
     "Auth",

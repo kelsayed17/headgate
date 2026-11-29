@@ -20,7 +20,7 @@ from typing import Final, final
 import httpx2
 
 from headgate._core import check_kind, sealed
-from headgate._responses import Expect, Reader
+from headgate._responses import Expect, Reader, check_reader
 
 __all__ = ["Fresh", "NotModified", "Validator", "conditional"]
 
@@ -109,7 +109,7 @@ def conditional[T](reader: Reader[T], *, validator: Validator | None = None) -> 
     :raises TypeError: for a *reader* that is not a :class:`~headgate.Reader`, and a *validator* that is not a
         :class:`Validator`.
     """
-    check_kind("reader", reader, Reader, "a Reader")
+    check_reader("reader", reader)
     check_kind("validator", validator, (Validator, type(None)), f"{_VALIDATOR_WANTED}, or None for the first read")
 
     def fresh(response: httpx2.Response, /) -> Fresh[T]:

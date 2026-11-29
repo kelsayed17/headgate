@@ -58,6 +58,7 @@ __all__ = [
     "as_json",
     "as_text",
     "body_reader",
+    "check_reader",
     "nothing",
     "reader_hint",
     "with_answers",
@@ -137,6 +138,18 @@ def reader_hint(value: object) -> str | None:
     if isinstance(value, type) and value in _READERS_FOR:
         return _READERS_FOR[value]
     return f"write reader({type_text(value)}) with a flavor's reader, from headgate.msgspec or headgate.pydantic"
+
+
+def check_reader(option: str, value: object) -> None:
+    """Refuse a *value* for *option*, a place a reader goes, that is not a :class:`Reader`.
+
+    :raises TypeError: naming *option* and what it got; for ``None``, saying to pass :data:`nothing`, the reader of a
+        response whose body is ignored.
+    """
+    if not isinstance(value, Reader):
+        hint = f": pass {option}=nothing for a response whose body is ignored" if value is None else ""
+        msg = f"{option}= takes a Reader (got {named(value)}){hint}"
+        raise TypeError(msg)
 
 
 #: The builtins whose own constructor misreads a body's bytes, each with the method of it that reads the argument
@@ -275,7 +288,7 @@ class Expect[T]:
             no request can carry (a name that is not an HTTP token, a value holding CR, LF or NUL), and an *accept*
             beside an ``Accept`` in *headers*, two spellings of one header.
         """
-        check_kind("ok", ok, Reader, "a Reader")
+        check_reader("ok", ok)
         check_default_headers("headers", headers)
         if accept is not None:
             check_kind("accept", accept, str, "media types, such as 'application/json', or None")
@@ -324,7 +337,7 @@ class Expect[T]:
             status already declared. It is raised where the ``Expect`` is built, usually at import.
         """
         check_status("status", status, "an HTTP status, an int such as HTTPStatus.NOT_FOUND")
-        check_kind("read", read, Reader, "a Reader")
+        check_reader("read", read)
         _refuse_unclaimable(status)
         if status in self._answers:
             msg = f"{status} is already declared on this Expect"
