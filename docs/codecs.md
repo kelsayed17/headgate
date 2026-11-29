@@ -52,13 +52,16 @@ A codec is any object with five members, the `Codec` protocol:
 | Member | What it is |
 | --- | --- |
 | `media_type` | what its bytes are: the `Content-Type` a writer sends |
-| `errors` | the exceptions it raises for malformed or mistyped bytes, turned into `DecodeError` |
+| `errors` | what it raises for malformed or mistyped bytes, as `except` takes it, turned into `DecodeError` |
 | `decoder(Type)` | a function reading bytes into `Type`, built once per type; `TypeError` for a type it cannot decode |
 | `encoder(Type)` | a function writing a value of `Type` as bytes, built once per type |
 | `describe(error)` | a message for one of `errors` that never quotes the input, which may hold a credential |
 
 The protocol is runtime-checkable: `isinstance(value, Codec)` asks whether a value has the five members, and
 `reader_for`, `writer_for`, `decode_with` and `check_codec` raise `TypeError` naming `codec=` for one that lacks any.
+A reader catches the codec's `errors` with `except`, so they raise it too, naming them, for what `except` does not take:
+a list (write a tuple), or anything but exception classes, such as a name or a class that is no exception. One
+exception class alone is taken, as `except` takes it.
 
 A codec handles the built-in containers too, `dict`, `list` and the scalars inside them, besides its own record
 types: `reader_for(..., allow_empty_body=True)` encodes an empty `list[object]` when it builds the reader, and

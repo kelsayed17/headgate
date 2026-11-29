@@ -63,7 +63,7 @@ names.
 | `method`, `url` | the request line of the call, the URL as the call gave it, with credentials redacted and cut to 300 characters |
 | `request_id` | the upstream's request id, from the first of `HttpOptions.request_id_headers` the response carried |
 | `attempts` | how many sends the call made, retries and followed redirects included |
-| `retryable` | whether sending the call again later could succeed and is safe as it stands: for a status or a network failure, the call's `RetryPolicy` verdict, and `True` for the refusals headgate makes before sending (an open breaker, a rate budget past the deadline) (see [retries](retries.md#what-retryable-means)) |
+| `retryable` | whether sending the call again later could succeed and is safe as it stands: for a status or a network failure, the call's `RetryPolicy` verdict, and `True` for the refusals headgate makes before sending (an open breaker, a rate budget past the deadline) and for a deadline that passed before any send of the call went to the network (a `max_in_flight` wait, a token mint) (see [retries](retries.md#what-retryable-means)) |
 | `retry_after` | the seconds the upstream (or an open breaker, or a paused budget) asked to wait, or `None` |
 | `sent` | whether any byte of the call can have reached the network, by any send, retry or followed redirect: `False` only when none can have, so the call is safe to send again whatever its method; `True` when some may have, so a write may have been processed; `None` on an error no client call raised. A token mint's own requests never count |
 | notes | one line per attempt, and the reason the retries stopped (see [retries](retries.md#attempt-history)) |

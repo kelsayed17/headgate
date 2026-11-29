@@ -131,9 +131,10 @@ from, and a change to that value afterwards is not sent; `copy.replace(body, val
 A `Multipart`'s files are an `UploadFiles`, as httpx2 takes them: `{"name": file}`, each an `UploadFile`, the file
 alone or in a `(filename, file)`, `(filename, file, content_type)` or `(filename, file, content_type, headers)` tuple,
 where the file is bytes, text or a binary file object. Anything else raises `TypeError` naming its field, where the
-`Multipart` is built. A file object is anything with a `read`, as httpx2 reads one. One that is neither a regular file
-nor in memory, such as a pipe, or one with only its `read`, cannot be rewound, so the call is sent once.
-`Raw(...).replayable` and `Multipart(...).replayable` say which a body is.
+`Multipart` is built. The file alone is an `UploadContent`: type a parameter that takes one with it, so that it fits
+in an entry's tuple, where an `UploadFile` does not. A file object is anything with a `read`, as httpx2 reads one.
+One that is neither a regular file nor in memory, such as a pipe, or one with only its `read`, cannot be rewound, so
+the call is sent once. `Raw(...).replayable` and `Multipart(...).replayable` say which a body is.
 
 <!-- docs-test: check -->
 ```python

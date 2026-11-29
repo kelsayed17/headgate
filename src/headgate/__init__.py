@@ -21,8 +21,8 @@ client is written with, and each name only here:
 * codecs: :class:`Codec`, and :func:`reader_for`, :func:`writer_for` and :func:`decode_with`, which build a reader, a
   writer and a decode on any codec;
 * request bodies: :data:`Body`, one of :class:`Json`, :class:`Form`, :class:`Multipart` (its files an
-  :data:`UploadFiles` of :data:`UploadFile` entries), :class:`Raw` (its content a :data:`RawContent`) and a
-  :data:`Writer`'s :class:`EncodedBody`;
+  :data:`UploadFiles` of :data:`UploadFile` entries, each sending an :data:`UploadContent`), :class:`Raw` (its content a
+  :data:`RawContent`) and a :data:`Writer`'s :class:`EncodedBody`;
 * auth: :class:`Auth`, the one type ``auth=`` takes, and :class:`BearerAuth`, :class:`StaticHeaderAuth`,
   :class:`QueryParamAuth`, :class:`SigningAuth`, :class:`CachedTokenAuth` and :class:`Minted`;
 * pages: :meth:`Client.paginate`'s :class:`Paginated`;
@@ -77,6 +77,7 @@ from headgate._request_body import (
     Multipart,
     Raw,
     RawContent,
+    UploadContent,
     UploadFile,
     UploadFiles,
     Writer,
@@ -93,6 +94,7 @@ from headgate._responses import (
     nothing,
 )
 from headgate._url import CallUrl
+from headgate._user_agent import headgate_version as _headgate_version
 from headgate._view import ViewOptions
 from headgate.breaker._policy import BreakerPolicy
 from headgate.cache._policy import HttpCache
@@ -100,6 +102,9 @@ from headgate.pagination._paginated import Paginated
 from headgate.ratelimit._budget import RateBudget
 from headgate.ratelimit._rate import Rate
 from headgate.retry._policy import RetryPolicy
+
+#: The installed distribution's version, as ``importlib.metadata`` reads it; ``"unknown"`` for a copy not installed.
+__version__ = _headgate_version()
 
 __all__ = [
     "Auth",
@@ -145,6 +150,7 @@ __all__ = [
     "StaticHeaderAuth",
     "Timeouts",
     "TransportError",
+    "UploadContent",
     "UploadFile",
     "UploadFiles",
     "UpstreamStatusError",

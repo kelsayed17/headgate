@@ -157,7 +157,7 @@ from headgate.cache._transport import (
 from headgate.errors import CircuitOpenError, DecodeError, ForbiddenDestinationError, RefusedError
 from headgate.events import BreakerChanged, CallFinished, CallInfo, CallStarted
 from headgate.pagination import Pager, PageRequest, WritingPager
-from headgate.pagination._paginated import PageWalk, Paginated, check_page_budget
+from headgate.pagination._paginated import PageWalk, Paginated, check_page_budget, first_request
 from headgate.ratelimit._budget import BudgetPausedError, RateBudget, pacer_of
 from headgate.ratelimit._budgets import CALL_BUDGET, Lane, PathBudgets
 from headgate.ratelimit._rate import Rate
@@ -769,7 +769,7 @@ class Client:
         call_options = options.copy()
         # How a body is sent is the walk's: the pager's writer encodes every page's, whatever request the pager returns.
         write = _page_writer(pager)
-        first = pager.first(PageRequest(url, call_options.pop("params", None), payload))
+        first = first_request(pager, PageRequest(url, call_options.pop("params", None), payload))
         # A page's body cannot carry one fixed key: refused for the first page here, and for a later one (a pager that
         # turns GETs into POSTs) before it is sent.
         fixed_key = self._one_key_for_every_page(call_options)
@@ -1156,7 +1156,11 @@ class Client:
 
         The deadline is absolute on the client's clock, and the block is cancelled once that clock reads it
         (:func:`~headgate._core.keep_deadline`), so everything in it (rate-budget waits, every attempt and backoff, auth
-        hops, the body read) counts.
+        hops, the body read) counts. The error is retryable when the call's last attempt never went to the network and
+        no send of the call may have reached it (it waited for a ``max_in_flight`` slot, say, or for its auth to mint),
+        as after a rate-budget turn past the deadline. Otherwise it is what :meth:`~headgate._failures.CallSite.details`
+        reads: the retry policy's verdict on the last attempt it judged, and ``False`` when it judged none, as for a
+        first attempt the deadline cut off on the network, whatever its method.
         """
         deadline = prepared.context.deadline
         if deadline is None:
@@ -1175,7 +1179,10 @@ class Client:
             else:
                 site, unsent = self._unsent_site(prepared), f", before attempt {context.attempt} was sent"
             msg = f"{site.method} {site.url}: deadline exceeded after {_seconds(context.elapsed())}{unsent}"
-            raise ClientTimeoutError(msg, **site.details()) from None
+            details = site.details()
+            if not (context.progress.dispatched or context.sent):
+                details["retryable"] = True
+            raise ClientTimeoutError(msg, **details) from None
 
     # The exchange: one send under the origin's breaker.
 
@@ -1620,11 +1627,11 @@ def _refuse_unseen_redirects[T](spec: Expect[T], method: str, *, replayable: boo
 def _expectation[T](expect: Reader[T] | Expect[T]) -> Expect[T]:
     """Return *expect* as an ``Expect``: itself, or one whose success reader it is.
 
-    :raises TypeError: for an *expect* that is neither, such as a model class, saying to write its reader, or a bare
-        function.
+    :raises TypeError: for an *expect* that is neither, such as a model class, saying to write its reader, a bare
+        function, or ``None``, saying to write ``nothing``.
     """
     if not isinstance(expect, Reader | Expect):
-        hint = reader_hint(expect)
+        hint = "pass expect=nothing for a response whose body is ignored" if expect is None else reader_hint(expect)
         msg = f"expect= takes a Reader or an Expect (got {named(expect)})" + ("" if hint is None else f": {hint}")
         raise TypeError(msg)
     return expect if isinstance(expect, Expect) else Expect(expect)

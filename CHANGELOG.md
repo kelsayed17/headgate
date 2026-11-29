@@ -6,6 +6,140 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Security
+
+- A `SecurityOptions(resolver=)` that answered with anything but IP addresses as text, such as `getaddrinfo`'s own
+  entries or a name, failed as a `ValueError` from `ipaddress` naming no option; and over the default transport,
+  under a check of your own that admitted a name, the connection looked that name up itself, unvetted. Such an answer
+  now raises `TypeError` naming the resolver at the lookup, before anything is judged or sent.
+
+### Added
+
+- `headgate.__version__`: the installed distribution's version, as `importlib.metadata.version("headgate")` reads it,
+  or `"unknown"` for a copy not installed as a distribution, as the `User-Agent` names it.
+- `UploadContent`, the content of one multipart file alone: bytes, text or a binary file object. `UploadFile` is
+  written with it and holds the same shapes. A helper that takes the file and builds its entry types the parameter as
+  `UploadContent`: one typed `UploadFile`, which may be a whole entry, did not type-check inside
+  `(filename, file, content_type)`.
+
+### Changed
+
+- An `Auth` subclass whose `async_auth_flow` is not an async generator function was accepted when the class was defined:
+  a plain `def` that returns the request, an `async def` that forgets to `yield` it, or a sync generator. Each failed at
+  its first call with an `AttributeError` from inside the client, and a plain `def` that returns an async generator ran.
+  The class definition now raises `TypeError`, naming the class and saying to write `async def async_auth_flow(self,
+  request): ... yield request`, as a `CachedTokenAuth`'s `mint` is refused; write a flow that returns another's
+  generator as an async generator of its own. A decorator's wrapper is judged as it is: one that is an async generator
+  function is taken, whatever it drives, and one that is a coroutine or generator function is refused, whatever it
+  wraps; a plain one that keeps `__wrapped__` (`functools.wraps`) is judged by the function it wraps, as a `mint`'s
+  is. An `auth_flow` of an auth that writes no `async_auth_flow`, which
+  httpx2's own async flow runs, is still taken, as is an auth that writes neither.
+- A `CachedTokenAuth` subclass that set `refresh_margin` on an instance (`self.refresh_margin = 30.0` in `__init__`,
+  or a dataclass field of that name) was accepted, and its margin ignored: the cache reads the class's. Such a margin
+  now raises `TypeError` as each call through the auth starts, before a token is minted, and at `seed()`, naming the
+  class and saying to set it on the class, as `refresh_margin: ClassVar = 30.0`, or `refresh_margin = 30.0` in the
+  class body. A margin given to the class after it is defined is checked there too, as it is when the class is
+  defined.
+- `Reader` and `body_reader` refuse an `async def` function, and an object whose `__call__` is one, with `TypeError`
+  where they are given: a reader is called once the body has arrived and never awaited, so such a reader made each
+  call return a coroutine in place of its value, and Python warned that it was never awaited. Write the reader, or the
+  function that decodes the bytes, with `def`. A pager's hooks are synchronous too: a `PageNumber` whose `more=`
+  returns a coroutine, an `async def`, raises `TypeError` saying it is async at the first page, where the coroutine,
+  which is truthy, took the walk on past the last page. Write it with `def`.
+- A pager of your own whose `page_items` returns a mapping (the page itself, say) raises `TypeError` from the walk,
+  naming it as `Class.page_items()`, as a strategy's `items=` does: the walk yielded the mapping's keys as items.
+  Return the list inside it, or its `.values()` (`.keys()` where the keys are the items).
+- A codec whose `errors` is a list, or holds anything but exception classes (a name, a class that is no exception), is
+  refused where it is given, by `reader_for`, `writer_for`, `decode_with` and `check_codec`, with `TypeError` naming
+  the codec's `errors`: write a tuple, `errors = (DecodeError, ValidationError)`. One exception class alone is taken,
+  as `except` takes it. A reader catches them with `except`, which takes no list: such a codec read every valid body,
+  and a malformed one failed as the server's unreadable body, its message Python's complaint about the `except`
+  clause. `check_codec` names a lone class among a codec's errors in its own refusals, where it failed with
+  `TypeError` iterating it.
+- `Timing(sleep=)` and `SecurityOptions(resolver=)` take an async function, or an object whose `__call__` is one, as
+  it is (an async wrapper that runs a blocking function in a thread included), in a `functools.partial`, or behind a
+  decorator whose plain wrapper `functools.wraps` names after it, and refuse anything else with `TypeError` where they
+  are built, naming it. A sync sleep (`time.sleep`) blocked the event
+  loop at the first backoff, then failed as `'NoneType' object can't be awaited`, and a sync resolver failed at the
+  first lookup as `'list' object can't be awaited`. A function that is not async but returns an awaitable
+  (`lambda seconds: asyncio.sleep(seconds)`) worked, and is refused too: write it as an `async def`.
+- An observer whose `notify` is an object with an async `__call__`, or a `functools.partial` of one, is refused by
+  `Client()`, as one whose `notify` is a coroutine function is: `notify` is called and never awaited, so each of its
+  events was dropped. The refusal now says the `notify` is async, where it said it is a coroutine function.
+- An empty or blank credential was sent as it was: `StaticHeaderAuth({"x-api-key": ""})` sent an empty header,
+  `QueryParamAuth({"api_key": ""})` sent `?api_key=`, and a token endpoint answering an empty `access_token` was cached
+  and sent as `Authorization: Bearer ` until it expired. `StaticHeaderAuth` and `QueryParamAuth` now raise `ValueError`
+  for an empty or blank value where they are built, naming the header or parameter but not the value, as `BearerAuth`
+  does for its token. `Minted` raises `ValueError` for an empty or blank `str` token, so such a mint fails as
+  `ResponseParseError` and no call is sent; a token of another type is left to the `attach` that sends it. An empty
+  value in a call's `headers=` or in `HttpOptions(headers=)` is still sent.
+
+### Fixed
+
+- A `CachedTokenAuth` mint whose token endpoint answered 503 or 429 failed the call with an error that was not
+  `retryable` and had no `retry_after`, even when the endpoint sent `Retry-After`, though nothing of the call had been
+  sent (or, on a re-mint, the server had refused it with a 401). The mint's error is now `retryable` when the default
+  retry policy would re-send the endpoint's status: as the endpoint's `x-should-retry: true` or `false` says, as on any
+  call, else for a status in the policy's `statuses` (408, 425, 429, 500, 502, 503, 504). A 429's or a 503's
+  `retry-after-ms` or `Retry-After` is its `retry_after`. A 401 or 403 stays an `AuthError` that is not retryable, as
+  does any other 4xx, unless the endpoint marks it `x-should-retry: true`.
+- A deadline that passed before anything of the call was sent, while it waited for a `max_in_flight` slot or for its
+  auth to mint a token, raised a `ClientTimeoutError` that was not `retryable`, though a call whose rate-budget turn
+  came after its deadline is. It is now retryable too. A deadline that cuts off an attempt on the network, or passes
+  once a send of the call may have reached it, is judged as before.
+- A token response a mint could not read failed as
+  `unreadable token response: Expecting value: line 1 column 1 (char 0)`, or as
+  `unreadable token response: 'access_token'` for a missing field, naming neither the token endpoint nor the field,
+  with no `method` or `url`. When the mint was reading a hop's response, the error now names that request, its
+  secrets redacted, and sets its `method` and `url`; a missing field is named as a key:
+  `unreadable token response for POST https://auth.example/token: missing key 'access_token'`.
+- A `CachedTokenAuth` mint that yielded its token bare (`yield token`), or as a tuple with its lifetime, rather than
+  `Minted(token, lifetime)`, failed with `AttributeError: 'str' object has no attribute 'token'`. It now raises
+  `TypeError` naming the mint and the type it yielded, never the value, and saying to wrap the token and its lifetime
+  in `Minted`. A hop with a relative URL (`httpx2.Request("POST", "/oauth/token")`) failed with httpx2's bare
+  `ValueError: URL must be absolute to have an origin`; it now raises `ValueError` naming the mint and the URL, its
+  secrets redacted, and saying a hop needs an absolute URL, since it is sent as it is, not joined onto `base_url`.
+- A `credential_identity()`, an auth's or a middleware's, that returned the key as text, or `None`, failed only once
+  the client had a cache, at its first call, inside the cache's hash (`TypeError: Strings must be encoded before
+  hashing`). It now raises `TypeError` where the cache reads it, as a client with a cache is built, naming the class's
+  `credential_identity` and the type it returned, never the value, and saying to return bytes, such as
+  `key.encode()`. Another buffer, a `bytearray` or a `memoryview`, is taken as a copy of the bytes it holds. A client
+  without a cache never reads it. A `credential_identity` written as a property is refused there too, saying to write
+  a method, where it failed as `'bytes' object is not callable`.
+- A pager of your own whose `first` returned no `PageRequest`, `None` from a forgotten `return` above all, failed
+  `paginate()` with `AttributeError: 'NoneType' object has no attribute 'payload'`, and one whose `next_page` returned
+  neither a `PageRequest` nor `None`, the next page's `httpx2.URL` say, failed the walk with `AttributeError: 'URL'
+  object has no attribute 'url'`. Each now raises `TypeError` where the walk takes what it returned, `first` from
+  `paginate()` and `next_page` from the iteration, naming the pager's class, the method and the type it returned:
+  return the request, and a next page's URL as `PageRequest(url)`. A pager hook that returns a coroutine, an
+  `async def` (a pager of your own's `first`, `next_page` or `page_items`, or a strategy's `items=`, `next=`, `total=`,
+  `offset=` or `write=`), raised `TypeError` saying only that it got one, and a `put=`'s became the next page's body,
+  refused as a `payload=` that is not builtins, or as one its writer cannot encode, each with Python's warning that it
+  was never awaited. Each now raises `TypeError` saying the hook is async, and the coroutine is closed unrun, so Python
+  no longer warns: write `def`. A hook that returns an async generator, an `async def` that yields, is refused as
+  async too.
+- A `Cursor` or `BodyCursor` `next=` that returns a number, a numeric cursor read from the body, raised `TypeError`
+  saying only that a cursor is a `str`; it now says to return its text, `str(cursor)`, or `None` for the last page.
+- A `SecurityOptions(check=)` that returned neither why it refuses an address nor `None`, such as a `bool`, refused
+  every address, `False` too, as `a False address`. It now raises `TypeError` naming the check and what it must
+  return, at the first address it judges, before anything is sent.
+- An `OSError` or `TimeoutError` a `SecurityOptions(check=)` raised was taken for a failed lookup of the host: over a
+  custom transport and curl it read `could not resolve 203.0.113.9: <its message>`, of an IP literal nothing looks
+  up, or `resolving 203.0.113.9 timed out`, its message dropped, and over the default transport it failed the
+  connect. The guard now maps only its lookup's failures, so what a check raises fails the call as it is, the cause of
+  the error; an `OSError` is still a network failure, as any raised below the client is.
+- A `FakeTransport` reply function that returned no response (`None`, the body as a dict, a `Respond`, or the class
+  `Respond`) failed as `'NoneType' object can't be awaited` or the like, naming no route, and an async one as an
+  `AttributeError` from inside the client. Either now raises `TypeError` naming the route and what the function
+  returned.
+- An observer whose plain `notify` returns a coroutine (`lambda event: queue.put(event)` on an `asyncio.Queue`) lost
+  every event silently, but for Python's warning that a coroutine was never awaited. Each such event now counts as a
+  failure in `observer_failures()`, as an event `notify` raises on does, and the coroutine is closed unrun, so Python
+  no longer warns.
+- `expect=None` raised `TypeError` saying only that `expect=` takes a `Reader` or an `Expect`; it now says to pass
+  `expect=nothing`, the reader of a response whose body is ignored. `Expect(None)`, `Expect(reader).on(404, None)` and
+  `conditional(None)` say so too, as `pass ok=nothing`, `pass read=nothing` and `pass reader=nothing`.
+
 ## [0.13.4] - 2026-11-29
 
 Correctness fixes from a full review of 0.13.1, and one security fix. A middleware's result is checked and the

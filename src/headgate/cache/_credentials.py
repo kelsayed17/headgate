@@ -54,6 +54,7 @@ import secrets
 import sys
 import threading
 import weakref
+from collections.abc import Buffer
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, override
 
@@ -66,6 +67,7 @@ from headgate._core import (
     CredentialCarrier,
     CredentialStamper,
     ExplicitHeaders,
+    named,
 )
 from headgate._url import is_secret_param, query_pairs, without_query_names
 from headgate.cache._policy import Partition
@@ -241,6 +243,9 @@ class CredentialScope:
         A client with a *guard* (it refuses private hosts) gets entries of its own under either partition, labeled by
         the guard's check and resolver and whether its transport pins, so it is never served a body that an unguarded
         client, or one whose guard admits more, fetched from a host it would refuse: a cache hit is not vetted.
+
+        :raises TypeError: for a credential identity, the auth's or a middleware's, that is no buffer (the key as text,
+            or ``None``), or no method (a property), naming the class whose it is.
         """
         sources = list(carriers)
         if stamper is not None:
@@ -255,7 +260,24 @@ class CredentialScope:
             dropped_params |= params
             if isinstance(source, CredentialStamper):
                 kind = type(source)
-                identities += (b"auth", f"{kind.__module__}.{kind.__qualname__}".encode(), source.credential_identity())
+                read: object = source.credential_identity
+                if not callable(read):
+                    # Its type alone, as below.
+                    msg = (
+                        f"{kind.__name__}.credential_identity is a method returning bytes, the credential's secret "
+                        f"material, such as key.encode(), not a property or an attribute (got {named(read)})"
+                    )
+                    raise TypeError(msg)
+                identity = read()
+                if not isinstance(identity, Buffer):
+                    # Its type alone: the identity is the credential's secret material.
+                    msg = (
+                        f"{kind.__name__}.credential_identity returns bytes, the credential's secret material, such as "
+                        f"key.encode() (got {named(identity)})"
+                    )
+                    raise TypeError(msg)
+                # Copied, so a buffer the stamper changes later (a bytearray) labels as the bytes it held here.
+                identities += (b"auth", f"{kind.__module__}.{kind.__qualname__}".encode(), bytes(identity))
                 represented_headers |= headers
                 represented_params |= params
         self._identities = tuple(identities)

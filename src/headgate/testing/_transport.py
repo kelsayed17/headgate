@@ -12,7 +12,7 @@ from typing import Final, Self, cast, final, override
 import httpx2
 
 from headgate._client import Client
-from headgate._core import check_kind, check_status, origin_text, sealed
+from headgate._core import check_kind, check_status, named, origin_text, sealed
 from headgate._stack import (
     NETWORK_OVERRIDE,
     OFFLINE_TRANSPORTS,
@@ -87,12 +87,13 @@ def _route(path: str) -> tuple[str, str]:
 
 
 class _Route:
-    """One route's replies, served in order, the last repeating."""
+    """One route's replies, served in order, the last repeating, and its name as written: ``GET /v1/items``."""
 
-    __slots__ = ("_replies", "served")
+    __slots__ = ("_replies", "name", "served")
 
-    def __init__(self, replies: tuple[Reply, ...]) -> None:
-        """Serve *replies*; a lone empty 200 when there are none."""
+    def __init__(self, name: str, replies: tuple[Reply, ...]) -> None:
+        """Serve *replies*, under *name*; a lone empty 200 when there are none."""
+        self.name = name
         self._replies = replies or (200,)
         self.served = 0
 
@@ -134,7 +135,8 @@ class FakeTransport(httpx2.AsyncBaseTransport):
     too; an ``httpx2.Response`` built with ``content=``, ``json=`` or ``text=`` (copied for each request, so it can be
     served many times; a response over a one-shot async stream cannot); a status for an empty response; or a
     function of the request returning a response, possibly awaitable, for a reply that depends on what was sent or
-    that raises an ``httpx2`` error to simulate a network failure.
+    that raises an ``httpx2`` error to simulate a network failure. A function that returns anything else (``None``, a
+    body, a ``Respond``) fails the call with ``TypeError``, naming its route and what it returned.
 
     Every send is logged as a snapshot of the request as it went out: its headers then, and its body read from the
     request's stream on that send, as a network transport reads it. A request changed between attempts therefore
@@ -171,7 +173,7 @@ class FakeTransport(httpx2.AsyncBaseTransport):
                 check_kind("reply(*replies)", reply, (), _REPLIES_WANTED)
             if isinstance(reply, int):
                 check_status("reply(*replies)", reply, _REPLIES_WANTED)
-        self._routes[method.upper(), origin, matched] = _Route(replies)
+        self._routes[method.upper(), origin, matched] = _Route(f"{method.upper()} {origin}{matched}", replies)
         return self
 
     @property
@@ -215,10 +217,16 @@ class FakeTransport(httpx2.AsyncBaseTransport):
         if isinstance(reply, httpx2.Response):
             # A response built with ``content=`` holds an in-memory stream, which can be iterated again and again.
             return httpx2.Response(reply.status_code, headers=reply.headers, stream=reply.stream, request=request)
-        answer = reply(sent)
-        if isinstance(answer, httpx2.Response):
-            return answer
-        return await answer
+        answer: object = reply(sent)
+        if inspect.isawaitable(answer):
+            answer = await answer
+        if not isinstance(answer, httpx2.Response):
+            msg = (
+                f"the reply function for {route.name} returned {named(answer)}, not an httpx2.Response: return one, "
+                "or give the route a Respond or a status instead"
+            )
+            raise TypeError(msg)
+        return answer
 
     @override
     async def aclose(self) -> None:

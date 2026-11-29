@@ -9,9 +9,12 @@ import asyncio
 import contextlib
 import dataclasses
 import email.utils
+import functools
 import math
+import re
 import time
 from typing import TYPE_CHECKING, Any, cast
+from unittest import mock
 
 import httpx2
 import pytest
@@ -54,7 +57,7 @@ from headgate.timing import Timing
 from tests.support.events import Recorder
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator
 
 _START = 100.0
 _STEP = 2.5
@@ -423,6 +426,172 @@ def test_the_timing_module_is_the_one_seam() -> None:
     """Export the same ``Timing`` the layers take, with all four seams."""
     assert headgate.timing.Timing is CoreTiming
     assert {field.name for field in dataclasses.fields(Timing)} == {"clock", "sleep", "wall_clock", "random"}
+
+
+class _SyncSleep:
+    """A sleep object whose ``__call__`` is not async."""
+
+    def __call__(self, seconds: float, /) -> None:
+        """Block for *seconds*."""
+        time.sleep(seconds)
+
+
+def _sleep_later(seconds: float, /) -> Awaitable[None]:
+    """Return the coroutine ``asyncio.sleep`` makes, from a function that is not async."""
+    return asyncio.sleep(seconds)
+
+
+def _logged[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Wrap *function* in a plain one, as a logging decorator does with ``functools.wraps``, naming what it wraps."""
+
+    @functools.wraps(function)
+    def logged(*args: P.args, **kwargs: P.kwargs) -> R:
+        return function(*args, **kwargs)
+
+    return logged
+
+
+def _wrapping_itself[F: Callable[..., object]](function: F) -> F:
+    """Name *function* the wrapper of itself: a loop of ``__wrapped__``, which ``inspect.unwrap`` refuses."""
+    functools.update_wrapper(function, function)
+    return function
+
+
+@_wrapping_itself
+def _blocking_looped(seconds: float, /) -> None:
+    """Block for *seconds*, its ``__wrapped__`` itself."""
+    time.sleep(seconds)
+
+
+def _yielding[**P, R](function: Callable[P, R]) -> Callable[P, Iterator[R]]:
+    """Wrap *function* in a sync generator that yields what it returns, named after it with ``functools.wraps``."""
+
+    @functools.wraps(function)
+    def yielding(*args: P.args, **kwargs: P.kwargs) -> Iterator[R]:
+        yield function(*args, **kwargs)
+
+    return yielding
+
+
+@pytest.mark.parametrize(
+    ("sleep", "name"),
+    [
+        (time.sleep, "sleep"),
+        (_SyncSleep(), "_SyncSleep"),
+        (_sleep_later, "_sleep_later"),
+        (_logged(time.sleep), "sleep"),
+        (_blocking_looped, "_blocking_looped"),
+        (_yielding(asyncio.sleep), "sleep"),
+        (mock.call, "_Call"),
+    ],
+    ids=[
+        "time-sleep",
+        "callable-object",
+        "function-returning-a-coroutine",
+        "decorated-sync-function",
+        "wrapper-loop",
+        "generator-wrapping-an-async-function",
+        "attribute-for-anything",
+    ],
+)
+def test_a_sleep_that_is_not_async_is_refused_where_the_timing_is_built(sleep: object, name: str) -> None:
+    """Refuse a sync sleep, naming it: ``time.sleep`` blocked the event loop at the first backoff, then failed."""
+    message = (
+        r"^sleep= takes an async function of seconds, such as asyncio\.sleep "
+        rf"\(got {re.escape(name)}, which is not async\): a sync sleep would block the event loop at every wait$"
+    )
+    with pytest.raises(TypeError, match=message):
+        Timing(sleep=cast("Any", sleep))
+
+
+class _AsyncSleep:
+    """A sleep object whose ``__call__`` is async, recording each wait."""
+
+    def __init__(self) -> None:
+        """Record nothing yet."""
+        self.waits: list[float] = []
+
+    async def __call__(self, seconds: float, /) -> None:
+        """Record *seconds*, and wait no time."""
+        self.waits.append(seconds)
+
+
+async def _scaled(scale: float, seconds: float, /) -> None:
+    """Wait *seconds* times *scale*: a sleep once *scale* is bound, as ``functools.partial`` binds it."""
+    await asyncio.sleep(scale * seconds)
+
+
+@_logged
+async def _decorated(seconds: float, /) -> None:
+    """Wait no time, behind a plain decorator: an async function whose wrapper is not one, but makes its coroutine."""
+    await asyncio.sleep(0 * seconds)
+
+
+class _DecoratedSleep:
+    """A sleep object whose async ``__call__`` is behind a plain decorator."""
+
+    @_logged
+    async def __call__(self, seconds: float, /) -> None:
+        """Wait no time."""
+        await asyncio.sleep(0 * seconds)
+
+
+async def test_an_async_sleep_of_any_shape_is_taken_and_awaited() -> None:
+    """Take every shape that makes a coroutine, and wait through each.
+
+    An async callable object, a partial of one or of an async function, an async function or ``__call__`` behind a
+    plain decorator, whose ``functools.wraps`` wrapper names it, a partial of that, and a test clock's sleep. A
+    decorated one, and a partial of an async callable object, were refused.
+    """
+    recorded = _AsyncSleep()
+    clock = TestClock()
+    partials = (functools.partial(recorded), functools.partial(_scaled, 0.0), functools.partial(_decorated))
+    for sleep in (recorded, *partials, _decorated, _DecoratedSleep(), clock.sleep, asyncio.sleep):
+        await Timing(sleep=sleep).sleep(1.0)
+    with instant_waits():
+        await current_timing().sleep(1.0)
+
+    assert recorded.waits == [1.0, 1.0]
+    assert clock.sleeps == [1.0]
+
+
+def _in_a_thread[**P, R](function: Callable[P, R]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap a blocking *function* in an async one that runs it in a thread, naming it with ``functools.wraps``."""
+
+    @functools.wraps(function)
+    async def in_a_thread(*args: P.args, **kwargs: P.kwargs) -> R:
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+    return in_a_thread
+
+
+class _InAThread:
+    """Run a blocking sleep in a thread, as asgiref's ``sync_to_async`` runs a function: named after it, async."""
+
+    def __init__(self, sleep: Callable[[float], None]) -> None:
+        """Run *sleep*, naming this after it."""
+        self._sleep = sleep
+        functools.update_wrapper(self, sleep)
+
+    async def __call__(self, seconds: float, /) -> None:
+        """Run the sleep for *seconds* in a thread."""
+        await asyncio.to_thread(self._sleep, seconds)
+
+
+@_wrapping_itself
+async def _looped(seconds: float, /) -> None:
+    """Wait no time, its ``__wrapped__`` itself."""
+    await asyncio.sleep(0 * seconds)
+
+
+async def test_an_async_wrapper_is_taken_as_it_is_whatever_it_wraps() -> None:
+    """Take an async function or object that wraps a blocking sleep, and an async one that wraps itself, and await each.
+
+    An async wrapper is judged as it is, before what it wraps: one that runs ``time.sleep`` in a thread is async, and so
+    is a plain decorator stacked on it, judged by the wrapper it calls. Each was taken in 0.13.4.
+    """
+    for sleep in (_in_a_thread(time.sleep), _logged(_in_a_thread(time.sleep)), _InAThread(time.sleep), _looped):
+        await Timing(sleep=sleep).sleep(0.0)
 
 
 def test_a_retry_budget_built_in_the_block_slides_on_the_test_clock() -> None:

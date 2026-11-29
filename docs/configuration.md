@@ -76,7 +76,7 @@ What the stack does with every call; `CallOptions` override it per call, a view'
 | --- | --- | --- |
 | `rate` | `None` | a `Rate`, from which the client builds a budget of its own, or a `RateBudget` it shares with every client given the same instance; `None` paces nothing but the server's pauses. See [rate budgets](rate-budgets.md) |
 | `retry` | `RetryPolicy()` | how a call is re-sent, or `None` to send every call once; see [retries](retries.md) |
-| `timeout` | `Timeouts()` | per-phase timeouts; a phase left unset takes its default from `Timeouts.DEFAULT`, `math.inf` is no limit, and a phase set longer than `deadline` is refused |
+| `timeout` | `Timeouts()` | per-phase timeouts, every phase unset (`None`, as the policy's `repr` shows); a phase left unset takes its default from `Timeouts.DEFAULT` (connect 10 s, read 30 s, write 10 s, pool 15 s), `math.inf` is no limit, and a phase set longer than `deadline` is refused |
 | `deadline` | `60.0` | seconds the whole call may take, or `None`; see [deadlines](deadlines.md) |
 | `breaker` | `BreakerPolicy()` | the per-origin breaker, or `None`; see [breaker](breaker.md) |
 | `cache` | `None` | an `HttpCache`; see [caching](caching.md) |
@@ -246,8 +246,11 @@ middleware declares in `credential_headers` and `credential_params` are removed 
 [redacted](security.md#redaction) from every URL headgate shows. Both are required, each a `frozenset` of
 names, empty when the middleware stamps none, as a class attribute or a property; the client raises `TypeError` for a
 middleware that lacks either, for one whose names are all one character long (`frozenset("X-Api-Key")` is eight
-letters: write `frozenset({"X-Api-Key"})`), and for a plain function. `request.content` is available for a
-buffered body; a streamed body is not readable there. A middleware that replaces the request
+letters: write `frozenset({"X-Api-Key"})`), and for a class given in place of an instance. It raises `ValueError` for
+one that declares `User-Agent`, `Content-Type`, an `Accept` header or one that frames the request (`Host`,
+`Content-Length`). A function is held to the same checks: an `async def` that carries both declarations as attributes
+is a middleware, and a plain `def` is refused, for lacking them or, given them, for not being async.
+`request.content` is available for a buffered body; a streamed body is not readable there. A middleware that replaces the request
 (`call_next(httpx2.Request(...))`) keeps `request.extensions` on the new one, or a `SigningAuth` cannot sign that
 attempt. A `SigningAuth` signs a copy of the request below the last middleware, so no middleware sees the signature,
 and it reads the body to sign it, so a stream a middleware wraps (upload progress) is read whole before it is sent;

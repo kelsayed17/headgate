@@ -45,6 +45,8 @@ below act on it as well as the outer timer:
 
 A deadline that passes before the request is sent (waiting for an in-flight slot, say) says so too:
 `GET item/3: deadline exceeded after 3s, before attempt 1 was sent`, with `attempts` counting only the sends made.
+When no send of the call went to the network before it passed (it waited for a `max_in_flight` slot, or for its auth
+to mint a token), that `ClientTimeoutError` is `retryable`: sending the call again is safe, whatever its method.
 
 A deadline that cuts off an attempt already on the network is a timeout of the origin's, and the
 [circuit breaker](breaker.md#what-counts) counts it as a failure; one that passes before the send counts nothing.
@@ -68,7 +70,8 @@ async with asyncio.timeout(600), client.stream("export.csv") as stream:
 
 `Timeouts(connect=10.0, read=30.0, write=10.0, pool=15.0)` are the defaults, per phase, in seconds: obtaining a pooled
 connection (`pool`), connecting, writing the request, and waiting for each read. A `Timeouts` sets only the phases it
-names, so `CallPolicy(timeout=Timeouts(read=60.0))` keeps the other three defaults. A phase set to `math.inf`
+names, so `CallPolicy(timeout=Timeouts(read=60.0))` keeps the other three defaults. `CallPolicy()` holds `Timeouts()`,
+which names none, so its `repr` shows every phase `None`: each takes its default. A phase set to `math.inf`
 has no limit of its own (`Timeouts(read=math.inf)`), while one left `None` takes the layer beneath's: under a
 deadline, an unlimited phase gets the time the deadline leaves, and it is never refused as longer than the deadline.
 The defaults are

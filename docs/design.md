@@ -32,7 +32,7 @@ src/headgate/
   _options.py        CallPolicy, HttpOptions, Timeouts, IdempotencyKeys, Route
   _responses.py      Reader, Expect and the built-in readers
   _failures.py       the ClientError a failed exchange becomes
-  _auth.py           StaticHeaderAuth, QueryParamAuth, CachedTokenAuth
+  _auth.py           Auth, StaticHeaderAuth, BearerAuth, QueryParamAuth, SigningAuth, CachedTokenAuth, Minted
   _codec.py          the Codec protocol, and the readers and writers built on one
   _body.py, _request_body.py, _redirects.py, _middleware.py, _attempts.py, _deprecation.py, _view.py, _url.py,
   _user_agent.py, _curl.py, _sse.py
@@ -73,12 +73,15 @@ Client.get(url, expect=..., **options)
       request hooks              every hop: the credential guard; the SSRF check over a custom transport
       RetryTransport             attempts, classification, backoff, Retry-After, budget, hedging
         AttemptTransport         AttemptFinished per send (only with observers)
-          MiddlewareTransport    HttpOptions.middleware, then a SigningAuth's signature, once per attempt, then the
-                                 credential guard again
+          MiddlewareTransport    Client(middleware=), once per attempt, then the request hooks' checks again (only
+                                 with middleware)
             ResilientCacheTransport   opt-in hishel cache; a hit stops here
               RateLimitTransport      the rate budget: pacing, in-flight slots, server feedback
-                SendTrackingTransport whether each send connected, and the request bytes it wrote
-                  network transport   HTTP/2 AsyncHTTPTransport (pinned under the SSRF guard), or HttpOptions.transport
+                MiddlewareTransport   a SigningAuth's signature, once per send, then the credential guard again (only
+                                      with a SigningAuth)
+                  SendTrackingTransport   whether each send connected, and the request bytes it wrote
+                    network transport     HTTP/2 AsyncHTTPTransport (pinned under the SSRF guard), or
+                                          HttpOptions.transport
       response hooks             every hop: refuse an https downgrade; refuse to re-send a one-shot body; drop a
                                  followed redirect's body
   _sent              a surviving 429/5xx raised; the breaker charged with what the exchange showed
@@ -94,7 +97,8 @@ body arrives, so what the block raises is carried past `_exchange`'s mapping and
 The breaker and the deadline are driven by the client, not by a transport layer, because only the client's scope spans
 both the send and the body read. The cache is below the retry layer, so a hit is never retried, and above the rate
 budget, so a hit spends nothing. Middleware is inside the retry layer, so it runs per attempt, and above the cache, so it
-sees cache hits too. `build_transport_stack` builds the layers bottom-up, one statement each.
+sees cache hits too. A `SigningAuth` signs below the rate budget, so a send that waited for its turn is signed as it
+goes out, after the middleware and the cache. `build_transport_stack` builds the layers bottom-up, one statement each.
 
 ## CallContext
 

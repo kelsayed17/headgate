@@ -9,11 +9,13 @@ origin: the client refuses it when it is built, ``httpx2.BasicAuth`` and ``httpx
 
 from __future__ import annotations
 
+import abc
 import annotationlib
 import asyncio
+import functools
 import inspect
 import sys
-from typing import TYPE_CHECKING, Any, ClassVar, cast, override
+from typing import TYPE_CHECKING, Any, ClassVar, cast, final, override
 
 import httpx2
 import pytest
@@ -34,7 +36,7 @@ from headgate.security import CredentialStamper
 from headgate.testing import FakeTransport, Respond
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Iterator
     from pathlib import Path
 
 
@@ -125,6 +127,263 @@ def test_an_auth_missing_a_member_cannot_be_built() -> None:
 
     with pytest.raises(TypeError, match="credential_identity"):
         cast("Any", Forgetful)()
+
+
+def _returns_the_request(_self: object, request: httpx2.Request) -> httpx2.Request:
+    """Stamp the request and return it, as a hook does, instead of yielding it."""
+    request.headers["X-Api-Key"] = "secret"
+    return request
+
+
+async def _never_yields(_self: object, request: httpx2.Request) -> None:
+    """Stamp the request, and forget to yield it."""
+    request.headers["X-Api-Key"] = "secret"
+
+
+def _sync_generator(_self: object, request: httpx2.Request) -> Iterator[httpx2.Request]:
+    """Yield the request from a sync generator, in the async flow's place."""
+    request.headers["X-Api-Key"] = "secret"
+    yield request
+
+
+def _passes_through[**P, R](flow: Callable[P, R]) -> Callable[P, R]:
+    """Wrap *flow* in a plain function returning what it returns, as a tracing decorator does: ``functools.wraps``."""
+
+    @functools.wraps(flow)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        return flow(*args, **kwargs)
+
+    return wrapper
+
+
+def _awaiting[**P, R](flow: Callable[P, R]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap *flow* in an ``async def`` that returns what it returns, as a decorator for coroutines does."""
+
+    @functools.wraps(flow)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        return flow(*args, **kwargs)
+
+    return wrapper
+
+
+def _iterating[**P, R](flow: Callable[P, R]) -> Callable[P, Iterator[R]]:
+    """Wrap *flow* in a sync generator that yields what it returns, named after it."""
+
+    @functools.wraps(flow)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> Iterator[R]:
+        yield flow(*args, **kwargs)
+
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    ("flow", "kind"),
+    [
+        (_never_yields, "coroutine function"),
+        (_sync_generator, "generator function"),
+        (_returns_the_request, "plain function"),
+        (_passes_through(_returns_the_request), "plain function"),
+        (_awaiting(_KeyAuth.async_auth_flow), "coroutine function"),
+        (_iterating(_KeyAuth.async_auth_flow), "generator function"),
+    ],
+    ids=[
+        "no-yield",
+        "sync-generator",
+        "plain",
+        "decorated-plain",
+        "coroutine-wrapping-an-async-generator",
+        "generator-wrapping-an-async-generator",
+    ],
+)
+def test_a_flow_that_is_not_an_async_generator_is_refused_when_defined(flow: object, kind: str) -> None:
+    """Refuse an ``async_auth_flow`` httpx2 cannot drive, showing the spelling to write (E4).
+
+    httpx2 drives the flow with ``__anext__`` and ``asend``, so each of these was accepted and failed at the first call,
+    with an ``AttributeError`` from inside the client.
+    """
+    refusal = (
+        rf"^_Wrong\.async_auth_flow is a {kind}: write async def async_auth_flow\(self, request\): \.\.\. yield "
+        r"request, an async generator"
+    )
+    with pytest.raises(TypeError, match=refusal):
+        type("_Wrong", (_KeyAuth,), {"async_auth_flow": flow})
+
+
+class _DecoratedKeyAuth(_KeyAuth):
+    """A key auth whose async flow is behind a plain decorator, which returns the async generator the flow makes."""
+
+    @override
+    @_passes_through
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["X-Api-Key"] = "decorated"
+        yield request
+
+
+async def test_a_flow_behind_a_plain_decorator_is_judged_by_what_it_wraps() -> None:
+    """Accept a flow a decorator wraps with ``functools.wraps``, and send what it stamps: it ran in 0.13.4 (R2)."""
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_DecoratedKeyAuth(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("x-api-key") for call in fake.calls] == ["decorated"]
+
+
+class _DecoratedMint(CachedTokenAuth):
+    """A token auth whose mint is behind a plain decorator, which returns the async generator the mint makes."""
+
+    @override
+    @_passes_through
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        yield Minted("decorated", 3600.0)
+
+
+async def test_a_mint_behind_a_plain_decorator_is_judged_by_what_it_wraps() -> None:
+    """Accept a mint a decorator wraps with ``functools.wraps``, and send its token, as a decorated flow is."""
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_DecoratedMint(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("authorization") for call in fake.calls] == ["Bearer decorated"]
+
+
+def _driven[**P, Y](
+    steps_of: Callable[P, Generator[Y, httpx2.Response]],
+) -> Callable[P, AsyncGenerator[Y, httpx2.Response]]:
+    """Adapt a sync generator function into an async generator function that drives it, named after it."""
+
+    @functools.wraps(steps_of)
+    async def driven(*args: P.args, **kwargs: P.kwargs) -> AsyncGenerator[Y, httpx2.Response]:
+        steps = steps_of(*args, **kwargs)
+        step = next(steps)
+        while True:
+            response = yield step
+            try:
+                step = steps.send(response)
+            except StopIteration:
+                return
+
+    return driven
+
+
+async def test_a_flow_whose_wrapper_is_an_async_generator_is_taken_whatever_it_wraps() -> None:
+    """Take a flow a decorator makes an async generator that drives a sync one, and send what it stamps.
+
+    The wrapper is judged as it is, before what it wraps. It ran in 0.13.4.
+    """
+
+    class _DrivenKeyAuth(_KeyAuth):
+        """A key auth written as a sync generator, which a decorator drives from an async generator."""
+
+        @override
+        @_driven
+        def async_auth_flow(self, request: httpx2.Request) -> Generator[httpx2.Request, httpx2.Response]:
+            request.headers["X-Api-Key"] = "driven"
+            yield request
+
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_DrivenKeyAuth(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("x-api-key") for call in fake.calls] == ["driven"]
+
+
+async def test_a_mint_whose_wrapper_is_an_async_generator_is_taken_whatever_it_wraps() -> None:
+    """Take a mint a decorator makes an async generator that drives a sync one, and send its token, as a flow is."""
+
+    class _DrivenMint(CachedTokenAuth):
+        """A token auth whose mint is a sync generator, which a decorator drives from an async generator."""
+
+        @override
+        @_driven
+        def mint(self, request: httpx2.Request) -> Generator[httpx2.Request | Minted[str], httpx2.Response]:
+            yield Minted("driven", 3600.0)
+
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_DrivenMint(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("authorization") for call in fake.calls] == ["Bearer driven"]
+
+
+def _wrapping_itself[F: Callable[..., object]](function: F) -> F:
+    """Name *function* the wrapper of itself: a loop of ``__wrapped__``, which ``inspect.unwrap`` refuses."""
+    functools.update_wrapper(function, function)
+    return function
+
+
+async def test_a_flow_that_names_itself_its_wrapper_is_judged_as_it_is() -> None:
+    """Take a flow whose ``__wrapped__`` is itself, an async generator: unwrapping it failed as a ``ValueError``."""
+
+    class _LoopedKeyAuth(_KeyAuth):
+        """A key auth whose flow names itself the function it wraps."""
+
+        @override
+        @_wrapping_itself
+        async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+            request.headers["X-Api-Key"] = "looped"
+            yield request
+
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_LoopedKeyAuth(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("x-api-key") for call in fake.calls] == ["looped"]
+
+
+class _FinalFlowKeyAuth(_KeyAuth):
+    """A key auth of your own that keeps its flow final, as headgate's ``SigningAuth`` does."""
+
+    @final
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["X-Api-Key"] = "final"
+        yield request
+
+
+def test_an_abstract_mark_a_wrapper_left_behind_passes_no_plain_flow() -> None:
+    """Refuse a plain wrapper of an abstract plain flow that left its mark behind: ``abc`` reads the wrapper's."""
+
+    @abc.abstractmethod
+    def flow(_self: object, request: httpx2.Request) -> httpx2.Request:
+        return request
+
+    def wrapper(self: object, request: httpx2.Request) -> httpx2.Request:
+        return flow(self, request)
+
+    functools.update_wrapper(wrapper, flow, updated=())
+    with pytest.raises(TypeError, match=r"^_Wrong\.async_auth_flow is a plain function: write async def"):
+        type("_Wrong", (_KeyAuth,), {"async_auth_flow": wrapper})
+
+
+def test_a_flow_below_a_final_flow_of_your_own_is_checked() -> None:
+    """Refuse a plain-function flow below your own ``@final`` one: only headgate's refuse it themselves (R5)."""
+    with pytest.raises(TypeError, match=r"^_Wrong\.async_auth_flow is a plain function: write async def"):
+        type("_Wrong", (_FinalFlowKeyAuth,), {"async_auth_flow": _returns_the_request})
+
+
+class _SyncFlowKeyAuth(headgate.Auth):
+    """A key auth written as httpx2's sync ``auth_flow``, which httpx2's own ``async_auth_flow`` runs."""
+
+    credential_headers: ClassVar = frozenset({"x-api-key"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"secret"
+
+    @override
+    def auth_flow(self, request: httpx2.Request) -> Generator[httpx2.Request, httpx2.Response]:
+        request.headers["X-Api-Key"] = "secret"
+        yield request
+
+
+async def test_a_sync_flow_in_an_auth_that_writes_no_async_flow_runs() -> None:
+    """Accept an ``auth_flow`` of an auth that writes no ``async_auth_flow``, and send what it stamps."""
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_SyncFlowKeyAuth(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("x-api-key") for call in fake.calls] == ["secret"]
 
 
 @pytest.mark.parametrize("auth_class", [StaticHeaderAuth, BearerAuth, QueryParamAuth, SigningAuth, CachedTokenAuth])

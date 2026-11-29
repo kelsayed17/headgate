@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
+import re
 import socket
 from typing import TYPE_CHECKING, Any, Final, cast, override
 
@@ -23,6 +25,7 @@ from headgate import (
     BreakerPolicy,
     CallPolicy,
     Client,
+    ClientTimeoutError,
     HttpOptions,
     Next,
     Rate,
@@ -42,10 +45,10 @@ from tests.security._web import BASE, Web
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 
     from headgate import Middleware
-    from headgate.security import AddressCheck
+    from headgate.security import AddressCheck, Resolver
 
 #: An address standing in for any public one; the custom-transport tests never connect to it.
 _PUBLIC: Final = "93.184.216.34"
@@ -318,6 +321,183 @@ def test_the_default_check_is_a_value() -> None:
     assert SecurityOptions(check=forbidden_reason).check is forbidden_reason
     with pytest.raises(TypeError, match=r"^check= takes an address check, not None: leave it out for forbidden_reason"):
         SecurityOptions(block_private_hosts=True, check=cast("Any", None))
+
+
+def _sync_names(host: str, port: int) -> Sequence[str]:
+    """Answer every name with a public address, as a resolver written without ``async`` would."""
+    del host, port
+    return [_PUBLIC]
+
+
+class _SyncNames:
+    """A resolver object whose ``__call__`` is not async."""
+
+    def __call__(self, host: str, port: int) -> Sequence[str]:
+        """Answer every name with a public address, at once."""
+        del host, port
+        return [_PUBLIC]
+
+
+def _names_later(host: str, port: int) -> Awaitable[Sequence[str]]:
+    """Return the coroutine an async resolver's lookup makes, from a function that is not async."""
+    return _Names(api_example=_PUBLIC)(host, port)
+
+
+def _logged[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Wrap *function* in a plain one, as a logging decorator does with ``functools.wraps``, naming what it wraps."""
+
+    @functools.wraps(function)
+    def logged(*args: P.args, **kwargs: P.kwargs) -> R:
+        return function(*args, **kwargs)
+
+    return logged
+
+
+@pytest.mark.parametrize(
+    ("resolver", "name"),
+    [
+        (_sync_names, "_sync_names"),
+        (_SyncNames(), "_SyncNames"),
+        (_names_later, "_names_later"),
+        (_logged(_sync_names), "_sync_names"),
+    ],
+    ids=["function", "callable-object", "function-returning-a-coroutine", "decorated-sync-function"],
+)
+def test_a_resolver_that_is_not_async_is_refused_where_it_is_given(resolver: object, name: str) -> None:
+    """Refuse a sync resolver when ``SecurityOptions`` is built, naming it: it failed at the first lookup, awaited."""
+    message = (
+        r"^resolver= takes an async function of a host and a port, such as async def resolve\(host, port\) "
+        rf"\(got {re.escape(name)}, which is not async\): the guard awaits the addresses it returns$"
+    )
+    with pytest.raises(TypeError, match=message):
+        SecurityOptions(block_private_hosts=True, resolver=cast("Any", resolver))
+
+
+async def _resolve_in(table: Mapping[str, str], host: str, port: int) -> Sequence[str]:
+    """Answer *host* from *table*: a resolver once *table* is bound, as ``functools.partial`` binds it."""
+    del port
+    return (table[host],)
+
+
+@_logged
+async def _decorated(host: str, port: int) -> Sequence[str]:
+    """Answer every name with a private address, behind a plain decorator, whose wrapper makes its coroutine."""
+    del host, port
+    return ("10.0.0.1",)
+
+
+def _in_a_thread[**P, R](function: Callable[P, R]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap a blocking *function* in an async one that runs it in a thread, naming it with ``functools.wraps``."""
+
+    @functools.wraps(function)
+    async def in_a_thread(*args: P.args, **kwargs: P.kwargs) -> R:
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+    return in_a_thread
+
+
+def _blocking_private_names(host: str, port: int) -> Sequence[str]:
+    """Answer every name with a private address, blocking, as a lookup written without ``async`` does."""
+    del host, port
+    return ("10.0.0.1",)
+
+
+@pytest.mark.parametrize(
+    "resolver",
+    [
+        _Names(api_example="10.0.0.1"),
+        functools.partial(_resolve_in, {"api.example": "10.0.0.1"}),
+        functools.partial(_Names(api_example="10.0.0.1")),
+        _decorated,
+        _in_a_thread(_blocking_private_names),
+        _logged(_in_a_thread(_blocking_private_names)),
+    ],
+    ids=[
+        "async-callable-object",
+        "partial-of-an-async-function",
+        "partial-of-an-async-callable-object",
+        "decorated-async-function",
+        "async-wrapper-of-a-sync-function",
+        "decorated-async-wrapper-of-a-sync-function",
+    ],
+)
+async def test_an_async_resolver_of_any_shape_is_taken_and_awaited(resolver: Resolver) -> None:
+    """Take every shape that makes a coroutine, and await each.
+
+    An object whose ``__call__`` is async, a ``functools.partial`` of one or of an async function, an async function
+    behind a plain decorator, whose ``functools.wraps`` wrapper names it, and an async wrapper of a blocking lookup,
+    which is judged as it is, before what it wraps. Each was taken in 0.13.4.
+    """
+    security = SecurityOptions(block_private_hosts=True, resolver=resolver)
+    fake = FakeTransport().reply("GET", "/x")
+    async with Client(base_url=BASE, http=HttpOptions(transport=fake, security=security)) as client:
+        with pytest.raises(ForbiddenDestinationError, match=r"resolves to 10\.0\.0\.1, which is a private address"):
+            await client.get("x", expect=RESPONSE)
+    assert fake.calls == ()
+
+
+#: A documentation address (TEST-NET-3), which the guard judges and nothing connects to.
+_UNREACHED: Final = "https://203.0.113.9"
+
+#: Each transport the guard judges a hop over: the default one, which pins its connections, a custom one, and curl.
+_EACH_TRANSPORT: Final = pytest.mark.parametrize(
+    "transport",
+    [lambda: None, lambda: FakeTransport().reply("GET", "/x"), lambda: AsyncCurlTransport(impersonate="chrome")],
+    ids=["pinned", "custom", "curl"],
+)
+
+
+def _judging(check: AddressCheck, transport: httpx2.AsyncBaseTransport | None) -> Client:
+    """Build a client on :data:`_UNREACHED`, over *transport*, whose guard judges with *check* and sends once."""
+    return Client(
+        base_url=_UNREACHED,
+        policy=CallPolicy(rate=Rate.per_second(1000), retry=None),
+        http=HttpOptions(transport=transport, security=SecurityOptions(block_private_hosts=True, check=check)),
+    )
+
+
+@_EACH_TRANSPORT
+@pytest.mark.parametrize("verdict", [False, True])
+async def test_a_check_returning_neither_a_reason_nor_none_fails_the_call_naming_it(
+    transport: Callable[[], httpx2.AsyncBaseTransport | None], *, verdict: bool
+) -> None:
+    """Raise ``TypeError`` naming ``check=`` for a ``bool``: its ``False``, meant to admit, refused every address."""
+    message = (
+        r"^SecurityOptions\(check=\.\.\.\) must return why it refuses an address, a str, or None to admit it "
+        r"\(got bool\)$"
+    )
+    async with _judging(cast("Any", lambda _address: verdict), transport()) as client:
+        with pytest.raises(TypeError, match=message):
+            await client.get("x", expect=RESPONSE)
+
+
+@_EACH_TRANSPORT
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (FileNotFoundError("no policy file"), TransportError),
+        (TimeoutError("the policy service hung"), ClientTimeoutError),
+    ],
+    ids=["oserror", "timeout"],
+)
+async def test_what_a_check_raises_is_its_own_never_a_failed_lookup(
+    transport: Callable[[], httpx2.AsyncBaseTransport | None], error: OSError, kind: type[TransportError]
+) -> None:
+    """Raise a check's ``OSError`` as its own, not as a lookup of the host (an IP literal, which nothing looks up).
+
+    It read ``could not resolve 203.0.113.9: no policy file``, and a ``TimeoutError`` ``resolving 203.0.113.9 timed
+    out``, its own message dropped. Like every ``OSError`` raised below the client, it is a network failure.
+    """
+
+    def check(_address: str) -> str | None:
+        raise error
+
+    async with _judging(check, transport()) as client:
+        with pytest.raises(kind) as caught:
+            await client.get("x", expect=RESPONSE)
+
+    assert caught.value.__cause__ is error
+    assert str(caught.value) == f"[203.0.113.9] GET x: {error}"
 
 
 def test_the_guard_is_configured_only_through_security_options() -> None:

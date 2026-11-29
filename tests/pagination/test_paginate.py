@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import itertools
 import re
 from dataclasses import dataclass, field
@@ -1478,12 +1479,18 @@ _WRONG_RETURNS: Final[list[tuple[Pager[Any, Page, Any], dict[str, object] | None
     (
         Cursor(reader(Page), items=items_of, next=_returning(5), param="after"),
         None,
-        r"^next= returns the next page's cursor, a str, or None \(got int\)$",
+        (
+            r"^next= returns the next page's cursor as a str, such as str\(cursor\) for a numeric one, or None for "
+            r"the last page \(got int\)$"
+        ),
     ),
     (
         BodyCursor(reader(Page), items=items_of, next=_returning(5), put=_with_cursor),
         {"q": "x"},
-        r"^next= returns the next page's cursor, a str, or None \(got int\)$",
+        (
+            r"^next= returns the next page's cursor as a str, such as str\(cursor\) for a numeric one, or None for "
+            r"the last page \(got int\)$"
+        ),
     ),
     (
         NextUrl(reader(Page), items=items_of, next=_returning(5)),
@@ -1553,6 +1560,149 @@ async def test_a_strategy_subclasss_own_page_items_is_named_for_what_it_returns(
         TypeError, match=r"^NoItems\.page_items\(\) returns the items on a page, an iterable \(got NoneType\)$"
     ):
         await walk.collect()
+
+
+def _unchanged(request: PageRequest) -> PageRequest:
+    """Return *request* as it is: a ``first`` that adds nothing to the caller's request."""
+    return request
+
+
+def _no_next_page(*args: object) -> None:
+    """Return ``None``, whatever it is handed: a ``next_page`` that ends the walk at its first page."""
+    del args
+
+
+@dataclass(frozen=True)
+class _OwnHooks:
+    """A pager of its own, by its shape, whose hooks are the functions it is given: one page of a page's items."""
+
+    read: ClassVar[Reader[Page]] = reader(Page)
+    first: Callable[..., Any] = _unchanged
+    page_items: Callable[..., Any] = items_of
+    next_page: Callable[..., Any] = _no_next_page
+
+
+def test_a_pagers_own_first_returning_no_request_is_refused_where_the_walk_is_built() -> None:
+    """Name a pager's own ``first`` when it returns no ``PageRequest`` (a forgotten ``return``), from ``paginate``."""
+    api = _Api(_one_page)
+
+    with pytest.raises(
+        TypeError,
+        match=r"^_OwnHooks\.first\(\) returns the first page's request, a PageRequest, such as the one it was given "
+        r"\(got NoneType\)$",
+    ):
+        api.client().paginate("items", pager=cast("Any", _OwnHooks(first=_returning(None))))
+    assert not api.sent
+
+
+@pytest.mark.parametrize(
+    ("hooks", "message"),
+    [
+        (
+            {"next_page": _returning(httpx2.URL(f"{_BASE}/items?page=2"))},
+            (
+                r"^_OwnHooks\.next_page\(\) returns the next page's request, a PageRequest, such as "
+                r"PageRequest\(url\), or None after the last page \(got URL\)$"
+            ),
+        ),
+        (
+            {"page_items": lambda page: {"data": page.data}},
+            (
+                r"^_OwnHooks\.page_items\(\) returns the items on a page, an iterable, not a mapping, whose keys "
+                r"would be walked as items \(got dict\): return the list inside it, or its \.values\(\)$"
+            ),
+        ),
+    ],
+    ids=["next-page-url", "page-items-mapping"],
+)
+async def test_a_pagers_own_hook_returning_the_wrong_kind_is_refused_naming_it(
+    hooks: dict[str, Callable[..., Any]], message: str
+) -> None:
+    """Name a pager's own ``next_page`` or ``page_items`` when it returns the wrong kind, where the walk takes it."""
+    api = _Api(_one_page)
+    paginated = api.client().paginate("items", pager=cast("Any", _OwnHooks(**hooks)))
+
+    with pytest.raises(TypeError, match=message):
+        await paginated.collect()
+    assert len(api.sent) == 1, "no page past the one whose hook returned the wrong kind is fetched"
+
+
+async def test_a_pagers_own_page_items_may_return_a_tuple() -> None:
+    """Walk the items a pager's own ``page_items`` returns as a tuple: any iterable but a mapping is taken."""
+    pager = _OwnHooks(page_items=lambda page: tuple(page.data))
+
+    assert [item.id async for item in _Api(_one_page).client().paginate("items", pager=cast("Any", pager))] == [1, 2]
+
+
+async def _later(*args: object) -> None:
+    """Return nothing, as a coroutine: an ``async def`` hook's, which the walk never awaits."""
+    del args
+
+
+#: What a pager's hook that is an ``async def`` is told, after its name.
+_ASYNC_HOOK: Final = (
+    r" is async \(it returned a coroutine\): a pager's hooks are synchronous functions, which the walk calls without "
+    r"awaiting, so write def, not async def$"
+)
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("hook", ["first", "page_items", "next_page"])
+async def test_a_pagers_own_async_hook_is_refused_as_async_and_its_coroutine_closed(hook: str) -> None:
+    """Say a pager's own ``async def`` hook is async, and close its coroutine unrun, so Python warns of nothing."""
+    api = _Api(_one_page)
+
+    with pytest.raises(TypeError, match=rf"^_OwnHooks\.{hook}\(\){_ASYNC_HOOK}"):
+        await api.client().paginate("items", pager=cast("Any", _OwnHooks(**{hook: _later}))).collect()
+    gc.collect()
+
+
+async def _items_later(*args: object) -> AsyncIterator[object]:
+    """Yield nothing, as an async generator: an ``async def`` hook's that yields, which the walk never iterates."""
+    del args
+    return
+    yield
+
+
+@pytest.mark.filterwarnings("error")
+async def test_a_pagers_own_async_generator_hook_is_refused_as_async() -> None:
+    """Say a pager's own ``page_items`` that is an async generator function is async, as an ``async def`` one is."""
+    api = _Api(_one_page)
+    refusal = (
+        r"^_OwnHooks\.page_items\(\) is async \(it returned an async generator\): a pager's hooks are synchronous "
+        r"functions, which the walk calls without awaiting, so write def, not async def$"
+    )
+
+    with pytest.raises(TypeError, match=refusal):
+        await api.client().paginate("items", pager=cast("Any", _OwnHooks(page_items=_items_later))).collect()
+    gc.collect()
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    ("pager", "payload", "hook"),
+    [
+        (PageNumber(reader(Page), items=items_of, more=cast("Any", _later)), None, "more="),
+        (BodyCursor(reader(Page), items=items_of, next=cursor_of, put=_later), {"q": "x"}, "put="),
+        (BodyOffset(reader(Page), items=items_of, page_size=2, offset=_returning(0), put=_later), {"q": "x"}, "put="),
+        (Cursor(reader(Page), items=items_of, next=cast("Any", _later), param="after"), None, "next="),
+    ],
+    ids=["more", "body-cursor-put", "body-offset-put", "next"],
+)
+async def test_a_strategys_async_hook_is_refused_as_async_at_the_page_it_read(
+    pager: Pager[Any, Page, Any], payload: dict[str, object] | None, hook: str
+) -> None:
+    """Refuse an ``async def`` hook at the first page, closing its coroutine, so no page past it is fetched.
+
+    ``more=``'s coroutine is truthy, so the walk went on past the last page, and ``put=``'s became the next page's
+    body, refused as a ``payload=`` that is not builtins.
+    """
+    api = _Api(_one_page)
+
+    with pytest.raises(TypeError, match=rf"^{re.escape(hook)}{_ASYNC_HOOK}"):
+        await api.client().paginate("items", payload=payload, pager=pager).collect()
+    gc.collect()
+    assert len(api.sent) == 1, "no page past the first is fetched"
 
 
 def test_a_body_offset_whose_offset_returns_no_int_is_refused_naming_it() -> None:

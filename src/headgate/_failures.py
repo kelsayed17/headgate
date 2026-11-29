@@ -37,7 +37,8 @@ from headgate._errors import (
 )
 from headgate._url import redact_secrets, sanitize_url
 from headgate.errors import DecodeError, ErrorDetails, Problem, ResponseParseError
-from headgate.retry._policy import UNRETRYABLE_ERRORS
+from headgate.retry._classify import _should_retry
+from headgate.retry._policy import UNRETRYABLE_ERRORS, RetryPolicy
 
 if TYPE_CHECKING:
     from headgate._core import Clock
@@ -89,6 +90,10 @@ _MISREAD_RESPONSE_ERRORS: tuple[type[Exception], ...] = (httpx2.StreamError, htt
 
 #: The statuses that name our own credential as the failure.
 _AUTH_STATUSES = frozenset({httpx2.codes.UNAUTHORIZED, httpx2.codes.FORBIDDEN})
+
+#: What a token endpoint's status is judged by, as no retry layer of the call judged it: the default retry policy,
+#: whose ``statuses`` and reading of ``x-should-retry`` no client's own policy changes.
+_MINT_JUDGE: Final = RetryPolicy()
 
 #: What a reader or a token mint raises for a body that is not the shape it expected: a codec's ``DecodeError``, and
 #: what hand-written code over ``response.json()`` raises (``JSONDecodeError`` is a ``ValueError``; a missing key, an
@@ -179,8 +184,9 @@ class CallSite:
         ``retryable`` is the retry policy's verdict on what failed: *failure* if given, else *resp*, else the call's
         last attempt. So it is ``True`` exactly when the active :class:`~headgate.RetryPolicy` would re-send after this
         outcome: a status in its ``statuses`` or a network failure, and only when sending the request again is safe for
-        its method. The *retryable* argument is the fallback for a call no retry layer judged (a token mint on a client
-        of its own).
+        its method, unless the server's ``x-should-retry`` on an error status, which the policy follows by default
+        (``respect_should_retry``), says otherwise: ``false`` makes it ``False``, ``true`` makes it ``True``. The
+        *retryable* argument is the fallback for a call no retry layer judged (a token mint on a client of its own).
         """
         if self.retry is not None:
             result = failure if failure is not None else resp
@@ -437,7 +443,7 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
     return kind(message, status_code=code, body=_summary(resp, problem), problem=problem, **details)
 
 
-def mint_error(exc: Exception, *, source: str) -> Exception:
+def mint_error(exc: Exception, *, source: str, reading: httpx2.Request | None = None) -> Exception:
     """Map a failure raised while a :class:`~headgate.CachedTokenAuth` minted its token onto the ``ClientError`` tree.
 
     The mint usually runs on a client of its own, so its failure names the token endpoint, never the API URL of the
@@ -446,11 +452,16 @@ def mint_error(exc: Exception, *, source: str) -> Exception:
 
     * a ``ClientError`` is returned as it is;
     * ``httpx2.HTTPStatusError`` (a mint's ``raise_for_status()``) becomes the status ladder's error for the token
-      endpoint: ``AuthError`` for 401/403, ``UpstreamStatusError`` otherwise;
+      endpoint: ``AuthError`` for 401/403, ``UpstreamStatusError`` otherwise. Nothing of the call was sent, or the
+      server refused it with the 401 the flow mints again after, so it is retryable when the default retry policy
+      would re-send the status: as the endpoint's ``x-should-retry`` on it says, read as the policy reads it, else for
+      one of its ``statuses`` (:data:`~headgate.retry._policy.RETRY_STATUSES`). Its ``retry_after`` is a 429's or a
+      503's ``retry-after-ms`` or ``Retry-After``;
     * any other ``httpx2.HTTPError`` or an ``OSError`` becomes ``TransportError`` / ``ClientTimeoutError``;
     * one of :data:`SHAPE_ERRORS` (an unreadable token response), or an ``httpx2.StreamError`` or
       ``httpx2.CookieConflict`` (a response handled out of order, a cookie name two cookies share), becomes
-      ``ResponseParseError``; a ``RecursionError`` is described as ``nested too deeply``.
+      ``ResponseParseError``, naming *reading*, the request whose response the mint was reading, when there is one,
+      and the key a ``KeyError`` says is missing; a ``RecursionError`` is described as ``nested too deeply``.
 
     Anything else is returned as it is, for the caller to re-raise: it is a bug in the mint, not a failure to report.
     """
@@ -464,6 +475,7 @@ def mint_error(exc: Exception, *, source: str) -> Exception:
             body = body_snippet(resp)
         except httpx2.ResponseNotRead:  # a mint that checked the status of a streamed response before reading it
             body = None
+        should = _should_retry(resp, _MINT_JUDGE)
         return kind(
             f"token mint failed for {method} {log_url}",
             status_code=resp.status_code,
@@ -471,15 +483,28 @@ def mint_error(exc: Exception, *, source: str) -> Exception:
             source=source,
             method=method,
             url=log_url,
+            retryable=resp.status_code in _MINT_JUDGE.statuses if should is None else should,
+            retry_after=retry_after_of(resp),
         )
     if isinstance(exc, httpx2.HTTPError | OSError):
         method, log_url = _request_line(exc)
         return transport_error(exc, CallSite(source, method, f"{log_url} (token mint)"))
     if isinstance(exc, SHAPE_ERRORS + _MISREAD_RESPONSE_ERRORS) and not is_reader_misuse(exc):
-        too_deep = isinstance(exc, RecursionError)
-        detail = NESTED_TOO_DEEPLY if too_deep else shorten(redact_secrets(str(exc))) or type(exc).__name__
-        return ResponseParseError(f"unreadable token response: {detail}", source=source)
+        return _unreadable_token_response(exc, source, reading)
     return exc
+
+
+def _unreadable_token_response(exc: Exception, source: str, reading: httpx2.Request | None) -> ResponseParseError:
+    """Return the ``ResponseParseError`` for a token response a mint could not read, naming *reading* if it has one."""
+    too_deep = isinstance(exc, RecursionError)
+    detail = NESTED_TOO_DEEPLY if too_deep else shorten(redact_secrets(str(exc))) or type(exc).__name__
+    if isinstance(exc, KeyError) and exc.args:
+        detail = f"missing key {detail}"
+    if reading is None:
+        return ResponseParseError(f"unreadable token response: {detail}", source=source)
+    method, log_url = reading.method, loggable_url(str(reading.url))
+    message = f"unreadable token response for {method} {log_url}: {detail}"
+    return ResponseParseError(message, source=source, method=method, url=log_url)
 
 
 def _request_line(exc: httpx2.HTTPError | OSError) -> tuple[str, str]:

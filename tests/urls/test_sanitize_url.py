@@ -66,6 +66,26 @@ def test_credentials_outside_known_query_names_are_redacted(url: str, expected: 
     assert sanitize_url(url) == expected
 
 
+@pytest.mark.parametrize("name", ["assertion", "subject_token", "actor_token", "device_code", "code_verifier"])
+def test_an_oauth_grants_own_credential_is_redacted(name: str) -> None:
+    """Redact what an OAuth grant sends the token endpoint as its credential, as a token mint's hop may carry it.
+
+    The JWT bearer grant's ``assertion`` (RFC 7523), token exchange's ``subject_token`` and ``actor_token`` (RFC 8693),
+    the device grant's ``device_code`` (RFC 8628) and PKCE's ``code_verifier`` (RFC 7636).
+    """
+    url = f"https://login.example.test/token?{name}=s3cr3t&scope=read"
+
+    assert sanitize_url(url) == f"https://login.example.test/token?{name}=***&scope=read"
+
+
+def test_a_parameter_named_code_is_kept() -> None:
+    """Keep ``code``, though an authorization code rides under it: the name is far too common to redact everywhere.
+
+    A country code, a currency or an error code is no credential, and every URL headgate shows would lose it.
+    """
+    assert sanitize_url("https://api.example.test/rates?code=GBP") == "https://api.example.test/rates?code=GBP"
+
+
 @pytest.mark.parametrize(
     "url",
     [

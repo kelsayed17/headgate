@@ -146,6 +146,25 @@ def test_a_bearer_token_is_text() -> None:
         BearerAuth(cast("Any", b"abc"))
 
 
+@pytest.mark.parametrize(
+    ("build", "option", "name"),
+    [
+        (lambda: StaticHeaderAuth({"x-api-key": ""}), "StaticHeaderAuth(headers=)", "x-api-key"),
+        (lambda: StaticHeaderAuth({"X-Id": "id-1", "X-Key": " \t"}), "StaticHeaderAuth(headers=)", "X-Key"),
+        (lambda: QueryParamAuth({"api_key": ""}), "QueryParamAuth(params=)", "api_key"),
+        (lambda: QueryParamAuth({"api_key": "   "}), "QueryParamAuth(params=)", "api_key"),
+    ],
+    ids=["header-empty", "header-blank", "param-empty", "param-blank"],
+)
+def test_a_static_auths_value_is_not_empty(build: Callable[[], object], option: str, name: str) -> None:
+    """Refuse an empty or blank value, the unset environment variable, naming its header or parameter."""
+    with pytest.raises(ValueError, match=r"is not empty or blank") as raised:
+        build()
+
+    expected = f"{option} takes a value for {name!r} that is not empty or blank: is the variable holding it set?"
+    assert str(raised.value) == expected
+
+
 @pytest.mark.parametrize("auth", [StaticHeaderAuth, QueryParamAuth], ids=["headers", "params"])
 def test_a_static_auth_stamps_something(auth: type[StaticHeaderAuth | QueryParamAuth]) -> None:
     """Refuse an empty mapping, which stamps nothing: a client with no key passes ``auth=None``."""

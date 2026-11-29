@@ -13,15 +13,17 @@ test replaces the timing of everything it builds with :func:`timing_override` in
 """
 
 import asyncio
+import functools
+import inspect
 import random
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Protocol, cast, final
+from typing import Final, Protocol, cast, final
 
-from headgate._core._kinds import check_callable, check_kind, sealed
+from headgate._core._kinds import callable_name, check_callable, check_kind, sealed
 
 __all__ = [
     "SYSTEM_TIMING",
@@ -31,6 +33,7 @@ __all__ = [
     "Timing",
     "asyncio_sleep",
     "current_timing",
+    "is_async",
     "keep_deadline",
     "system_random",
     "timing_override",
@@ -76,6 +79,54 @@ async def asyncio_sleep(seconds: float, /) -> None:
 system_random: RandomSource = random.SystemRandom().random
 
 
+#: How many layers of a callable :func:`layers_of` walks: a stack of decorators is a handful deep, and an object that
+#: answers every attribute with another (``unittest.mock.call``) has no end.
+_MOST_LAYERS: Final = 64
+
+
+def layers_of(function: Callable[..., object], *, unwrap: bool = True) -> Iterator[Callable[..., object]]:
+    """Yield *function*, then each callable it calls as it is, one at a time, outermost first.
+
+    That is a ``functools.partial``'s function and, with *unwrap*, the function a wrapper that ``functools.wraps`` names
+    after it wraps (``__wrapped__``), but not a class's, since calling a class builds an instance. The walk ends at a
+    layer it met before, and after :data:`_MOST_LAYERS`.
+    """
+    held: dict[int, object] = {}  # each layer met, so that no id is reused while the walk runs
+    layer: object = function
+    while callable(layer) and id(layer) not in held and len(held) < _MOST_LAYERS:
+        held[id(layer)] = layer
+        yield layer
+        if isinstance(layer, functools.partial):
+            layer = layer.func
+        elif unwrap and not isinstance(layer, type):
+            layer = getattr(layer, "__wrapped__", None)
+        else:
+            return
+
+
+def is_async(function: Callable[..., object], *, unwrap: bool) -> bool:
+    """Return whether calling *function* makes a coroutine, which only awaiting runs: whether it, or what it calls, is.
+
+    Each layer (:func:`layers_of`) is judged as it is, before what it wraps: a coroutine function, a method of one, or
+    an object whose class's ``__call__`` is one, which is what Python calls, is async, whatever it wraps (an async
+    wrapper that runs a blocking function in a thread, say); a generator function of either kind is not, whatever it
+    wraps. Only a layer that is neither is judged by the next: a ``functools.partial``'s function, which it calls as it
+    is, and with *unwrap* the function a plain wrapper calls, so a sleep or a resolver behind a logging decorator is the
+    async function it decorates. Without, a plain wrapper is not async, since it may hand the coroutine to a task. A
+    class is not, since calling it builds an instance, whatever its own ``__call__``.
+    """
+    for layer in layers_of(function, unwrap=unwrap):
+        if inspect.iscoroutinefunction(layer):
+            return True
+        if inspect.isgeneratorfunction(layer) or inspect.isasyncgenfunction(layer):
+            return False
+        if not inspect.isroutine(layer) and any(
+            inspect.iscoroutinefunction(call) for call in layers_of(type(layer).__call__, unwrap=unwrap)
+        ):
+            return True
+    return False
+
+
 @final
 @sealed("build a Timing of the clock, sleep, wall_clock and random you need")
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -83,11 +134,13 @@ class Timing:
     """The clocks, the sleep and the random source a client, a token auth, a budget or a registry runs on.
 
     * ``clock``: monotonic seconds, which every duration is measured on: deadlines, pacing, cooldowns, token lifetimes.
-    * ``sleep``: how a wait is waited.
+    * ``sleep``: how a wait is waited: an async function, or an object whose ``__call__`` is one, as it is, in a
+      ``functools.partial``, or behind a plain decorator whose ``functools.wraps`` wrapper names it.
     * ``wall_clock``: Unix seconds, which a ``Retry-After`` date and a ``RateLimit`` epoch are read against.
     * ``random``: the draw a backoff's jitter is made from.
 
-    :raises TypeError: for a field that cannot be called.
+    :raises TypeError: for a field that cannot be called, and a sleep that is not async, such as ``time.sleep``, which
+        would block the event loop at the first wait and then fail, its result awaited.
     """
 
     clock: Clock = field(default=time.monotonic)
@@ -96,9 +149,17 @@ class Timing:
     random: RandomSource = field(default=system_random)
 
     def __post_init__(self) -> None:
-        """Refuse a clock, a sleep or a random source that cannot be called."""
+        """Refuse a clock, a sleep or a random source that cannot be called, and a sleep that is not async."""
         check_callable("clock", self.clock, "a function returning monotonic seconds, such as time.monotonic")
-        check_callable("sleep", self.sleep, "an async function of seconds, such as asyncio.sleep")
+        sleep_wanted = "an async function of seconds, such as asyncio.sleep"
+        check_callable("sleep", self.sleep, sleep_wanted)
+        if not is_async(self.sleep, unwrap=True):
+            name = callable_name(self.sleep)
+            msg = (
+                f"sleep= takes {sleep_wanted} (got {name}, which is not async): a sync sleep would block the event "
+                "loop at every wait"
+            )
+            raise TypeError(msg)
         check_callable("wall_clock", self.wall_clock, "a function returning Unix seconds, such as time.time")
         check_callable("random", self.random, "a function returning a draw in [0, 1), such as random.random")
 

@@ -374,7 +374,7 @@ class OrdersClient:
 | `retry` | `RetryPolicy()`: 3 attempts |
 | `deadline` | `60.0` seconds per call |
 | `breaker` | `BreakerPolicy()`: 5 failures, 60 s |
-| `timeout` | `Timeouts()`: connect 10 s, read 30 s, write 10 s, pool 15 s |
+| `timeout` | `Timeouts()`: every phase `None`, which the client fills from `Timeouts.DEFAULT`: connect 10 s, read 30 s, write 10 s, pool 15 s |
 | `cache` | none |
 | `idempotency` | none |
 | `routes` | none: `Route(fragment, retry=, timeout=, deadline=, rate=, cache=)` per path, first match wins |

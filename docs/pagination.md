@@ -110,10 +110,13 @@ Each hook is checked twice: that it can be called, when the pager is built (a cl
 as `Reader` refuses one), and what it returns, where the walk takes it. An `items` that returns no sequence (a
 generator included: the strategy counts the items and tests for none; a set or a dict's view is taken), or returns
 text or a mapping, whose characters or keys the walk would yield as items, a pager's own `page_items` that returns no
-iterable, a `total` that returns neither an `int` nor `None`, a `next` that returns neither a `str` (or, for
-`NextUrl`, an `httpx2.URL`) nor `None`, an `offset` that returns no `int`, and a `write` that returns no
+iterable, or a mapping, a `total` that returns neither an `int` nor `None`, a `next` that returns neither a `str` (or,
+for `NextUrl`, an `httpx2.URL`) nor `None`, an `offset` that returns no `int`, and a `write` that returns no
 `EncodedBody` raise `TypeError` naming the hook, as a reader's `refuse=` does, rather than fail inside the walk or
-send what the hook returned.
+send what the hook returned. A `next` that reads a numeric cursor returns its text, `str(cursor)`. Every hook is a
+synchronous function, which the walk calls without awaiting: one that returns a coroutine, an `async def`, raises
+`TypeError` saying it is async, a `more` (whose coroutine, being truthy, would walk on past the last page) and a `put`
+included, and the coroutine is closed unrun, so Python does not warn that it was never awaited.
 
 With `size_param=`, `Offset` sends the page size too, under whatever name the endpoint uses (`limit`, `per_page`,
 SODA's `$limit`): your own size there, an int of at least 1 or a string of digits, when your `params=` give one, and
@@ -373,3 +376,9 @@ class NextFilings:
         filters = {name: value for name, value in (request.params or {}).items() if name != "cursor"}
         return PageRequest(httpx2.URL(page.next), filters)
 ```
+
+What a pager's own hooks return is checked where the walk takes it, as a strategy's are, each a `TypeError` naming the
+class and the method: a `first` that returns no `PageRequest` (a forgotten `return`) raises from `paginate`, and a
+`next_page` that returns neither a `PageRequest` nor `None`, such as a bare `httpx2.URL`, raises from the iteration, as
+a `page_items` that returns no iterable, or a mapping, does. An `async def` hook raises saying it is async, as a
+strategy's does.

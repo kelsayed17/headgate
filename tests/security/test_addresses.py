@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import ipaddress
-from typing import TYPE_CHECKING
+import socket
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
@@ -16,6 +17,8 @@ from headgate.security._addresses import AddressGuard, resolve_with_loop
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from headgate.security import AddressCheck, Resolver
 
 
 @pytest.mark.parametrize(
@@ -99,41 +102,81 @@ class _Answer:
 
 
 class TestAddressGuard:
-    """``AddressGuard.vet``: every address a host resolves to must pass."""
+    """``AddressGuard``: its lookup answers a host's addresses, and every one must pass its judgment."""
 
     async def test_a_public_name_returns_its_addresses_in_order(self) -> None:
         """Return the resolver's addresses, in its order, when all are allowed."""
         resolver = _Answer("8.8.8.8", "2606:4700::1111")
+        guard = AddressGuard(resolver)
 
-        assert await AddressGuard(resolver).vet("api.example", 443) == ("8.8.8.8", "2606:4700::1111")
+        assert guard.judge("api.example", await guard.lookup("api.example", 443)) == ("8.8.8.8", "2606:4700::1111")
         assert resolver.lookups == [("api.example", 443)]
 
     @pytest.mark.parametrize("literal", ["127.0.0.1", "::1"])
     async def test_an_ip_literal_is_checked_without_a_lookup(self, literal: str) -> None:
         """Judge an IP literal as it is, never asking the resolver."""
         resolver = _Answer("8.8.8.8")
+        guard = AddressGuard(resolver)
 
+        assert await guard.lookup(literal, 80) == (literal,)
         with pytest.raises(ForbiddenDestinationError, match=f"refused to connect to {literal}: it is a loopback"):
-            await AddressGuard(resolver).vet(literal, 80)
+            guard.judge(literal, (literal,))
         assert resolver.lookups == []
 
-    async def test_one_forbidden_address_refuses_the_name(self) -> None:
+    def test_one_forbidden_address_refuses_the_name(self) -> None:
         """Refuse a name with any forbidden address among its answers, naming it and the reason."""
-        guard = AddressGuard(_Answer("8.8.8.8", "169.254.169.254"))
+        guard = AddressGuard(_Answer())
 
         with pytest.raises(ForbiddenDestinationError, match=r"resolves to 169\.254\.169\.254, which is a link-local"):
-            await guard.vet("metadata.example", 80)
+            guard.judge("metadata.example", ("8.8.8.8", "169.254.169.254"))
 
     async def test_an_empty_answer_is_a_lookup_failure(self) -> None:
         """Raise ``OSError`` for a name that resolves to nothing, as a failed lookup does."""
         with pytest.raises(OSError, match="resolved to no address"):
-            await AddressGuard(_Answer()).vet("void.example", 80)
+            await AddressGuard(_Answer()).lookup("void.example", 80)
 
-    async def test_the_check_is_injectable(self) -> None:
+    def test_the_check_is_injectable(self) -> None:
         """Judge addresses with the check given, so a test can admit a loopback server."""
-        guard = AddressGuard(_Answer("127.0.0.1"), check=lambda _address: None)
+        guard = AddressGuard(_Answer(), check=lambda _address: None)
 
-        assert await guard.vet("api.example", 80) == ("127.0.0.1",)
+        assert guard.judge("api.example", ("127.0.0.1",)) == ("127.0.0.1",)
+
+    @pytest.mark.parametrize(
+        ("answer", "got"),
+        [
+            ([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))], "tuple among them"),
+            (["api.example"], "'api.example', which is no IP address"),
+            (None, "NoneType"),
+            ("8.8.8.8", "str"),
+        ],
+        ids=["getaddrinfo-entries", "name", "nothing", "bare-text"],
+    )
+    async def test_an_answer_that_is_not_addresses_as_text_is_refused_naming_the_resolver(
+        self, answer: object, got: str
+    ) -> None:
+        """Refuse at the lookup an answer that is not IP addresses as text, naming ``resolver=`` and its contract.
+
+        ``getaddrinfo``'s own entries failed in the check as a ``ValueError`` naming no option, and a name would have
+        been connected to as it was, unvetted, under a check of your own that admitted it.
+        """
+
+        async def resolve(host: str, port: int) -> object:
+            del host, port
+            return answer
+
+        message = (
+            r"^SecurityOptions\(resolver=\.\.\.\) must return the host's IP addresses as text, such as "
+            rf"\['93\.184\.216\.34'\] \(got {got}\)$"
+        )
+        with pytest.raises(TypeError, match=message):
+            await AddressGuard(cast("Resolver", resolve)).lookup("api.example", 443)
+
+    def test_a_check_returning_neither_a_reason_nor_none_is_refused_naming_it(self) -> None:
+        """Refuse a check's answer that is neither a reason nor ``None``, naming ``check=`` and its contract."""
+        guard = AddressGuard(_Answer(), check=cast("AddressCheck", lambda _address: 0))
+
+        with pytest.raises(TypeError, match=r"^SecurityOptions\(check=\.\.\.\) must return .* \(got int\)$"):
+            guard.judge("api.example", ("8.8.8.8",))
 
     def test_guards_with_the_same_resolver_and_check_are_equal(self) -> None:
         """Compare and hash guards by their resolver and check, so two built from one configuration are one guard."""

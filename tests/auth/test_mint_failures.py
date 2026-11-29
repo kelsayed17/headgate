@@ -13,7 +13,7 @@ from __future__ import annotations
 import gzip
 import math
 import traceback
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, cast, override
 
 import httpx2
 import pytest
@@ -78,11 +78,16 @@ class _Raises(CachedTokenAuth):
 
 
 class _FlowReadsJson(CachedTokenAuth):
-    """Mint through the owning client's stack, reading the token out of the hop's JSON body."""
+    """Mint through the owning client's stack, reading the token out of the JSON body of a hop to *url*."""
+
+    def __init__(self, url: str = f"https://{_API_HOST}/token") -> None:
+        """Send the exchange to *url*."""
+        super().__init__()
+        self._url = url
 
     @override
     async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
-        response = yield httpx2.Request("POST", f"https://{_API_HOST}/token")
+        response = yield httpx2.Request("POST", self._url)
         yield Minted(response.json()["access_token"], 3600.0)
 
 
@@ -165,6 +170,36 @@ async def test_a_checked_token_response_is_the_status_it_was(status: int, kind: 
     _assert_unchained(raised.value, httpx2.HTTPStatusError)
 
 
+@pytest.mark.parametrize(
+    ("status", "headers", "retryable", "retry_after"),
+    [
+        pytest.param(httpx2.codes.SERVICE_UNAVAILABLE, {"Retry-After": "7"}, True, 7.0, id="503-retry-after"),
+        pytest.param(httpx2.codes.TOO_MANY_REQUESTS, {"retry-after-ms": "1500"}, True, 1.5, id="429-retry-after-ms"),
+        pytest.param(httpx2.codes.INTERNAL_SERVER_ERROR, {"Retry-After": "3"}, True, None, id="500-retry-after-unread"),
+        pytest.param(httpx2.codes.NOT_IMPLEMENTED, {}, False, None, id="501"),
+        pytest.param(httpx2.codes.BAD_REQUEST, {"Retry-After": "7"}, False, None, id="400"),
+        pytest.param(httpx2.codes.UNAUTHORIZED, {"Retry-After": "7"}, False, None, id="401"),
+        pytest.param(httpx2.codes.SERVICE_UNAVAILABLE, {"x-should-retry": "false"}, False, None, id="503-said-false"),
+        pytest.param(httpx2.codes.CONFLICT, {"x-should-retry": " True "}, True, None, id="409-said-true"),
+        pytest.param(httpx2.codes.UNAUTHORIZED, {"x-should-retry": "true"}, True, None, id="401-said-true"),
+    ],
+)
+async def test_a_token_endpoints_status_is_retryable_as_the_default_retry_policy_judges_it(
+    status: int, headers: dict[str, str], *, retryable: bool, retry_after: float | None
+) -> None:
+    """Say ``retryable`` when the default retry policy would re-send the token endpoint's status.
+
+    The endpoint's ``x-should-retry`` decides, read as the policy reads it, else the policy's ``statuses``. A 401, a
+    403 or another 4xx it does not mark is the credential's or the exchange's own fault, which sending again cannot
+    cure. ``retry_after`` is a 429's or a 503's ``Retry-After``, which no other status gives a meaning.
+    """
+    with pytest.raises(UpstreamStatusError) as raised:
+        await _call(_MintsOver(lambda _r: httpx2.Response(status, headers=headers)))
+
+    error = raised.value
+    assert (error.retryable, error.retry_after, error.sent) == (retryable, retry_after, False)
+
+
 async def test_a_failed_mint_keeps_the_token_url_secret_everywhere_it_can_be_read() -> None:
     """Keep the token URL's secret out of the error, its chain and its notes: a log of the traceback shows all three.
 
@@ -236,11 +271,36 @@ async def test_a_token_response_nested_too_deeply_is_a_parse_error() -> None:
     assert str(raised.value) == "[_Raises] unreadable token response: nested too deeply"
 
 
-async def test_an_unreadable_token_response_from_a_mint_hop_is_a_parse_error() -> None:
-    """Map a mint flow's ``response.json()`` failure on its hop the same way."""
-    hop_body = b"not json"
-    with pytest.raises(ResponseParseError):
-        await _call(_FlowReadsJson(), lambda _r: httpx2.Response(httpx2.codes.OK, content=hop_body))
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        pytest.param(b"<html>maintenance</html>", "Expecting value: line 1 column 1 (char 0)", id="not-json"),
+        pytest.param(b'{"error": "temporarily_unavailable"}', "missing key 'access_token'", id="no-token-field"),
+        pytest.param(
+            b'{"access_token": ""}',
+            "Minted takes a token that is not empty or blank: is the value it was read from set?",
+            id="an-empty-token",
+        ),
+    ],
+)
+async def test_an_unreadable_token_response_from_a_mint_hop_names_its_request(body: bytes, detail: str) -> None:
+    """Name the request whose response the mint could not read, its secret redacted, and the key it lacked.
+
+    An empty ``access_token`` is unreadable too: ``Minted`` refuses it, so no call goes out with ``Bearer `` alone.
+    """
+    hosts: list[str] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        hosts.append(request.url.host)
+        return httpx2.Response(httpx2.codes.OK, content=body)
+
+    with pytest.raises(ResponseParseError) as raised:
+        await _call(_FlowReadsJson(_EXCHANGE_URL), handle)
+
+    error = raised.value
+    assert str(error) == f"[_FlowReadsJson] unreadable token response for POST {_LOGGED_EXCHANGE_URL}: {detail}"
+    assert (error.method, error.url) == ("POST", _LOGGED_EXCHANGE_URL)
+    assert hosts == ["auth.example.test"], "only the token hop was sent, never the call"
 
 
 @pytest.mark.parametrize(
@@ -272,6 +332,107 @@ async def test_a_bug_in_a_mint_propagates_as_itself() -> None:
     """Leave an exception outside the mapping alone: it is a bug in the mint, not a failure to report."""
     with pytest.raises(NotImplementedError, match="half-written mint"):
         await _call(_Raises(NotImplementedError("half-written mint")))
+
+
+class _EndsWith(CachedTokenAuth):
+    """A mint that sends one hop, then yields *step* where its ``Minted`` goes."""
+
+    def __init__(self, step: object) -> None:
+        """End the mint with *step*."""
+        super().__init__()
+        self._step = step
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        yield httpx2.Request("POST", f"https://{_API_HOST}/token")
+        yield cast("Minted[str]", self._step)
+
+
+def _recorded(paths: list[str]) -> Callable[[httpx2.Request], httpx2.Response]:
+    """Answer every request 200, recording its path in *paths*."""
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        paths.append(request.url.path)
+        return httpx2.Response(httpx2.codes.OK)
+
+    return handle
+
+
+@pytest.mark.parametrize(
+    ("step", "got"),
+    [("t0k3n", "str"), (("t0k3n", 3600.0), "tuple"), (None, "NoneType")],
+    ids=["token", "tuple", "none"],
+)
+async def test_a_mint_that_ends_with_no_minted_is_refused_by_what_it_yielded(step: object, got: str) -> None:
+    """Refuse a step that is no request and no ``Minted``, by its type alone; it was an ``AttributeError`` (E3)."""
+    sent: list[str] = []
+    message = (
+        r"^_EndsWith\.mint yields each request the exchange needs, then Minted\(token, lifetime\) "
+        rf"\(got {got}\): wrap the token and the seconds it lives in Minted$"
+    )
+    with pytest.raises(TypeError, match=message) as raised:
+        await _call(_EndsWith(step), _recorded(sent))
+
+    assert "t0k3n" not in str(raised.value)
+    assert sent == ["/token"], "the call is never sent"
+
+
+async def test_a_hop_to_a_relative_url_is_refused_naming_the_mint() -> None:
+    """Refuse a hop with no scheme and host, which httpx2 refused as a bare ``ValueError`` (E3), its secret redacted."""
+    sent: list[str] = []
+    message = (
+        r"^_FlowReadsJson\.mint yielded a request to a relative URL, token\?client_secret=\*\*\*: a hop needs an "
+        r"absolute URL, since it is sent as it is, not joined onto base_url"
+    )
+    with pytest.raises(ValueError, match=message) as raised:
+        await _call(_FlowReadsJson("token?client_secret=S3CR3T"), _recorded(sent))
+
+    assert "S3CR3T" not in str(raised.value)
+    assert sent == []
+
+
+class _ReadsTheLifetime(CachedTokenAuth):
+    """A mint that hands ``Minted`` the token response's ``expires_in``, and the rotation check its refresh token."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        response = yield httpx2.Request("POST", _EXCHANGE_URL)
+        body = response.json()
+        self.reject_credential_rotation(body.get("refresh_token"), "k3y", setting="API_KEY")
+        yield Minted(body["access_token"], body.get("expires_in"))
+
+
+#: The token URL as an unreadable response's message names it, as a pattern.
+_LOGGED_EXCHANGE_PATTERN = r"https://auth\.example\.test/token\?client_secret=\*\*\*"
+
+
+@pytest.mark.parametrize(
+    ("fields", "detail"),
+    [
+        pytest.param({"expires_in": 0}, r"Minted\(lifetime=\) takes .* above 0 \(got 0\)", id="not-above-0"),
+        pytest.param({"expires_in": "3600"}, r"Minted\(lifetime=\) takes .* above 0 \(got str\)", id="text"),
+        pytest.param({"expires_in": None}, r"Minted\(lifetime=\) takes .* above 0 \(got NoneType\)", id="null"),
+        pytest.param({}, r"Minted\(lifetime=\) takes .* above 0 \(got NoneType\)", id="missing"),
+        pytest.param(
+            {"expires_in": 3600, "refresh_token": 7},
+            r"returned= and configured= take the two credentials as str",
+            id="refresh-token",
+        ),
+    ],
+)
+async def test_what_the_token_host_sent_that_headgate_refuses_is_an_unreadable_token_response(
+    fields: dict[str, object], detail: str
+) -> None:
+    """Fail the mint as an unreadable token response naming its hop when ``Minted`` or the rotation check refuses it.
+
+    A lifetime that is no number, ``null`` above all, is what the token host sent, as one not above 0 is: raised as
+    the mint's own ``TypeError``, it was neither shared with the calls waiting for the mint nor answered with a token
+    still held.
+    """
+    body = {"access_token": "t", **fields}
+    message = rf"^\[_ReadsTheLifetime\] unreadable token response for POST {_LOGGED_EXCHANGE_PATTERN}: {detail}"
+    with pytest.raises(ResponseParseError, match=message):
+        await _call(_ReadsTheLifetime(), lambda _request: httpx2.Response(httpx2.codes.OK, json=body))
 
 
 class _ThreeHops(CachedTokenAuth):

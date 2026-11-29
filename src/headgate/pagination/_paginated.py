@@ -18,9 +18,18 @@ from headgate._failures import loggable_url, shorten
 from headgate._request_body import EncodedBody
 from headgate._url import redact_secrets
 from headgate.errors import ForbiddenDestinationError, PageLimitError
-from headgate.pagination._pager import ITEMS, Pager, PageRequest, WritingPager, items_hook, returned, written
+from headgate.pagination._pager import (
+    ITEMS,
+    Pager,
+    PageRequest,
+    WritingPager,
+    items_hook,
+    refuse_mapping,
+    returned,
+    written,
+)
 
-__all__ = ["REMEMBERED_PAGES", "OnLimit", "PageWalk", "Paginated", "Remembered", "check_page_budget"]
+__all__ = ["REMEMBERED_PAGES", "OnLimit", "PageWalk", "Paginated", "Remembered", "check_page_budget", "first_request"]
 
 # shortcut: a cycle longer than 4096 pages goes undetected (max_pages= still ends it); raise this if a real walk ever
 # loops past it, at about 100 bytes of memory per page remembered.
@@ -56,6 +65,22 @@ def check_page_budget(max_pages: int | None, on_limit: OnLimit) -> None:
     if on_limit == "stop" and max_pages is None:
         msg = "on_limit='stop' says what happens at max_pages=, so it needs one"
         raise ValueError(msg)
+
+
+#: What a pager's own ``first`` and ``next_page`` return, for the refusal of anything else.
+_FIRST: Final = "the first page's request, a PageRequest, such as the one it was given"
+_NEXT: Final = "the next page's request, a PageRequest, such as PageRequest(url), or None after the last page"
+
+
+def first_request[I, P, B](pager: Pager[I, P, B], request: PageRequest[B]) -> PageRequest[B]:
+    """Return the request *pager*'s walk starts from: what its ``first`` returns for *request*, the caller's.
+
+    :raises TypeError: for anything ``first`` returns but a ``PageRequest`` (``None``, from a forgotten ``return``),
+        naming the pager's class.
+    """
+    first = pager.first(request)
+    returned(f"{type(pager).__name__}.first()", first, PageRequest, _FIRST, optional=False)
+    return first
 
 
 type Fetch[P, B] = Callable[[PageRequest[B], EncodedBody | None], Awaitable[tuple[P, httpx2.Response]]]
@@ -203,10 +228,13 @@ class PageWalk[I, P, B]:
     ) -> PageRequest[B] | None:
         """Return the request after *page*, handing a built-in strategy the *items* already read.
 
-        Any other pager reads what it needs of the page itself.
+        Any other pager reads what it needs of the page itself, and what it returns is refused, naming its
+        ``next_page``, unless it is a ``PageRequest`` or ``None``.
         """
         if self._given_items is None:
-            return self._pager.next_page(page, request, response)
+            following = self._pager.next_page(page, request, response)
+            returned(f"{type(self._pager).__name__}.next_page()", following, PageRequest, _NEXT)
+            return following
         return cast("PageRequest[B] | None", self._given_items(page, items, request, response))
 
     def items_of(self, page: P) -> Iterable[I]:
@@ -221,7 +249,9 @@ class PageWalk[I, P, B]:
         """
         items = self._pager.page_items(page)
         # A built-in strategy's page_items has already refused an items= whose return it cannot count, naming items=.
-        returned(f"{type(self._pager).__name__}.page_items()", items, Iterable, ITEMS, optional=False)
+        hook = f"{type(self._pager).__name__}.page_items()"
+        returned(hook, items, Iterable, ITEMS, optional=False)
+        refuse_mapping(hook, items, ITEMS)
         if not isinstance(items, Iterator):
             return items, next(iter(items), _NO_ITEM) is not _NO_ITEM
         first = next(items, _NO_ITEM)

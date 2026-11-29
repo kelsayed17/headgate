@@ -175,6 +175,7 @@ HOMES: Final = MappingProxyType(
         ),
         "TransportError": ("headgate",),
         "UnmatchedRequestError": ("headgate.testing",),
+        "UploadContent": ("headgate",),
         "UploadFile": ("headgate",),
         "UploadFiles": ("headgate",),
         "UpstreamStatusError": ("headgate",),

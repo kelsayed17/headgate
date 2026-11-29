@@ -125,7 +125,10 @@ async def test_a_call_whose_budget_turn_is_past_the_deadline_fails_at_once_unsen
 
 
 async def test_a_deadline_passing_before_the_send_says_so() -> None:
-    """Report a call that timed out waiting for a concurrency slot as never sent, with no attempts made."""
+    """Report a call that timed out waiting for a concurrency slot as never sent, with no attempts made.
+
+    Nothing of it reached the network, so it is retryable, as a call whose budget turn came after its deadline is.
+    """
     holding = asyncio.Event()
 
     async def hangs(_request: httpx2.Request) -> httpx2.Response:
@@ -142,4 +145,4 @@ async def test_a_deadline_passing_before_the_send_says_so() -> None:
             await built.get("x", expect=nothing, deadline=_SHORT_DEADLINE)
     finally:
         holder.cancel()
-    assert raised.value.attempts == 0
+    assert (raised.value.attempts, raised.value.sent, raised.value.retryable) == (0, False, True)

@@ -54,7 +54,14 @@ request it sends again after a 401, nor for `Authorization`, `Proxy-Authorizatio
 withholds from every origin you do not trust whatever an auth declares (httpx2's `DigestAuth` sends back the cookies a
 401 sets). A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or
 whose names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
-class is defined (or, for a property, when the client is built). A base class of your own whose `__init_subclass__`
+class is defined (or, for a property, when the client is built). An `async_auth_flow` is an async generator, an
+`async def` that yields, since httpx2 drives it: a plain `def` that returns the request, or an `async def` that never
+yields it, raises `TypeError` when the class is defined. A decorator's wrapper is judged as it is: an async generator
+function is taken whatever it drives, a coroutine or generator function is refused whatever it wraps, and a plain one
+(`functools.wraps`) is judged by the function it wraps. `credential_identity()` returns `bytes`, the credential's secret material (`key.encode()` for a key
+held as text), which a client's cache hashes, as it does a middleware's; another buffer, a `bytearray` say, is taken as
+the bytes it holds. Anything else, or a `credential_identity` written as a property, raises `TypeError` naming the
+class where the cache reads it, as a client with a cache is built. A base class of your own whose `__init_subclass__`
 skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A declaration
 of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way, since each names the client, the
 body or the format it wants, never a credential; so does one that frames the request (`Host`, `Connection`,
@@ -107,8 +114,9 @@ query_key = QueryParamAuth({"api_key": api_key})
 ```
 
 Each stamps something: an empty mapping raises `ValueError`, so a builder with no key configured passes `auth=None`.
-`BearerAuth` refuses an empty or blank token (the unset environment variable) and one that already starts with
-`Bearer `, which it adds itself.
+An empty or blank value (the unset environment variable) raises it too, naming its header or parameter, as
+`BearerAuth` does for an empty or blank token. `BearerAuth` also refuses a token that already starts with `Bearer `,
+which it adds itself.
 `QueryParamAuth` registers its parameter names as secret, so they are redacted from every error message and kept out of
 the cache; prefer a header where the provider allows one (see [security](security.md#redaction)).
 
@@ -192,6 +200,41 @@ class ExchangeAuth(SigningAuth):
 - `credential_identity()` names the key for the cache partition. By default each instance is its own identity; return
   the key's secret material (hashed, never stored) to let instances holding the same key share entries.
 
+### Rewriting the body
+
+A `sign` that changes the body (a nonce or a timestamp in a form) builds the new body's bytes, sets them as the
+request's stream, `request.stream = httpx2.ByteStream(body)`, and signs those bytes. It does not sign `request.content`
+after that: httpx2 keeps the body the request was built with there, and setting the stream leaves it as it was, so a
+signature over it covers bytes the wire does not carry. `sign` leaves `Content-Length` out: the client sets it to the
+length of the body the request sends.
+
+<!-- docs-test: run -->
+```python
+import hashlib
+import hmac
+import secrets
+from typing import ClassVar, override
+
+import httpx2
+
+from headgate import SigningAuth
+
+
+class FormNonceAuth(SigningAuth):
+    credential_headers: ClassVar = frozenset({"X-Signature"})
+
+    def __init__(self, secret: bytes) -> None:
+        self._secret = secret
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        body = request.content + b"&nonce=" + secrets.token_hex(16).encode()
+        request.stream = httpx2.ByteStream(body)
+        request.headers["X-Signature"] = hmac.new(self._secret, body, hashlib.sha256).hexdigest()
+```
+
+An `attach` that puts the token in the body writes it the same way, and leaves `Content-Length` to the client too.
+
 ## CachedTokenAuth
 
 For a provider that mints short-lived tokens over the network. A subclass supplies the exchange; the base class gives
@@ -202,8 +245,10 @@ it:
   turn; a request that starts later mints afresh;
 - **refresh before expiry**, `refresh_margin` (120 s, a class attribute a subclass may set, `refresh_margin = 30.0`)
   before the token expires, or at half its life when that is shorter, because a token expiring mid-flight fails a
-  request that may be a write. A refresh that fails while the held token has not expired yet sends that token instead
-  of failing the call;
+  request that may be a write. The cache reads the class's, so one set on an instance (`self.refresh_margin = 30.0`)
+  raises `TypeError` as each call through the auth starts, before a token is minted, and at `seed()`, and a margin
+  given to the class after it is defined is checked there too. A refresh that fails while the held token has not expired yet sends that token
+  instead of failing the call;
 - **one re-mint on a 401**, for a token revoked early, and never a loop. A token minted in the last 60 seconds is not
   re-minted: a 401 on it is a permissions problem, which reaches the caller as the `AuthError` it is. Nor is a token
   re-minted for a 401 to a request sent without it, such as a call to an origin you do not trust, where the credential
@@ -246,7 +291,10 @@ class PartnerAuth(CachedTokenAuth):
 
 The base class has no constructor to call: its token cache is made on first use, so `__init__` sets only your
 own state. A mint that makes no request of its own, such as one that calls a vendor SDK, yields only the `Minted`:
-`yield Minted(await vendor.fetch_token(), 3600.0)`. A subclass without a `mint` cannot be built.
+`yield Minted(await vendor.fetch_token(), 3600.0)`. Each request a mint yields is sent as it is, not joined onto
+`base_url`, so its URL is absolute: a relative one raises `ValueError` naming the mint. A step that is neither a request
+nor a `Minted`, such as the token alone or a tuple of it and its lifetime, raises `TypeError` naming its type. A
+subclass without a `mint` cannot be built.
 [`examples/orders_client.py`](https://github.com/kelsayed17/headgate/blob/main/examples/orders_client.py) has a complete
 one. What the flow can count on:
 
@@ -256,9 +304,10 @@ one. What the flow can count on:
   timeouts are cut to what the call's deadline leaves, so a token host that never answers cannot hold the call (or
   the other calls waiting for the token) past it.
 - **Each hop is retried under the client's own retry policy**, `CallPolicy(retry=)`, not the call's: a call's
-  `retry=None` does not reach its mint. A token request is a POST, so it is re-sent after a 503 or a dropped
+  `retry=None` does not reach its mint. A token request is a POST, so it is re-sent after a 429, a 503 or a dropped
   connection only when it carries an idempotency key (`headers={"Idempotency-Key": ...}` on the request the flow
-  yields) or nothing of it was sent, as any POST is; without one, a 503 fails the mint.
+  yields: `CallPolicy(idempotency=)` keys the client's calls, not a mint's hops) or nothing of it was sent, as any POST
+  is. Without one, a 429 or a 503 is not re-sent: it fails the mint, and the call that needed the token with it.
 - **Each hop goes through the client's middleware**, which sees it in `call_view()` as a call of its own (the hop's
   method and URL, `remaining=None`), and no observer sees an event for it: its time is part of the call's.
 
@@ -272,7 +321,17 @@ A failed mint is reported as the token endpoint's failure, never the API call's:
 `AuthError` (401, 403) or `UpstreamStatusError`, a network failure (in the send or reading the body) `TransportError`,
 an oversized token response `ResponseTooLargeError`, and an unreadable one (a body that is not the expected shape, a
 response read out of order, an ambiguous cookie) `ResponseParseError`, each naming the auth class and the token
-endpoint. The API host's breaker records nothing for it.
+endpoint. The API host's breaker records nothing for it. Nothing of the call was sent, or, on a re-mint, the server
+refused it with a 401, so a token endpoint's status is `retryable` when the default retry policy would re-send it: as
+the endpoint's `x-should-retry: true` or `false` says, as on any call, else when it is one of the policy's `statuses`
+(408, 425, 429, 500, 502, 503, 504); any other (a 401, a 403, a 404, a 501) is not. A 429's or a 503's `Retry-After`
+is its `retry_after`, as no other status gives that header a meaning. A call that starts after the failure mints
+afresh, so a retry around the call mints again. An unreadable response names the hop it came back to and
+the key it lacked: `unreadable token response for POST https://login.partner.example/token: missing key 'access_token'`.
+`Minted` refuses an empty or blank token, so an endpoint that answers an empty `access_token` fails the mint the same
+way, and no call goes out with `Bearer ` alone. So does a lifetime that is no number above 0, an `expires_in` the
+endpoint sent as `null` or as text included, and a credential `reject_credential_rotation` refuses as no `str`: the
+calls waiting on that mint share its error, and a refresh inside the margin sends the held token instead.
 
 ### Other credential shapes
 
@@ -283,9 +342,10 @@ endpoint. The API host's breaker records nothing for it.
   `attach` must keep `authorization` in its declaration, or the class definition fails: a 401 re-mints only for a
   request that carried a declared name. The parameters are withheld from untrusted origins like the headers, a 401 to a
   request carrying one re-mints, and error messages redact them. An `attach` that puts the token in the form body (an
-  `access_token` field) leaves its `Content-Length` to the client, as a `sign` does, and that body goes to a trusted
-  origin only, as a signer's does. A 401 to a request whose body carried the token re-mints, when `attach` set no
-  declared header or parameter, and the re-send attaches to the call's own body again.
+  `access_token` field) [rewrites it](#rewriting-the-body) as a `sign` does, leaving its `Content-Length` to the
+  client, and that body goes to a trusted origin only, as a signer's does. A 401 to a request whose body carried the
+  token re-mints, when `attach` set no declared header or parameter, and the re-send attaches to the call's own body
+  again.
 - `skips(request)` says a request needs no token (by default, one that already carries a token header or parameter).
 - `mint`, `attach` and `skips` are the hooks. The flow, `async_auth_flow`, and `reject_credential_rotation` are final:
   a subclass that overrides either fails when it is defined, and ty reports `override-of-final-method`. A header every

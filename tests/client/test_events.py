@@ -9,7 +9,10 @@ redacted), the t-string route template, and a call id. Durations are on the cloc
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import functools
+import gc
 from typing import TYPE_CHECKING, Any, cast, override
 
 import httpx2
@@ -34,7 +37,7 @@ from headgate.testing import FakeTransport, Reply, TestClock
 from tests.support.events import Recorder
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Coroutine
 
 _BASE = "https://api.example.test/v1"
 #: The key a stream block's own lookup fails on.
@@ -256,7 +259,123 @@ class _AsyncObserver:
         del event
 
 
-def test_an_observer_whose_notify_is_async_is_refused() -> None:
-    """Refuse at ``Client()`` an observer with ``async def notify`` (T13), naming it and what to write."""
-    with pytest.raises(TypeError, match=r"observer _AsyncObserver's notify is a coroutine function, so its events"):
-        Client(base_url="https://x", observers=(cast("Any", _AsyncObserver()),))
+class _AsyncCall:
+    """An object whose ``__call__`` is async: no coroutine function, though each call makes a coroutine."""
+
+    async def __call__(self, event: Event) -> None:
+        """Stand in for a sink that is awaited."""
+        del event
+
+
+class _CallsAsync:
+    """An observer whose ``notify`` is an object whose ``__call__`` is async."""
+
+    def __init__(self) -> None:
+        """Notify through an async callable object."""
+        self.notify = _AsyncCall()
+
+
+async def _send_to(sink: str, event: Event) -> None:
+    """Stand in for an async sink, which ``functools.partial`` binds."""
+    del sink, event
+
+
+class _PartlyAsync:
+    """An observer whose ``notify`` is a ``functools.partial`` of an async function."""
+
+    notify = functools.partial(_send_to, "metrics")
+
+
+class _PartlyCallsAsync:
+    """An observer whose ``notify`` is a ``functools.partial`` of an object whose ``__call__`` is async."""
+
+    def __init__(self) -> None:
+        """Notify through a partial of an async callable object."""
+        self.notify = functools.partial(_AsyncCall())
+
+
+@pytest.mark.parametrize(
+    "observer",
+    [_AsyncObserver(), _CallsAsync(), _PartlyAsync(), _PartlyCallsAsync()],
+    ids=["coroutine-function", "async-callable-object", "partial-of-an-async-function", "partial-of-an-async-object"],
+)
+def test_an_observer_whose_notify_is_async_is_refused(observer: object) -> None:
+    """Refuse at ``Client()`` an observer whose ``notify`` is async in any shape (T13), naming it and what to write.
+
+    An object whose ``__call__`` is async passed, and every event it was given was dropped, unawaited; a partial of one
+    passed too, and each event counted as a failure.
+    """
+    message = (
+        rf"^observer {type(observer).__name__}'s notify is async, so its events would be dropped unawaited: write "
+        r"def notify\(self, event\), and hand slow work to a queue or a task$"
+    )
+    with pytest.raises(TypeError, match=message):
+        Client(base_url="https://x", observers=(cast("Any", observer),))
+
+
+def _in_a_task[S, E](notify: Callable[[S, E], Coroutine[object, object, None]]) -> Callable[[S, E], None]:
+    """Run an async *notify* as a task of its own, behind a plain function that ``functools.wraps`` names after it."""
+    tasks: set[asyncio.Task[None]] = set()
+
+    @functools.wraps(notify)
+    def handed_off(self: S, event: E) -> None:
+        task = asyncio.get_running_loop().create_task(notify(self, event))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    return handed_off
+
+
+class _HandsOff:
+    """An observer whose async ``notify`` a plain decorator hands to a task, as the guide says to hand slow work."""
+
+    def __init__(self) -> None:
+        """Receive nothing yet."""
+        self.events: list[Event] = []
+
+    @_in_a_task
+    async def notify(self, event: Event) -> None:
+        """Receive *event*, in a task of its own."""
+        self.events.append(event)
+
+
+async def test_an_observer_whose_plain_notify_hands_an_async_one_to_a_task_is_taken() -> None:
+    """Take a ``notify`` that is a plain function, though the function it wraps is async, and receive every event.
+
+    ``functools.wraps`` names what a wrapper wraps, not what calling it returns: this one returns nothing.
+    """
+    observer, recorder = _HandsOff(), Recorder()
+    before = observer_failures().get(_key(_HandsOff), 0)
+    await _client(_get("x"), cast("Any", observer), recorder).get("x", expect=as_bytes)
+    await asyncio.sleep(0)
+
+    assert observer.events == recorder.events
+    assert observer_failures().get(_key(_HandsOff), 0) == before
+
+
+class _Queued:
+    """An observer whose plain ``notify`` returns the coroutine its queue's ``put`` makes, as a lambda of it would."""
+
+    def __init__(self) -> None:
+        """Queue onto an empty queue."""
+        self.queue: asyncio.Queue[Event] = asyncio.Queue()
+
+    def notify(self, event: Event) -> Coroutine[object, object, None]:
+        """Return the put, which nothing awaits."""
+        return self.queue.put(event)
+
+
+@pytest.mark.filterwarnings("error")
+async def test_an_observer_whose_notify_returns_a_coroutine_fails_each_event_and_the_call_goes_on() -> None:
+    """Count each event a coroutine nobody awaits would drop, closed unrun, so Python warns of nothing; the call ends.
+
+    Each was dropped silently: no count, only Python's warning that a coroutine was never awaited.
+    """
+    queued, recorder = _Queued(), Recorder()
+    before = observer_failures().get(_key(_Queued), 0)
+    body = await _client(_get("x"), cast("Any", queued), recorder).get("x", expect=as_bytes)
+    gc.collect()
+
+    assert body == b""
+    assert queued.queue.empty()
+    assert observer_failures()[_key(_Queued)] == before + len(recorder.events)

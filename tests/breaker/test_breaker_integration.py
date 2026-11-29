@@ -516,10 +516,11 @@ class _RefusingAuth(Auth):
         return b"refusing"
 
     @override
-    def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        """Refuse before producing a flow: httpx2 calls this, then iterates what it returns."""
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        """Refuse before anything is sent: the flow raises before it yields a request."""
         msg = "rotated credential refused"
         raise ClientConfigurationError(msg, source="test")
+        yield request  # unreachable: the yield makes this the async generator a flow is
 
 
 class _CachedHitTransport(httpx2.AsyncBaseTransport):

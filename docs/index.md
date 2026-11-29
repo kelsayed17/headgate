@@ -112,8 +112,10 @@ retried, a retry spends its own rate turn, and one deadline bounds the lot.
   <li><strong>Circuit breaker</strong><span>fails fast while the host is down</span></li>
   <li><strong>Auth</strong><span>credentials only for your origin</span></li>
   <li><strong>Retries</strong><span>safe re-sends, <code>Retry-After</code> obeyed</span></li>
+  <li><strong>Middleware</strong><span>your code, once per attempt</span></li>
   <li><strong>Cache</strong><span>a hit stops here</span></li>
   <li><strong>Rate budget</strong><span>paced, and paused when the server asks</span></li>
+  <li><strong>Signature</strong><span>a <code>SigningAuth</code> signs each send</span></li>
   <li><strong>Network</strong><span>HTTP/2, size-capped body</span></li>
   <li><strong>Your reader</strong><span>a typed result, or a typed error</span></li>
 </ol>

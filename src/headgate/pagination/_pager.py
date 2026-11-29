@@ -25,7 +25,7 @@ as a redirect would be. Both are the walk's, so they hold for every pager.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from string.templatelib import Template
 from types import MappingProxyType
@@ -60,7 +60,8 @@ class PageRequest[B = None]:
     """The request for one page, as a :class:`Pager` reads and returns it: its URL (as a verb takes it), its params.
 
     ``paginate`` builds the first from its URL, ``params=`` and ``payload=``; a pager derives each next one from it.
-    It is sent as a verb sends its URL and ``params=``: the URL's own query kept, with the params merged into it.
+    It is sent as a verb sends its URL and ``params=``: the URL's own query kept as written, less each parameter whose
+    name the params give too, and the params after it.
 
     A request with no ``payload`` is a GET, and one with a ``payload`` a POST. The payload stays the caller's own
     value, of type ``B``, so that a pager can rewrite it for the next page; how it is sent as the request body is the
@@ -94,7 +95,9 @@ class PageRequest[B = None]:
 class Pager[I, P, B = None](Protocol):
     """How pages of type ``P`` holding items of type ``I``, fetched with request bodies of type ``B``, link up.
 
-    ``read`` reads each page. The item type comes first, as in :class:`~headgate.Paginated`.
+    ``read`` reads each page. The item type comes first, as in :class:`~headgate.Paginated`. The hooks are synchronous
+    functions, which the walk calls without awaiting: one that returns a coroutine, an ``async def``, raises
+    ``TypeError`` saying it is async, and the coroutine is closed unrun.
 
     ``B`` is the type of the walk's body, ``None`` for a pager that only walks GETs. A pager typed with a body may walk
     GETs too, when ``paginate`` is given no payload (``payload=None``): the first request's ``payload`` is then
@@ -117,16 +120,23 @@ class Pager[I, P, B = None](Protocol):
 
         It runs once, when :meth:`~headgate.Client.paginate` builds the walk, and every iteration starts from
         what it returned, so it is a function of *request* alone: nothing that should change between iterations, such
-        as the time, belongs here. Its refusals raise from ``paginate``.
+        as the time, belongs here. Its refusals raise from ``paginate``, as a ``TypeError`` naming it does when it
+        returns anything but a :class:`PageRequest` (``None``, from a forgotten ``return``).
         """
         ...
 
     def page_items(self, page: P) -> Iterable[I]:
-        """Return the items on *page*."""
+        """Return the items on *page*: any iterable but a mapping, whose keys the walk would yield as items.
+
+        Anything else raises ``TypeError`` from the walk, naming it.
+        """
         ...
 
     def next_page(self, page: P, request: PageRequest[B], response: httpx2.Response) -> PageRequest[B] | None:
-        """Return the request for the page after *page* (fetched by *request*, answered by *response*), or ``None``."""
+        """Return the request for the page after *page* (fetched by *request*, answered by *response*), or ``None``.
+
+        Anything else raises ``TypeError`` from the walk, naming it: a next page's URL goes in ``PageRequest(url)``.
+        """
         ...
 
 
@@ -210,7 +220,7 @@ def _check_pager(pager: object) -> None:
 
 
 #: What each hook returns, for the refusal of anything else, as ``refuse=`` names what a reader's returns.
-_CURSOR: Final = "the next page's cursor, a str, or None"
+_CURSOR: Final = "the next page's cursor as a str, such as str(cursor) for a numeric one, or None for the last page"
 _NEXT_URL: Final = "the next page's URL, a str or an httpx2.URL, or None"
 _TOTAL: Final = "the collection's exact size, an int, or None"
 ITEMS: Final = "the items on a page, an iterable"
@@ -224,12 +234,49 @@ def returned(hook: str, value: object, kind: type | tuple[type, ...], wanted: st
     A hook is the caller's code, so what it returns is checked where the walk takes it, rather than failing in the walk,
     or reaching the wire, as something it is not.
 
-    :raises TypeError: naming *hook*, what it returns (*wanted*) and what it returned.
+    :raises TypeError: naming *hook*, what it returns (*wanted*) and what it returned; for a coroutine or an async
+        generator, saying the hook is async, as :func:`_synchronous` does.
     """
     if (optional and value is None) or (isinstance(value, kind) and not isinstance(value, bool)):
         return
+    _synchronous(hook, value)
     msg = f"{hook} returns {wanted} (got {named(value)})"
     raise TypeError(msg)
+
+
+def _synchronous[T](hook: str, value: T) -> T:
+    """Return *value*, what *hook* returned, refusing what an ``async def`` hook returns, which the walk never awaits.
+
+    That is a coroutine, closed unrun, so Python does not warn that it was never awaited, or an async generator, which
+    warns of nothing unstarted.
+
+    :raises TypeError: naming *hook*, saying it is async.
+    """
+    if isinstance(value, Coroutine):
+        value.close()
+        made = "a coroutine"
+    elif isinstance(value, AsyncGenerator):
+        made = "an async generator"
+    else:
+        return value
+    msg = (
+        f"{hook} is async (it returned {made}): a pager's hooks are synchronous functions, which the walk calls "
+        "without awaiting, so write def, not async def"
+    )
+    raise TypeError(msg)
+
+
+def refuse_mapping(hook: str, items: object, wanted: str) -> None:
+    """Refuse *items*, what *hook* returned as a page's items, when it is a mapping, whose keys the walk would yield.
+
+    :raises TypeError: naming *hook*, what it returns (*wanted*) and what it returned, saying to return its values.
+    """
+    if isinstance(items, Mapping):
+        msg = (
+            f"{hook} returns {wanted}, not a mapping, whose keys would be walked as items (got {named(items)}): "
+            "return the list inside it, or its .values()"
+        )
+        raise TypeError(msg)
 
 
 def _items_of[I, P](items: Callable[[P], Sequence[I]], page: P) -> Sequence[I]:
@@ -244,12 +291,7 @@ def _items_of[I, P](items: Callable[[P], Sequence[I]], page: P) -> Sequence[I]:
     if isinstance(found, str | bytes):
         msg = f"items= returns {_SEQUENCE}, not text, whose characters would be walked as items (got {named(found)})"
         raise TypeError(msg)
-    if isinstance(found, Mapping):
-        msg = (
-            f"items= returns {_SEQUENCE}, not a mapping, whose keys would be walked as items (got {named(found)}): "
-            "return the list inside it, or its .values()"
-        )
-        raise TypeError(msg)
+    refuse_mapping("items=", found, _SEQUENCE)
     returned("items=", found, Collection, _SEQUENCE, optional=False)
     return cast("Sequence[I]", found)
 
@@ -517,7 +559,8 @@ class PageNumber[I, P, B = None](WritingPager[I, P, B]):
         del response
         if self.stop_on_empty and not items:
             return None
-        if not self.more(page):
+        # A coroutine is truthy, so an async more= would say every page has another.
+        if not _synchronous("more=", self.more(page)):
             return None
         return request.with_param(self.param, _position(request, self.param, self.start, "a page number") + 1)
 
@@ -657,7 +700,7 @@ class BodyCursor[I, P, B](WritingPager[I, P, B]):
         returned("next=", cursor, str, _CURSOR)
         if cursor is None or not cursor:
             return None
-        return request.with_payload(self.put(_posted(request, "BodyCursor"), cursor))
+        return request.with_payload(_synchronous("put=", self.put(_posted(request, "BodyCursor"), cursor)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -719,7 +762,7 @@ class BodyOffset[I, P, B](WritingPager[I, P, B]):
         following = self._offset_of(body) + count
         if _last(page, count, self.page_size, self.total, following):
             return None
-        return request.with_payload(self.put(body, following))
+        return request.with_payload(_synchronous("put=", self.put(body, following)))
 
     def _offset_of(self, body: B) -> int:
         """Return the offset ``offset`` reads from *body*, refusing what is not an ``int``, naming ``offset=``."""

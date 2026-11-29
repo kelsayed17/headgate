@@ -71,10 +71,12 @@ class CallOptions(_Buffered, total=False, closed=True):
     :class:`RequestOptions`, these less ``cache_ttl`` plus ``body``. An option left out takes the view's, the route's
     or the policy's; ``None`` is off.
 
-    * ``params``: the query, ``Mapping[str, object]`` so that a client can pass a TypedDict (a TypedDict is assignable
-      to no narrower mapping). A value is a ``str``, number, bool or ``None``; an ``Enum``, sent as its value; a
-      ``UUID`` or ``Decimal``, sent as its text; a ``date``, ``datetime`` or ``time``, in ISO 8601; or a list or tuple
-      of them, which repeats the key once per item. Any other value raises ``TypeError`` before anything is sent.
+    * ``params``: query parameters, merged into the URL's own query: it is kept as written, less each parameter whose
+      name these give too, and they are sent after it. ``Mapping[str, object]`` so that a client can pass a TypedDict
+      (a TypedDict is assignable to no narrower mapping). A value is a ``str``, number, bool or ``None``; an ``Enum``,
+      sent as its value; a ``UUID`` or ``Decimal``, sent as its text; a ``date``, ``datetime`` or ``time``, in ISO
+      8601; or a list or tuple of them, which repeats the key once per item. Any other value raises ``TypeError``
+      before anything is sent.
     * ``headers``: added to the client's; a clash is won by the call.
     * ``timeout``: :class:`~headgate.Timeouts` whose set phases replace the view's or the client's.
     * ``deadline``: seconds this call may take in all, or ``None`` for no deadline.

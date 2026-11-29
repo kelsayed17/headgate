@@ -53,9 +53,11 @@ def breaker_snapshots(registry: BreakerRegistry) -> dict[str, BreakerSnapshot]:
 
 
 def observer_failures() -> dict[str, int]:
-    """Return, per observer class, how many events its ``notify`` raised on, which headgate swallowed.
+    """Return, per observer class, how many events its ``notify`` failed on, which headgate swallowed.
 
-    Each key is the class's module and qualified name, such as ``"myapp.metrics.Exporter"``.
+    An event fails when ``notify`` raises on it, or returns a coroutine (``lambda event: queue.put(event)``), which
+    nothing awaits: the coroutine is closed unrun. Each key is the class's module and qualified name, such as
+    ``"myapp.metrics.Exporter"``.
 
     The count is process-wide, across every client: an observer that raises cannot be told about its own failure
     through observers, so this is where it is read.

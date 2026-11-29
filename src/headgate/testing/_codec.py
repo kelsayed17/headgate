@@ -35,7 +35,7 @@ def _refused(codec: Codec, content: bytes, type_: TypeForm[object], what: str) -
     except Exception as exc:
         msg = (
             f"{type(codec).__name__} raised {type(exc).__name__} for {what}, which is not one of its errors "
-            f"{[error.__name__ for error in codec.errors]}: a call would raise it outside the ClientError tree"
+            f"{[error.__name__ for error in _listed(codec.errors)]}: a call would raise it outside the ClientError tree"
         )
         raise AssertionError(msg) from exc
     msg = f"{type(codec).__name__} accepted {what} as {value!r}: it must refuse it"
@@ -124,3 +124,8 @@ def check_codec(codec: Codec, *, record: TypeForm[object] | None = None) -> None
         _refused(codec, mistyped, record, "a record whose int field holds a numeric string")
         array = codec.encoder(list[dict[str, int]])([{"value": 1}])
         _refused(codec, array, record, "an array where a record is declared")
+
+
+def _listed(errors: type[Exception] | tuple[type[Exception], ...]) -> tuple[type[Exception], ...]:
+    """Return a codec's *errors* as a tuple: one class, as ``except`` takes it, or a tuple of them."""
+    return errors if isinstance(errors, tuple) else (errors,)

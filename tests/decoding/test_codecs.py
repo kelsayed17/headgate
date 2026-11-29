@@ -184,7 +184,8 @@ def test_a_decode_refuses_bytes_that_are_not_utf8(decode: Callable[[bytes, type[
         decode(b'"\xff"', str)
 
 
-@pytest.mark.parametrize(
+#: Every function that takes a codec, called with one.
+_EACH_CODEC_TAKER: Final = pytest.mark.parametrize(
     "build",
     [
         lambda codec: decode_with(codec, b"1", int),
@@ -194,6 +195,9 @@ def test_a_decode_refuses_bytes_that_are_not_utf8(decode: Callable[[bytes, type[
     ],
     ids=["decode-with", "reader-for", "writer-for", "check-codec"],
 )
+
+
+@_EACH_CODEC_TAKER
 def test_a_codecs_class_is_refused_where_a_codec_goes(build: Callable[[Any], object]) -> None:
     """Refuse a codec's class, which has a codec's members as functions, saying to pass an instance."""
     message = (
@@ -202,6 +206,50 @@ def test_a_codecs_class_is_refused_where_a_codec_goes(build: Callable[[Any], obj
     )
     with pytest.raises(TypeError, match=message):
         build(MsgspecCodec)
+
+
+@_EACH_CODEC_TAKER
+@pytest.mark.parametrize(
+    ("errors", "got"),
+    [
+        ([msgspec.DecodeError], "list"),
+        (int, "the class int"),
+        ("DecodeError", "str"),
+        ((msgspec.DecodeError, "ValidationError"), "str among them"),
+        ((msgspec.DecodeError, int), "the class int among them"),
+    ],
+    ids=["list", "class", "name", "name-among-them", "class-among-them"],
+)
+def test_a_codec_whose_errors_except_cannot_take_is_refused_where_a_codec_goes(
+    build: Callable[[Any], object], errors: object, got: str
+) -> None:
+    """Refuse ``errors`` that ``except`` does not take, a list or anything but exception classes, naming the codec.
+
+    A reader catches them with ``except``: a list read every valid body, and blamed a malformed one on the server, as
+    an unreadable body whose message was Python's complaint about the ``except`` clause.
+    """
+    codec = type("_Listed", (MsgspecCodec,), {"errors": errors})()
+    message = (
+        r"^_Listed\.errors takes an exception class, or a tuple of them, such as \(ValueError, KeyError\) "
+        rf"\(got {got}\)$"
+    )
+    with pytest.raises(TypeError, match=message):
+        build(codec)
+
+
+def test_a_codec_whose_errors_is_one_exception_class_reads_and_refuses_as_one_with_a_tuple() -> None:
+    """Take a lone exception class as ``errors``, as ``except`` takes one, and as 0.13.4 did.
+
+    A valid body reads, a malformed one is a ``DecodeError``, and the codec keeps every promise ``check_codec`` asks.
+    """
+    # The protocol types errors as a tuple, though a reader takes one class as except does.
+    codec = cast("Any", type("_Lone", (MsgspecCodec,), {"errors": msgspec.DecodeError})())
+
+    assert decode_with(codec, b'{"a": 1}', dict[str, int]) == {"a": 1}
+    assert reader_for(codec, dict[str, int])(response(b'{"a": 1}')) == {"a": 1}
+    with pytest.raises(DecodeError):
+        decode_with(codec, b"{oops", dict[str, int])
+    check_codec(codec, record=_Row)
 
 
 @pytest.mark.filterwarnings("error")
@@ -329,6 +377,12 @@ class _UnlistedError(MsgspecCodec):
     errors: ClassVar[tuple[type[Exception], ...]] = (_ShapeError,)
 
 
+class _UnlistedLoneError(MsgspecCodec):
+    """A codec whose ``errors`` is one class, as a codec may give it, which does not list what it raises."""
+
+    errors: ClassVar[Any] = _ShapeError
+
+
 class _RejectsUnknownFields(MsgspecCodec):
     @override
     def decoder[T](self, type_: TypeForm[T], /) -> Callable[[bytes], T]:
@@ -437,6 +491,13 @@ class _ReadsRecordsAsObjects(MsgspecCodec):
             _UnlistedError(),
             r"^_UnlistedError raised ValidationError for a string where an int is declared, which is not one of",
         ),
+        (
+            _UnlistedLoneError(),
+            (
+                r"^_UnlistedLoneError raised ValidationError for a string where an int is declared, which is not one "
+                r"of its errors \['_ShapeError'\]"
+            ),
+        ),
         (_RejectsUnknownFields(), r"^_RejectsUnknownFields refused a body with a field .* does not declare"),
         (_MisreadsRecords(), r"^_MisreadsRecords read _Row\(value=2\) from a body with a field"),
         (_ReadsRecordsAsDicts(), r"^_ReadsRecordsAsDicts read \{'value': 1, .*\} from a body with a field"),
@@ -460,6 +521,7 @@ class _ReadsRecordsAsObjects(MsgspecCodec):
         "quiet-keys",
         "quiet-chain",
         "errors",
+        "lone-error",
         "unknown-field",
         "record",
         "record-shape",

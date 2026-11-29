@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import math
 import pickle
 import threading
@@ -23,13 +24,13 @@ import pytest
 
 from headgate import AuthError, Client, HttpOptions, TransportError, _auth
 from headgate._auth import AUTH_HOP, FRESH_TOKEN_S, CachedTokenAuth, Minted, failed_on_auth_hop
-from headgate.errors import ClientConfigurationError
+from headgate.errors import ClientConfigurationError, ResponseParseError
 from headgate.testing import FakeTransport, Respond, TestClock, fake_network, instant_waits
 from tests.support.responses import RESPONSE
 from tests.support.tokens import TEST_BEARER, premint
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator
 
 #: The default ``refresh_margin``.
 _MARGIN_S = 120.0
@@ -215,8 +216,63 @@ class _FailsEveryTime(_CountingAuth):
         yield  # unreachable: the yield makes this the async generator a mint is
 
 
+class _ReadsTheHostsLifetime(_CountingAuth):
+    """Mint over a hop, handing ``Minted`` the ``expires_in`` the token host sent: ``None`` where it sent ``null``."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        with _COUNT:
+            self.mints += 1
+        response = yield httpx2.Request("POST", "https://login.example.test/token")
+        await asyncio.sleep(self._delay)
+        body = response.json()
+        yield Minted(body["access_token"], body.get("expires_in"))
+
+
+def _token_host(*lifetimes: object) -> Callable[[httpx2.Request], httpx2.Response]:
+    """Answer the token hop with *lifetimes* in turn as its ``expires_in``, the last for good; any other call, 200."""
+    queued = list(lifetimes)
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path != "/token":
+            return _ok(request)
+        expires_in = queued.pop(0) if len(queued) > 1 else queued[0]
+        return httpx2.Response(httpx2.codes.OK, json={"access_token": "tok-1", "expires_in": expires_in})
+
+    return handle
+
+
 class TestAFailedMint:
     """A failed mint is shared by the calls that waited for it, and a token still valid outlives a failed refresh."""
+
+    async def test_a_lifetime_the_token_host_sent_as_null_fails_the_waiters_with_one_mint(
+        self, client_factory: _Factory
+    ) -> None:
+        """Share an unreadable lifetime with the calls that waited, as any failed mint: ``null`` is the host's (R1).
+
+        Raised as the mint's own ``TypeError``, it was no failure to share, so each waiter minted again in turn.
+        """
+        auth = _ReadsTheHostsLifetime(delay=0.01)
+        client = client_factory(auth, _token_host(None))
+
+        results = await asyncio.gather(*(client.get("/x") for _ in range(4)), return_exceptions=True)
+
+        assert auth.mints == 1
+        assert all(isinstance(result, ResponseParseError) for result in results), results
+
+    async def test_a_refresh_that_reads_no_lifetime_inside_the_margin_keeps_the_valid_token(
+        self, client_factory: _Factory, clock: TestClock
+    ) -> None:
+        """Send the held token when its early refresh reads no lifetime, as when any refresh fails (R1)."""
+        auth = _ReadsTheHostsLifetime()
+        client = client_factory(auth, _token_host(_LIFETIME_S, None))
+        await client.get("/x")
+
+        clock.advance(_LIFETIME_S - 1)
+        resp = await client.get("/x")
+
+        assert resp.json() == {"seen": "Bearer tok-1"}
+        assert auth.mints == _MINT_AND_RE_MINT, "the refresh was tried"
 
     async def test_a_failed_refresh_inside_the_margin_keeps_using_the_valid_token(
         self, client_factory: _Factory, clock: TestClock
@@ -847,10 +903,30 @@ def _plain_mint(_self: object, _request: httpx2.Request) -> None:
     """Mint as a plain function, which yields nothing."""
 
 
+async def _async_generator_mint(_self: object, _request: httpx2.Request) -> AsyncIterator[Minted[str]]:
+    """Mint as an async generator, as the flow drives it."""
+    yield Minted("tok", 3600.0)
+
+
+def _awaiting[**P, R](mint: Callable[P, R]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap *mint* in an ``async def`` that returns what it returns, as a decorator for coroutines does."""
+
+    @functools.wraps(mint)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        return mint(*args, **kwargs)
+
+    return wrapper
+
+
 @pytest.mark.parametrize(
     ("mint", "kind"),
-    [(_coroutine_mint, "coroutine function"), (_generator_mint, "generator function"), (_plain_mint, "plain function")],
-    ids=["coroutine", "sync-generator", "plain"],
+    [
+        (_coroutine_mint, "coroutine function"),
+        (_generator_mint, "generator function"),
+        (_plain_mint, "plain function"),
+        (_awaiting(_async_generator_mint), "coroutine function"),
+    ],
+    ids=["coroutine", "sync-generator", "plain", "coroutine-wrapping-an-async-generator"],
 )
 def test_a_mint_that_is_not_an_async_generator_is_refused_when_defined(mint: object, kind: str) -> None:
     """Refuse a mint the flow cannot drive (R1), showing the spelling to write; it died at the first call."""
@@ -895,22 +971,102 @@ def test_a_minted_lifetime_may_be_infinite() -> None:
     assert Minted("tok", math.inf).lifetime == math.inf
 
 
+@pytest.mark.parametrize("token", ["", "   ", "\t"], ids=["empty", "blank", "tab"])
+def test_a_minted_token_is_not_empty(token: str) -> None:
+    """Refuse an empty or blank token, a token endpoint's empty ``access_token``, which would send ``Bearer `` alone."""
+    message = r"^Minted takes a token that is not empty or blank: is the value it was read from set\?$"
+    with pytest.raises(ValueError, match=message):
+        Minted(token, 60.0)
+
+
+def test_a_minted_token_of_another_type_is_left_to_attach() -> None:
+    """Take a token that is not a ``str`` as it is, empty or not: the ``attach`` that sends it judges it."""
+    assert Minted(b"", 60.0).token == b""
+
+
 def test_an_infinite_refresh_margin_is_refused() -> None:
     """Refuse ``math.inf``: a margin is a finite number of seconds (R9)."""
     with pytest.raises(ValueError, match=r"_Bad\.refresh_margin takes the seconds before expiry .*\(got inf\)$"):
         type("_Bad", (_CountingAuth,), {"refresh_margin": math.inf})
 
 
-async def test_an_instance_margin_does_not_skip_the_check(client_factory: _Factory, clock: TestClock) -> None:
-    """Read the class's ``refresh_margin``, which was checked, not one an instance assigned itself (R9)."""
+#: What the refusal of an instance's own ``refresh_margin`` says after its class's name.
+_INSTANCE_MARGIN = (
+    r"\.refresh_margin is read from the class, so a margin an instance sets would never be read: set it on the class, "
+    r"as refresh_margin: ClassVar = 30\.0, or refresh_margin = 30\.0 in the class body$"
+)
+
+
+async def test_an_instance_margin_does_not_skip_the_check(client_factory: _Factory) -> None:
+    """Refuse a margin written into the instance, which the cache would never read, as the call caches a token (R9)."""
     auth = _CountingAuth()
     vars(auth)["refresh_margin"] = -100.0
-    client = client_factory(auth, _ok)
-    await client.get("/x")
-    clock.advance(_LIFETIME_S - _MARGIN_S)
-    await client.get("/x")
 
-    assert auth.mints == _MINT_AND_RE_MINT
+    with pytest.raises(TypeError, match=rf"^_CountingAuth{_INSTANCE_MARGIN}"):
+        await client_factory(auth, _ok).get("/x")
+
+
+class _MarginPerInstance(_CountingAuth):
+    """Set ``refresh_margin`` on the instance, in ``__init__``, where the cache never read it."""
+
+    def __init__(self, margin: float) -> None:
+        """Set *margin* on the instance, untyped: ty reports the assignment to a ``ClassVar`` on a typed one."""
+        super().__init__()
+        cast("Any", self).refresh_margin = margin
+
+
+def test_a_refresh_margin_set_on_an_instance_is_refused_where_it_is_read() -> None:
+    """Refuse a margin an instance sets, as a token is cached, saying to set it on the class, which the cache reads.
+
+    It was taken, and ignored.
+    """
+    auth = _MarginPerInstance(10.0)
+
+    with pytest.raises(TypeError, match=rf"^_MarginPerInstance{_INSTANCE_MARGIN}"):
+        auth.seed(Minted("seeded", _LIFETIME_S))
+
+
+def test_a_refresh_margin_given_to_the_class_later_is_checked_where_it_is_read() -> None:
+    """Check the class's margin as a token is cached, as when it was defined, so a margin assigned later is (R6)."""
+
+    class _Reassigned(_CountingAuth):
+        """A token auth whose margin is assigned after its class was defined."""
+
+    _Reassigned.refresh_margin = -5.0
+
+    refusal = r"^_Reassigned\.refresh_margin takes the seconds before expiry .*\(got -5\.0\)$"
+    with pytest.raises(ValueError, match=refusal):
+        _Reassigned().seed(Minted("seeded", _LIFETIME_S))
+
+
+async def test_a_margin_an_instance_set_is_refused_at_each_call_before_a_token_is_minted(
+    client_factory: _Factory,
+) -> None:
+    """Refuse the call before minting: each call asked the token endpoint for a token, then failed caching it (R2b)."""
+    auth = _MarginPerInstance(10.0)
+    client = client_factory(auth, _ok)
+
+    for _ in range(2):
+        with pytest.raises(TypeError, match=rf"^_MarginPerInstance{_INSTANCE_MARGIN}"):
+            await client.get("/x")
+    assert auth.mints == 0
+
+
+async def test_a_margin_given_to_the_class_later_is_refused_at_the_call_before_a_token_is_minted(
+    client_factory: _Factory,
+) -> None:
+    """Check the class's margin as each call starts, so one assigned after the class was defined mints nothing."""
+
+    class _Reassigned(_CountingAuth):
+        """A token auth whose margin is assigned after its class was defined."""
+
+    _Reassigned.refresh_margin = -5.0
+    auth = _Reassigned()
+
+    refusal = r"^_Reassigned\.refresh_margin takes the seconds before expiry .*\(got -5\.0\)$"
+    with pytest.raises(ValueError, match=refusal):
+        await client_factory(auth, _ok).get("/x")
+    assert auth.mints == 0
 
 
 def _client_for(auth: CachedTokenAuth) -> Client:
