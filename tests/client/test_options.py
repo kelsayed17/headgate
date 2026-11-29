@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import functools
 import importlib.metadata
 import math
 import re
@@ -22,7 +21,7 @@ import time
 import uuid
 from dataclasses import replace
 from textwrap import dedent
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast, override
 
 import httpx2
@@ -49,8 +48,9 @@ from headgate.testing import budget_for
 from tests.support.wire import Script
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Callable, Coroutine, Iterator
     from pathlib import Path
+    from types import CoroutineType
 
 
 _RATE = Rate.per_second(1000)
@@ -541,49 +541,144 @@ async def test_a_custom_transport_is_used_as_it_is() -> None:
     assert network.sends == 1
 
 
+class _Delegating(httpx2.AsyncBaseTransport):
+    """A transport of your own around another, whose plain ``def`` hands back the coroutine of the one it wraps."""
+
+    def __init__(self) -> None:
+        """Send through a network that counts sends."""
+        self._inner = _CountingNetwork()
+
+    @property
+    def sends(self) -> int:
+        """The sends the wrapped network counted."""
+        return self._inner.sends
+
+    @override
+    def handle_async_request(self, request: httpx2.Request) -> CoroutineType[Any, Any, httpx2.Response]:
+        return self._inner.handle_async_request(request)
+
+
+class _SuperSend(_CountingNetwork):
+    """A subclass whose plain ``def`` returns the coroutine ``super()``'s send makes."""
+
+    @override
+    def handle_async_request(self, request: httpx2.Request) -> CoroutineType[Any, Any, httpx2.Response]:
+        return super().handle_async_request(request)
+
+
+def _without_wraps[S, R](function: Callable[[S, httpx2.Request], R]) -> Callable[[S, httpx2.Request], R]:
+    """Wrap a method in a plain function that calls it, as a tracing decorator written without ``functools.wraps``."""
+
+    def traced(self: S, request: httpx2.Request) -> R:
+        return function(self, request)
+
+    return traced
+
+
+class _UnwrappedSend(_CountingNetwork):
+    """A network whose async send is behind a decorator that keeps no ``__wrapped__``."""
+
+    @override
+    @_without_wraps
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        return await super().handle_async_request(request)
+
+
+class _Awaiting:
+    """A decorator written as a class, whose async ``__call__`` awaits the method it holds, bound as methods are."""
+
+    def __init__(self, method: Callable[..., Coroutine[Any, Any, httpx2.Response]]) -> None:
+        """Hold *method*."""
+        self._method = method
+
+    def __get__(
+        self, instance: object, owner: type | None = None
+    ) -> Callable[..., CoroutineType[Any, Any, httpx2.Response]]:
+        """Bind to *instance*, as a function does."""
+        return self if instance is None else MethodType(self, instance)
+
+    async def __call__(self, *args: object) -> httpx2.Response:
+        """Await the method."""
+        return await self._method(*args)
+
+
+class _ClassDecoratedSend(_CountingNetwork):
+    """A network whose async send is behind a decorator written as a class."""
+
+    @override
+    @_Awaiting
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        return await _CountingNetwork.handle_async_request(self, request)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_Delegating, _SuperSend, _UnwrappedSend, _ClassDecoratedSend],
+    ids=["def-returning-another-transports", "def-returning-supers", "decorator-without-wraps", "decorator-class"],
+)
+async def test_a_transport_whose_send_makes_what_is_awaited_is_taken_in_any_shape(
+    build: Callable[[], _Delegating | _CountingNetwork],
+) -> None:
+    """Take a transport whose ``handle_async_request`` returns what the client awaits, whatever writes it, and send.
+
+    Each was refused where ``HttpOptions`` was built, as not async, though it ran in 0.15.0: a plain ``def`` that hands
+    back another transport's coroutine, or ``super()``'s, and an ``async def`` behind a decorator without
+    ``functools.wraps`` or written as a class. A plain function is judged by what its call returns, at the call.
+    """
+    network = build()
+    async with Client(base_url=_BASE, policy=CallPolicy(rate=_RATE), http=HttpOptions(transport=network)) as client:
+        await client.get("a", expect=nothing)
+    assert network.sends == 1
+
+
 def _answer_at_once(self: object, request: httpx2.Request) -> httpx2.Response:
     """Answer *request* with a 200 there and then, as a ``handle_async_request`` written with ``def`` does."""
     del self
     return httpx2.Response(200, request=request)
 
 
-def test_a_transport_whose_send_is_not_async_is_refused_where_it_is_given() -> None:
-    """Refuse a ``handle_async_request`` written with ``def``: it failed at the first call, its response awaited."""
-    transport = type("_SyncSend", (httpx2.AsyncBaseTransport,), {"handle_async_request": _answer_at_once})()
+async def test_a_transport_whose_send_answers_at_once_fails_its_first_call_naming_it() -> None:
+    """Raise ``TypeError`` naming the transport whose ``handle_async_request`` returns a response, not an awaitable.
+
+    It failed as ``'Response' object can't be awaited``, naming no transport.
+    """
+    transport = type("_AtOnce", (httpx2.AsyncBaseTransport,), {"handle_async_request": _answer_at_once})()
     message = (
-        r"^transport= takes an httpx2\.AsyncBaseTransport with an async def handle_async_request\(self, request\) "
-        r"\(got _SyncSend, whose handle_async_request is not async\): the client awaits the response it returns$"
+        r"^the transport _AtOnce returned Response from handle_async_request, which cannot be awaited: write "
+        r"async def handle_async_request\(self, request\), since the client awaits the response it returns$"
     )
-    with pytest.raises(TypeError, match=message):
-        HttpOptions(transport=transport)
+    async with Client(base_url=_BASE, policy=CallPolicy(rate=_RATE), http=HttpOptions(transport=transport)) as client:
+        with pytest.raises(TypeError, match=message):
+            await client.get("a", expect=nothing)
 
 
-def _traced[**P, R](function: Callable[P, R]) -> Callable[P, R]:
-    """Wrap *function* in a plain one, as a tracing decorator does with ``functools.wraps``, naming what it wraps."""
-
-    @functools.wraps(function)
-    def traced(*args: P.args, **kwargs: P.kwargs) -> R:
-        return function(*args, **kwargs)
-
-    return traced
-
-
-class _TracedNetwork(_CountingNetwork):
-    """A network whose async ``handle_async_request`` is behind a plain decorator, whose wrapper makes its coroutine."""
+class _SyncBody(httpx2.SyncByteStream):
+    """A body read with ``for``, as a sync HTTP library hands one over."""
 
     @override
-    @_traced
+    def __iter__(self) -> Iterator[bytes]:
+        yield b"{}"
+
+
+class _SyncAnswer(httpx2.AsyncBaseTransport):
+    """An async transport that answers with a sync body, as a wrapper of a sync HTTP library may."""
+
+    @override
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
-        return await super().handle_async_request(request)
+        return httpx2.Response(200, stream=_SyncBody(), request=request)
 
 
-async def test_a_transports_async_send_behind_a_plain_decorator_is_taken() -> None:
-    """Take a ``handle_async_request`` a plain decorator wraps, judged by the async function it wraps, and send."""
-    network = _TracedNetwork()
-    await Client(base_url=_BASE, policy=CallPolicy(rate=_RATE), http=HttpOptions(transport=network)).get(
-        "a", expect=nothing
+async def test_a_transport_answering_with_a_sync_body_fails_the_call_naming_it() -> None:
+    """Raise ``TypeError`` naming the transport for a response whose stream is sync: httpx2's own was a bare assert."""
+    message = (
+        r"^the transport _SyncAnswer answered with a response whose stream is _SyncBody, not an "
+        r"httpx2\.AsyncByteStream: build it with content=, text= or json=, or over an httpx2\.AsyncByteStream, "
+        r"since the client reads the body without blocking$"
     )
-    assert network.sends == 1
+    client = Client(base_url=_BASE, policy=CallPolicy(rate=_RATE), http=HttpOptions(transport=_SyncAnswer()))
+    async with client:
+        with pytest.raises(TypeError, match=message):
+            await client.get("a", expect=nothing)
 
 
 def test_an_installed_copy_reports_its_distributions_version() -> None:

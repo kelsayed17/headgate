@@ -443,8 +443,23 @@ async def _public_names(host: str, port: int) -> Sequence[str]:
     return (_PUBLIC,)
 
 
-def test_an_async_resolver_behind_functools_cache_is_refused_where_it_is_given() -> None:
-    """Refuse an async resolver behind ``functools.cache``, saying why, as an async sleep behind one is refused.
+def _awaited[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap *function* in an async one that awaits it, as an async tracing decorator does with ``functools.wraps``."""
+
+    @functools.wraps(function)
+    async def awaited(*args: P.args, **kwargs: P.kwargs) -> R:
+        return await function(*args, **kwargs)
+
+    return awaited
+
+
+@pytest.mark.parametrize(
+    "resolver",
+    [functools.cache(_public_names), _awaited(functools.cache(_public_names))],
+    ids=["cache", "cache-under-an-async-decorator"],
+)
+def test_an_async_resolver_behind_functools_cache_is_refused_where_it_is_given(resolver: object) -> None:
+    """Refuse an async resolver behind ``functools.cache``, under an async decorator too, saying why.
 
     It was taken: its first lookup answered, and the second, of the same name, raised ``cannot reuse already awaited
     coroutine``, since the cache handed back the coroutine the first one had awaited.
@@ -455,7 +470,7 @@ def test_an_async_resolver_behind_functools_cache_is_refused_where_it_is_given()
         r"can be awaited once$"
     )
     with pytest.raises(TypeError, match=message):
-        SecurityOptions(block_private_hosts=True, resolver=functools.cache(_public_names))
+        SecurityOptions(block_private_hosts=True, resolver=cast("Any", resolver))
 
 
 class _AsyncCache:

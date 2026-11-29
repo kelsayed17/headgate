@@ -78,7 +78,7 @@ SECRET_QUERY_PARAMS: Final = frozenset(
         "password",
         "passwd",
         "pwd",
-        # tokens (OAuth 2.0, OpenID Connect, sessions, one-time passwords)
+        # tokens (OAuth 2.0, OpenID Connect, sessions)
         "token",
         "accesstoken",
         "authtoken",
@@ -89,7 +89,15 @@ SECRET_QUERY_PARAMS: Final = frozenset(
         "session",
         "sessionid",
         "crumb",
+        # one-time codes: a one-time password (otp, totp) under each name a second factor's check takes it
         "otp",
+        "otpcode",
+        "otptoken",
+        "totp",
+        "onetimepassword",
+        "passcode",
+        "mfacode",
+        "verificationcode",
         # what an OAuth grant sends the token endpoint as its credential: the JWT bearer grant's assertion, token
         # exchange's subject and actor tokens, the device grant's code and PKCE's verifier. Not "code", the
         # authorization code's name: far too common a name (a country, currency or error code) to redact everywhere.

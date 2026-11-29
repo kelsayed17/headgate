@@ -113,32 +113,35 @@ def layers_of(function: Callable[..., object], *, unwrap: bool = True) -> Iterat
             return
 
 
-def _cached(layer: object) -> Callable[..., object] | None:
-    """Return the function *layer* keeps the answers of, when it is a ``functools.cache`` or a method of one."""
+def _cache_of(layer: object) -> tuple[Callable[..., object], str] | None:
+    """Return what *layer* keeps the answers of, and its name, when it is a functools cache or a method of one."""
     cache = getattr(layer, "__func__", layer)
-    return cache.__wrapped__ if isinstance(cache, _lru_cache_wrapper) else None
+    if not isinstance(cache, _lru_cache_wrapper):
+        return None
+    # functools.cache is lru_cache(maxsize=None): nothing but the size tells the two apart.
+    unbounded = cache.cache_parameters()["maxsize"] is None
+    return cache.__wrapped__, "functools.cache" if unbounded else "functools.lru_cache"
 
 
 def _judged(layer: object) -> bool | None:
     """Return whether *layer*, as it is, is async, or ``None`` for a plain layer, which is judged by what it calls."""
     if inspect.iscoroutinefunction(layer):
         return True
-    if inspect.isgeneratorfunction(layer) or inspect.isasyncgenfunction(layer) or _cached(layer) is not None:
+    if inspect.isgeneratorfunction(layer) or inspect.isasyncgenfunction(layer) or _cache_of(layer) is not None:
         return False
     return None
 
 
-def _deciding(function: Callable[..., object], *, unwrap: bool) -> object:
-    """Return the first layer of *function* that is not plain (:func:`is_async`), or ``None`` when none is."""
+def _calls(function: Callable[..., object], *, unwrap: bool) -> Iterator[object]:
+    """Yield each layer of *function* (:func:`layers_of`), each followed by the layers of what Python calls it through.
+
+    That is its class's ``__call__``, and a method's function's: a plain function's is a slot wrapper, which decides
+    nothing, while a decorator written as a class has one of its own, a coroutine function, say.
+    """
     for layer in layers_of(function, unwrap=unwrap):
-        if _judged(layer) is not None:
-            return layer
-        if not inspect.isroutine(layer):
-            # Python calls an object through its class's __call__, whose layers are judged as the object's are.
-            for call in layers_of(type(layer).__call__, unwrap=unwrap):
-                if _judged(call) is not None:
-                    return call
-    return None
+        yield layer
+        called = layer.__func__ if inspect.ismethod(layer) else layer
+        yield from layers_of(type(called).__call__, unwrap=unwrap)
 
 
 def is_async(function: Callable[..., object], *, unwrap: bool) -> bool:
@@ -148,35 +151,37 @@ def is_async(function: Callable[..., object], *, unwrap: bool) -> bool:
     is async, whatever it wraps (an async wrapper that runs a blocking function in a thread, say); a generator function
     of either kind is not, whatever it wraps, nor is a ``functools.cache`` (or ``lru_cache``), which hands every equal
     call the coroutine the first one made. An object is called through its class's ``__call__``, which is what Python
-    calls, and its layers are judged by the same rules. Only a layer that is none of these is judged by the next: a
-    ``functools.partial``'s function, which it calls as it is, and with *unwrap* the function a plain wrapper calls,
-    so a sleep or a resolver behind a logging decorator is the async function it decorates. Without, a plain wrapper is
-    not async, since it may hand the coroutine to a task. A class is not, since calling it builds an instance, whatever
-    its own ``__call__``.
+    calls, and a method through its function's, a decorator written as a class included, and their layers are judged by
+    the same rules. Only a layer that is none of these is judged by the next: a ``functools.partial``'s function, which
+    it calls as it is, and with *unwrap* the function a plain wrapper calls, so a sleep or a resolver behind a logging
+    decorator is the async function it decorates. Without, a plain wrapper is not async, since it may hand the
+    coroutine to a task. A class is not, since calling it builds an instance, whatever its own ``__call__``.
     """
-    return _judged(_deciding(function, unwrap=unwrap)) is True
+    deciding = next((layer for layer in _calls(function, unwrap=unwrap) if _judged(layer) is not None), None)
+    return _judged(deciding) is True
 
 
 def check_async(option: str, function: Callable[..., object], wanted: str, *, harm: str) -> None:
     """Refuse *function* for *option* unless calling it makes a coroutine (:func:`is_async`, unwrapped).
 
     :raises TypeError: naming *option*, what it takes (*wanted*) and *function*: an async function behind a
-        ``functools.cache``, whose coroutine an equal call gets again, spent, or else a function that is not async,
-        whose *harm* it says.
+        ``functools.cache`` or ``lru_cache`` anywhere among its layers, an async decorator over it included, whose
+        coroutine an equal call gets again, spent, or else a function that is not async, whose *harm* it says.
     """
-    layer = _deciding(function, unwrap=True)
-    if _judged(layer) is True:
-        return
     name = callable_name(function)
-    cached = _cached(layer)
-    if cached is not None and is_async(cached, unwrap=True):
-        msg = (
-            f"{option}= takes {wanted} (got {name}, behind functools.cache): functools.cache caches the coroutine a "
-            "call makes, which can be awaited once"
-        )
-    else:
+    for layer in _calls(function, unwrap=True):
+        if (cache := _cache_of(layer)) is None:
+            continue
+        cached, kind = cache
+        if is_async(cached, unwrap=True):
+            msg = (
+                f"{option}= takes {wanted} (got {name}, behind {kind}): {kind} caches the coroutine a call makes, "
+                "which can be awaited once"
+            )
+            raise TypeError(msg)
+    if not is_async(function, unwrap=True):
         msg = f"{option}= takes {wanted} (got {name}, which is not async): {harm}"
-    raise TypeError(msg)
+        raise TypeError(msg)
 
 
 @final

@@ -78,11 +78,24 @@ def test_an_oauth_grants_own_credential_is_redacted(name: str) -> None:
     assert sanitize_url(url) == f"https://login.example.test/token?{name}=***&scope=read"
 
 
-def test_a_one_time_password_is_redacted() -> None:
-    """Redact ``otp``, the one-time password a verification endpoint takes, which an error showed as it was sent."""
-    assert is_secret_param("OTP")
-    assert sanitize_url("https://api.example.test/verify?user=1&otp=123456") == (
-        "https://api.example.test/verify?user=1&otp=***"
+@pytest.mark.parametrize(
+    "name",
+    [
+        "otp",
+        "OTP",
+        "otp_code",
+        "otpToken",
+        "totp",
+        "one_time_password",
+        "passcode",
+        "mfa_code",
+        "verification_code",
+    ],
+)
+def test_a_one_time_code_is_redacted(name: str) -> None:
+    """Redact the one-time code a verification endpoint takes, under each name it goes by: it showed as it was sent."""
+    assert sanitize_url(f"https://api.example.test/verify?user=1&{name}=123456") == (
+        f"https://api.example.test/verify?user=1&{name}=***"
     )
 
 

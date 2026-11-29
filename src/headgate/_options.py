@@ -695,9 +695,10 @@ class HttpOptions:
       its own TLS, pool and proxy: ``ssl_context``, ``limits`` and ``proxy`` configure only the default transport, an
       HTTP/2 ``httpx2.AsyncHTTPTransport``. The client closes the transport when it closes; a curl transport that
       several clients share is closed with the last of them, and ``Client()`` raises ``ValueError`` on a closed one.
-      Its ``handle_async_request`` is an ``async def``: one written with ``def`` raises ``TypeError`` here. It answers
-      with a response whose stream is an ``httpx2.AsyncByteStream`` (one built with ``content=`` or ``json=`` is),
-      since httpx2 fails a sync stream with a bare ``AssertionError``, and it raises httpx2's exceptions
+      Its ``handle_async_request`` returns what the client awaits: an ``async def``'s coroutine, or the one a plain
+      ``def`` hands back from another transport (``super()``'s, say). It answers with a response whose stream is an
+      ``httpx2.AsyncByteStream`` (one built with ``content=`` or ``json=`` is); a call that returns a response itself,
+      or one over a sync stream, raises ``TypeError`` naming the transport. It raises httpx2's exceptions
       (``httpx2.ConnectError``, ``httpx2.ReadTimeout``) or an ``OSError`` for a network failure, which the retry policy
       judges and the client raises as ``TransportError``: anything else, another library's error, fails the call as it
       is.
@@ -813,20 +814,16 @@ class HttpOptions:
             raise ValueError(msg)
 
     def _check_transport(self) -> None:
-        """Refuse an upstream-httpx transport, one that cannot be awaited, and default-transport settings beside one."""
+        """Refuse an upstream-httpx transport, and default-transport settings next to a custom transport.
+
+        Its send is not judged here: a plain ``def`` may return the coroutine of another transport's, which only its
+        call shows (see ``SendTrackingTransport``).
+        """
         if self.transport is None:
             if self.proxy is not None:
                 _check_proxy(self.proxy)
             return
         reject_upstream_httpx(self.transport, what="transport")
-        # Unwrapped: a plain tracing decorator's wrapper returns the coroutine of the async send it wraps.
-        if not is_async(self.transport.handle_async_request, unwrap=True):
-            msg = (
-                "transport= takes an httpx2.AsyncBaseTransport with an async def handle_async_request(self, request) "
-                f"(got {type(self.transport).__qualname__}, whose handle_async_request is not async): the client "
-                "awaits the response it returns"
-            )
-            raise TypeError(msg)
         configured = [
             name
             for name, is_set in (

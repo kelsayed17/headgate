@@ -140,13 +140,15 @@ requests and credentials may go:
 `ssl_context`, `limits` and `proxy` configure the default transport, so passing any of them with `transport=` is a
 `ValueError`; a custom transport owns its own TLS, pool and proxy. The SSRF guard cannot be combined with `proxy=`.
 
-A custom transport is an `httpx2.AsyncBaseTransport` whose `handle_async_request` is an `async def`: one written
-with `def` raises `TypeError` where `HttpOptions` is built, since the client awaits the response it returns. It answers
-with a response whose stream is an `httpx2.AsyncByteStream`, as one built with `content=`, `text=` or `json=` is: a
-sync stream (`httpx2.SyncByteStream`) fails the call with httpx2's bare `AssertionError`. It raises a network failure
-as one of httpx2's exceptions (`httpx2.ConnectError`, `httpx2.ReadTimeout`, any `httpx2.TransportError`) or an
-`OSError`, which the retry policy judges and the client raises as `TransportError`. Anything else fails the call as it
-is, so a transport that wraps another HTTP library raises httpx2's exception for that library's own
+A custom transport is an `httpx2.AsyncBaseTransport` whose `handle_async_request` returns what the client awaits: an
+`async def`'s coroutine, or the coroutine a plain `def` hands back from another transport (one it wraps, or
+`super().handle_async_request(request)`). It answers with a response whose stream is an `httpx2.AsyncByteStream`, as
+one built with `content=`, `text=` or `json=` is. A call that returns a response itself, from a `def` that answers at
+once, and a response over a sync stream (`httpx2.SyncByteStream`) each raise `TypeError` naming the transport, at the
+call: how it is written cannot tell, since a plain `def` may return a coroutine. It raises a network failure as one of
+httpx2's exceptions (`httpx2.ConnectError`, `httpx2.ReadTimeout`, any `httpx2.TransportError`) or an `OSError`, which
+the retry policy judges and the client raises as `TransportError`. Anything else fails the call as it is, so a
+transport that wraps another HTTP library raises httpx2's exception for that library's own
 (`httpx2.RemoteProtocolError` for aiohttp's `ServerDisconnectedError`, say).
 
 The default pool (10 connections) sustains about 33 requests a second at 300 ms each; a client budgeted above that
