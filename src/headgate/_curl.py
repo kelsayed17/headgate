@@ -528,7 +528,9 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
                 url=str(request.url),
                 data=body,
                 headers=headers.raw,
-                timeout=_curl_timeout(request.extensions.get("timeout", {})),
+                # The call's own timeouts, not those its deadline cut: curl keeps them for the whole transfer, a
+                # stream's body included, while the call's deadline bounds waiting for the head.
+                timeout=_curl_timeout(dict(CallContext.requested_timeouts(request))),
                 stream=True,
             )
         except _RequestError as exc:

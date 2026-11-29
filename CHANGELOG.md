@@ -6,6 +6,15 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Fixed
+
+- A `stream()` or `events()` read after the head timed out at the call's deadline, rather than by the per-read
+  timeout the streaming guide promises, when a `SigningAuth` signed the request (new in 0.13.1), when a hedge answered
+  it, or over curl. The retry layer gives the call's own timeout back once the head has arrived, but it did so on its
+  own request alone, and curl took the timeout the deadline had cut when it sent the request. The signed copy now
+  keeps the request's own extensions, a hedge gets the call's timeout back too, and curl is handed the call's own
+  timeouts, the deadline still bounding the wait for the head.
+
 ## [0.13.1] - 2026-11-29
 
 Fixes found reviewing 0.13.0, most of them in how a request's body travels the stack, and one security fix. A body
