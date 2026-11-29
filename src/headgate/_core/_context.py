@@ -198,6 +198,10 @@ class CallContext:
         """What the deadline had left when the call first went to the network (``None``: not yet, or no deadline)."""
         return self._first_send_left
 
+    def forget_first_send(self) -> None:
+        """Forget the call's first send, a 429 having answered it: the next send counts as the first."""
+        self._first_send_left = None
+
     def mark_sending(self) -> None:
         """Record that one of the call's attempts goes to the network now; the first sets :attr:`first_send_left`."""
         if self._first_send_left is None:

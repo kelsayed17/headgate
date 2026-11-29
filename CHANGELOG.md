@@ -57,7 +57,7 @@ change the public API; such changes are listed under **Changed** and **Removed**
   origin's breaker, so calls queued on a paced rate budget, each sent with a sliver of its deadline, opened the
   breaker against an origin that answered every call it was given time for. Such a cut records nothing. Once the call
   has gone to the network, its attempts' time there is the origin's, so an origin that hangs still counts, a retry cut
-  off after the first attempt timed out included.
+  off after the first attempt timed out included; the wait a 429 asks for is the client's, as a 429 records nothing.
 
 ## [0.13.3] - 2026-11-29
 

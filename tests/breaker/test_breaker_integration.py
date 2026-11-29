@@ -406,6 +406,49 @@ async def test_a_deadline_cut_counts_when_the_calls_first_send_held_most_of_the_
     assert (origin.sends, table_of(registry).breaker_for(_URL).failure_count) == (2, 1)
 
 
+class _ThrottlesThenHangs(httpx2.AsyncBaseTransport):
+    """An origin that answers its first request with a 429 asking for *wait* seconds, then hangs on the test clock."""
+
+    def __init__(self, clock: TestClock, wait: float) -> None:
+        """Throttle once for *wait* seconds, then hang on *clock*."""
+        self._clock = clock
+        self._wait = wait
+        self.sends = 0
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.sends += 1
+        if self.sends == 1:
+            return httpx2.Response(429, headers={"retry-after-ms": str(int(self._wait * 1000))})
+        await self._clock.sleep(3600.0)
+        return httpx2.Response(200)
+
+
+async def test_a_deadline_cut_after_a_429_counts_only_the_time_since_the_wait_it_asked_for() -> None:
+    """Record nothing for a retry the deadline cut short after the wait a 429 asked for left it a sliver.
+
+    A 429 records nothing, but the wait it asked for was counted as the origin's, so an origin that throttled and then
+    answered slowly opened its breaker.
+    """
+    clock = TestClock(random=lambda: 1.0)
+    origin = _ThrottlesThenHangs(clock, 0.6)
+    with clock.install():
+        client = Client(
+            base_url=_URL,
+            policy=CallPolicy(
+                rate=Rate.per_second(1000), retry=RetryPolicy(attempts=2), breaker=BreakerPolicy(), deadline=1.0
+            ),
+            http=HttpOptions(transport=origin),
+        )
+
+    with pytest.raises(ClientTimeoutError, match="deadline exceeded"):
+        await client.get("x", expect=RESPONSE)
+
+    registry = breakers_of(client)
+    assert registry is not None
+    assert (origin.sends, table_of(registry).breaker_for(_URL).failure_count) == (2, 0)
+
+
 async def test_a_retried_request_counts_one_failure(breaker: CircuitBreaker) -> None:
     """Record one verdict per fetch, however many times the retry layer re-sent it."""
     transport = _ScriptedTransport(503)

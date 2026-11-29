@@ -173,13 +173,18 @@ class SendTrackingTransport(httpx2.AsyncBaseTransport):
         progress.mark_dispatched()
         context.mark_sending()
         try:
-            return await self._transport.handle_async_request(request)
+            response = await self._transport.handle_async_request(request)
         finally:
             request.stream = stream
             if chained is None:
                 del request.extensions[_TRACE]
             else:
                 request.extensions[_TRACE] = chained
+        if response.status_code == httpx2.codes.TOO_MANY_REQUESTS:
+            # The origin's pushback, which records nothing: the wait it asks for is the client's, so the send after it
+            # counts as the call's first (see CallContext.first_send_left).
+            context.forget_first_send()
+        return response
 
     @override
     async def aclose(self) -> None:

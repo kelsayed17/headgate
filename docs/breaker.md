@@ -53,7 +53,8 @@ turn, a middleware, a token mint): the origin was given the lesser part of the d
 about it, and calls queued on a paced budget, each sent with a sliver of its deadline, would otherwise open the breaker
 against an origin that answers them all in time. Once the call has gone to the network, the time its attempts take
 there, a retry's and a hedge's included, is the origin's: a retry cut off by the deadline after the first attempt
-timed out counts.
+timed out counts. The wait a 429 asks for is not, as a 429 records nothing: the send after it counts as the call's
+first.
 
 ## Sharing and keying
 
