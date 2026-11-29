@@ -12,7 +12,7 @@ sending again cannot cure says ``False``. The two rate-budget refusals are pinne
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import httpx2
 import pytest
@@ -20,15 +20,18 @@ import pytest
 from headgate import (
     AuthError,
     BreakerPolicy,
+    CachedTokenAuth,
     CallPolicy,
     Client,
     ClientError,
     HttpOptions,
     IdempotencyKeys,
     Json,
+    Minted,
     RateLimitError,
     RetryPolicy,
     SecurityOptions,
+    TransportError,
     UpstreamStatusError,
     as_bytes,
     body_reader,
@@ -45,9 +48,10 @@ from headgate.errors import (
 from headgate.pagination import Offset
 from headgate.retry import Backoff
 from headgate.testing import ConnectFail, FakeTransport, FaultyTransport, Respond
+from tests.support.tokens import premint
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from headgate import RequestOptions
     from headgate.testing import Reply, Step
@@ -374,3 +378,63 @@ async def test_a_get_whose_redirect_fails_stays_retryable() -> None:
     error = await _raised(client.get("orders", expect=nothing))
 
     assert error.retryable is True
+
+
+# An answer a server gives without taking the request: a 401 an auth re-sends after, a 307 or 308.
+
+
+class _Remints(CachedTokenAuth):
+    """Mints a fresh token whenever asked, so a 401 on the stale one it is seeded with is answered by a re-send."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        yield Minted("fresh", 3600.0)
+
+
+async def test_a_post_whose_auth_re_send_never_connected_is_retryable() -> None:
+    """Say a POST is retryable when the server refused it 401 and the auth's re-send failed before writing a byte.
+
+    A 401 says the request was not applied, so no send of the call was processed: sending it again is safe.
+    """
+    network = FaultyTransport(schedule=[Respond(401), ConnectFail(), ConnectFail()])
+    client = Client(
+        base_url=_BASE,
+        auth=premint(_Remints(), "stale"),
+        policy=CallPolicy(retry=_ONCE_MORE),
+        http=HttpOptions(transport=network),
+    )
+
+    error = await _raised(client.post("orders", expect=nothing, body=_ORDER))
+
+    assert type(error) is TransportError
+    assert (error.retryable, error.sent) == (True, True)
+    assert [call.headers["Authorization"] for call in network.calls] == ["Bearer stale", "Bearer fresh", "Bearer fresh"]
+    assert [call.bytes_sent for call in network.calls[1:]] == [0, 0], "neither re-send wrote a byte"
+
+
+@pytest.mark.parametrize("status", [httpx2.codes.TEMPORARY_REDIRECT, httpx2.codes.PERMANENT_REDIRECT])
+async def test_a_post_redirected_elsewhere_whose_next_send_never_connected_is_retryable(status: int) -> None:
+    """Say a POST is retryable when a 307 or 308 asked for it elsewhere and the send there failed before writing.
+
+    The redirect asks for the same request at another URI, so no server took it: it is as safe to send again as a
+    POST that never connected.
+    """
+    moved = Respond(status, headers={"Location": "/orders/1"})
+    network = FaultyTransport(schedule=[moved, ConnectFail(), ConnectFail()])
+
+    error = await _raised(_client(503, http=HttpOptions(transport=network)).post("orders", expect=nothing, body=_ORDER))
+
+    assert type(error) is TransportError
+    assert (error.retryable, error.sent) == (True, True)
+    assert [httpx2.URL(call.url).path for call in network.calls] == ["/orders", "/orders/1", "/orders/1"]
+    assert [call.bytes_sent for call in network.calls[1:]] == [0, 0], "neither send there wrote a byte"
+
+
+async def test_a_post_redirected_elsewhere_that_was_answered_there_is_not_retryable() -> None:
+    """Keep a POST unretryable once the server a 307 sent it to may have taken it: its 503 came after the write."""
+    moved = Respond(httpx2.codes.TEMPORARY_REDIRECT, headers={"Location": "/orders/1"})
+    network = FaultyTransport(schedule=[moved, Respond(503)])
+
+    error = await _raised(_client(503, http=HttpOptions(transport=network)).post("orders", expect=nothing, body=_ORDER))
+
+    assert (error.retryable, error.sent) == (False, True)

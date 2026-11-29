@@ -86,7 +86,11 @@ pause lasts at most an hour, long enough for an hourly quota's reset, so one hos
 `Retry-After` dated in the year 9999, cannot stop every client sharing the budget for good. A call whose deadline
 would pass before the pause ends does not wait: it raises `RateLimitError` at once, with `retry_after` set to the time
 left in the pause, `retryable=True`, `sent=False` and `status_code=None`: the call it refuses got no response, so it
-carries no status of its own rather than that of the response that asked for the pause.
+carries no status of its own rather than that of the response that asked for the pause. A pause that refuses a
+redirect's send comes after the call's own request was sent, so the error says `sent=True`, and it is `retryable` as
+the call stands: after a 303 answering a POST, only for an idempotent method or an idempotency key you gave the call;
+after a 307 or 308, which asks for the same request elsewhere, as before (see
+[what retryable means](retries.md#what-retryable-means)).
 
 ## Adaptive throttling
 

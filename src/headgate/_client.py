@@ -164,6 +164,7 @@ from headgate.ratelimit._rate import Rate
 from headgate.retry._policy import (
     FRESH_KEY,
     NETWORK_ERRORS,
+    PROCESSED,
     REPLAYABLE_BODY,
     RETRY_OUTCOME,
     RETRY_POLICY,
@@ -1163,9 +1164,10 @@ class Client:
         (:func:`~headgate._core.keep_deadline`), so everything in it (rate-budget waits, every attempt and backoff, auth
         hops, the body read) counts. A deadline is a timeout, which sending again later may beat, so the error is
         retryable when sending the call again is safe as it stands (:meth:`_safe_to_send_again`): no send of it may
-        have reached the server (it waited for a ``max_in_flight`` slot, say, or for its auth to mint), or its method
-        is idempotent, or it carries a key the caller gave it. That is the call's state when the deadline passed,
-        wherever it cut (a first attempt, a retry, the body read), not the retry policy's verdict on an attempt before.
+        have been processed (it waited for a ``max_in_flight`` slot, say, or for its auth to mint, or a 401 or a 307
+        answered what it sent), or its method is idempotent, or it carries a key the caller gave it. That is the call's
+        state when the deadline passed, wherever it cut (a first attempt, a retry, the body read), not the retry
+        policy's verdict on an attempt before.
         """
         deadline = prepared.context.deadline
         if deadline is None:
@@ -1392,11 +1394,14 @@ class Client:
     def _safe_to_send_again(self, prepared: _Prepared) -> bool:
         """Return whether sending *prepared*'s call again is safe as it stands, for a failure re-sending may cure.
 
-        It is when no send of the call may have reached the server, whatever its method; once one may have (a redirect
-        answered it, say), only when its method is idempotent or it carries a key the caller gave it (``repeatable``).
+        It is while no send of the call may have been processed (:data:`~headgate.retry._policy.PROCESSED`: none
+        reached the server, or a 401, a 307 or a 308 answered what did), whatever its method; once one may have been
+        (a 303 answered it, say), only when its method is idempotent or it carries a key the caller gave it
+        (``repeatable``).
         """
         context = prepared.context
-        return not context.sent or repeatable(context, prepared.request, self._retry_under(context))
+        unprocessed = context.get(PROCESSED) is not True
+        return unprocessed or repeatable(context, prepared.request, self._retry_under(context))
 
 
 def _mark_body(context: CallContext, body: Lowered, *, given: bool) -> None:

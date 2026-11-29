@@ -41,18 +41,20 @@ below act on it as well as the outer timer:
   raises `ClientTimeoutError` at once, naming it as never sent, with `attempts=0`, `retryable=True` and `retry_after`
   the wait it was refused. On a retry, the call ends with the failure it already has, noted `deadline exhausted`, and a
   hedge is simply not sent;
-- a redirect's first send that either refusal stops comes after the call's own request was sent and answered, so the
-  call raises the same error, `retryable` only for an idempotent method or an idempotency key you gave it, and a
+- a redirect's first send that either refusal stops comes after the call's own request was sent, so a
   `ClientTimeoutError` names the attempt it did not send (`POST orders: the rate budget's turn in 60s comes after the
-  call's deadline, before attempt 2 was sent`) rather than saying the call was never sent;
+  call's deadline, before attempt 2 was sent`) rather than saying the call was never sent. When a server took that
+  request (a 303 answering a POST), either error is `retryable` only for an idempotent method or an idempotency key you
+  gave it; after a 307 or 308, which asks for the same request elsewhere, as on the call's first send;
 - after a rate-budget wait the send's timeouts are cut again, to what the wait left.
 
 A deadline that passes before the request is sent (waiting for an in-flight slot, say) says so too:
 `GET item/3: deadline exceeded after 3s, before attempt 1 was sent`, with `attempts` counting only the sends made.
 
 A deadline is a timeout, which sending again later may beat, so its `ClientTimeoutError` is `retryable` when sending
-the call again is safe as it stands: when nothing of the call can have reached the server (it waited for a
-`max_in_flight` slot, or for its auth to mint a token), whatever its method, and otherwise when its method is
+the call again is safe as it stands: while no send of the call may have been processed, whatever its method (nothing
+of it reached the server, as when it waited for a `max_in_flight` slot or for its auth to mint a token, or what did was
+answered 401, 307 or 308, which no server sends once it took the request), and otherwise when its method is
 idempotent or it carries an idempotency key you gave it. That holds wherever the deadline cut: a GET cut off on its
 first attempt, after a 503, or in its body read is retryable, while a POST whose retry wrote its body is not, though
 its first send never connected.

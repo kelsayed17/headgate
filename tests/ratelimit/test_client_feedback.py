@@ -207,8 +207,9 @@ class _Refusal:
 @pytest.mark.parametrize(
     "call",
     [
-        pytest.param(_Redirected("POST", 303, retryable=False), id="POST"),
-        pytest.param(_Redirected("GET", 302, retryable=True), id="GET"),
+        pytest.param(_Redirected("POST", 303, retryable=False), id="POST-303"),
+        pytest.param(_Redirected("POST", 307, retryable=True), id="POST-307"),
+        pytest.param(_Redirected("GET", 302, retryable=True), id="GET-302"),
     ],
 )
 @pytest.mark.parametrize(
@@ -223,8 +224,8 @@ async def test_a_redirect_the_budget_cannot_send_in_time_is_judged_as_the_call(
 ) -> None:
     """Judge a redirect's hop the rate budget refused as the call it follows, which was sent and answered.
 
-    A POST a 303 answered may have been processed, so it is not retryable without a key the caller gave it; a GET is.
-    Neither error says the call was never sent.
+    A POST a 303 answered may have been processed, so it is not retryable without a key the caller gave it; one a 307
+    asked for elsewhere was taken by no server, so it is; a GET is. Neither error says the call was never sent.
     """
     moved = httpx2.Response(call.status, headers={"Location": "/orders/1", **refusal.headers})
     fake = FakeTransport().reply(call.method, "/orders", moved).reply("GET", "/orders/1", 200)

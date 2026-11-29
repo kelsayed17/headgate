@@ -120,19 +120,25 @@ class _HoldsTheRedirect:
         return await call_next(request)
 
 
-async def test_a_deadline_passing_once_part_of_the_call_was_sent_keeps_the_verdict_on_it() -> None:
-    """Leave ``retryable`` to the retry policy's verdict once a send of the call reached the server.
+@pytest.mark.parametrize(
+    ("status", "retryable"),
+    [pytest.param(303, False, id="303-took-the-POST"), pytest.param(307, True, id="307-asked-for-it-elsewhere")],
+)
+async def test_a_deadline_passing_before_a_redirects_send_judges_the_call_by_the_redirect(
+    status: int, *, retryable: bool
+) -> None:
+    """Judge a POST whose deadline passed while its redirect's send waited in a middleware by what the redirect says.
 
-    The POST's first send was answered with a redirect, and the deadline passed while the redirect's send waited in a
-    middleware: the POST reached the server, so without an idempotency key it is not safe to send again.
+    A 303 answers a POST the server took, so without an idempotency key it is not safe to send again; a 307 asks for
+    the same request elsewhere, so no server took it, and nothing of the redirect's send left.
     """
-    network = httpx2.MockTransport(lambda _r: httpx2.Response(307, headers={"Location": "/orders/new"}))
+    network = httpx2.MockTransport(lambda _r: httpx2.Response(status, headers={"Location": "/orders/new"}))
     client = Client(base_url=f"https://{_HOST}", http=HttpOptions(transport=network), middleware=(_HoldsTheRedirect(),))
 
     with pytest.raises(ClientTimeoutError, match="before attempt 2 was sent") as raised:
         await client.post("orders", expect=nothing, body=Json({"sku": "a"}), deadline=_SHORT)
 
-    assert (raised.value.sent, raised.value.retryable) == (True, False)
+    assert (raised.value.sent, raised.value.retryable) == (True, retryable)
 
 
 class _ConnectsThenHangs(httpx2.AsyncBaseTransport):

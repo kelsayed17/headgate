@@ -62,9 +62,10 @@ from headgate._core import (
     Timing,
 )
 from headgate.retry._budget import RetryLedger
-from headgate.retry._classify import Attempted, Verdict, classify, nothing_sent
+from headgate.retry._classify import Attempted, Verdict, classify, nothing_sent, untaken
 from headgate.retry._policy import (
     NETWORK_ERRORS,
+    PROCESSED,
     REPLAYABLE_BODY,
     RETRY_OUTCOME,
     RETRY_POLICY,
@@ -102,11 +103,16 @@ _UNSENT: Final = (BudgetBacklogError, BudgetPausedError)
 
 @dataclass(frozen=True, slots=True)
 class _Attempt:
-    """One send's result: the response or the exception, what classification made of it, and the request sent."""
+    """One send's result: the response or the exception, what classification made of it, and the request sent.
+
+    ``own`` is the call's verdict on it, as on the call's own request: whether sending the call again would be safe
+    after this result alone, before what the call's other sends did.
+    """
 
     result: httpx2.Response | Exception
     verdict: Verdict
     request: httpx2.Request
+    own: bool
 
     @property
     def retryable_failure(self) -> bool:
@@ -218,12 +224,10 @@ class _Sequence:
         self._keyed = is_keyed(context, request)
         # Judged by this request's own body: the GET a 303 makes of a one-shot upload carries an empty one in memory.
         self._replayable = context.get(REPLAYABLE_BODY) is not False or isinstance(request.stream, httpx2.ByteStream)
-        # The call as its error judges it: its own method, a key only the caller gave it, and what it may have done.
+        # The call as its error judges it: its own method, and a key only the caller gave it.
         self._call_method = context.info.method.upper()
         self._call_keyed = keyed_by_caller(context, request)
         self._repeatable = repeatable(context, request, policy)
-        # A later hop (a redirect's, an auth flow's re-send) follows an answer to the call's own request.
-        self._processed = context.sent
         self._retry_budget = budget
         self._sent = 0
         self._retries = 0
@@ -245,18 +249,32 @@ class _Sequence:
         """Return the call's own request as its error judges it, with one attempt's *progress*."""
         return Attempted(method=self._call_method, keyed=self._call_keyed, progress=progress)
 
+    def _safe(self) -> bool:
+        """Return whether the call is safe to send again whatever its sends did: repeatable, or none was processed.
+
+        A send that may have been processed (:data:`~headgate.retry._policy.PROCESSED`), on this hop or an earlier one,
+        leaves the call safe only as it stands: one the policy's own key had re-sent, or the call's own request a 303
+        answered, may have been, and a later call of a POST would repeat it under another key.
+        """
+        return self._repeatable or self._context.get(PROCESSED) is not True
+
+    def _mark(self, result: httpx2.Response | Exception, *, own: bool) -> None:
+        """Mark the call :data:`~headgate.retry._policy.PROCESSED` when *result* may follow a server taking the send.
+
+        It does unless the call's *own* verdict says no server can have (nothing written, a 425, a refused stream), or
+        the answer is one a server gives without taking the request (a 401, a 307 or 308: see ``untaken``).
+        """
+        if not (own or untaken(result)):
+            self._context.put(PROCESSED, value=True)
+
     def _outcome(self, attempt: _Attempt) -> RetryOutcome:
         """Return what the client reads of *attempt*, the call's latest: the call's verdict on it, and a judge of more.
 
-        The call stays retryable only while it is :func:`~headgate.retry._policy.repeatable` or none of its attempts
-        may have been processed: one the policy's own key had re-sent, or the call's own request a redirect answered,
-        may have been, and a later call of a POST would repeat it under another key.
+        The call stays retryable only while it is :func:`~headgate.retry._policy.repeatable` or no send of it may have
+        been processed (:meth:`_safe`).
         """
-        progress, verdict = self._context.progress, attempt.verdict
-        own = classify(attempt.result, self._as_call(progress), self._policy, now=self._wall_clock()).retryable
-        self._processed = self._processed or not own
-        retryable = own and (self._repeatable or not self._processed)
-        judge = self._judge(progress)
+        verdict, judge = attempt.verdict, self._judge(self._context.progress)
+        retryable = attempt.own and self._safe()
         return RetryOutcome(retryable, verdict.retry_after, judge, failure=verdict.failure, resends=verdict.retryable)
 
     def _judge(self, progress: SendProgress) -> Callable[[httpx2.Response | Exception], RetryOutcome]:
@@ -266,7 +284,7 @@ class _Sequence:
         holding the context back would leave every call's objects in a reference cycle, for the garbage collector.
         """
         attempted, as_call = self._attempted(progress), self._as_call(progress)
-        policy, wall_clock, safe = self._policy, self._wall_clock, self._repeatable or not self._processed
+        policy, wall_clock, safe = self._policy, self._wall_clock, self._safe()
 
         def judge(result: httpx2.Response | Exception) -> RetryOutcome:
             now = wall_clock()
@@ -308,6 +326,7 @@ class _Sequence:
             # cancelled while queued in the rate budget never reached the network, so it gives back what it paid.
             if not nothing_sent(progress, None):
                 context.mark_sent()
+                context.put(PROCESSED, value=True)
             context.add_note(f"{prefix}: cancelled after {_rounded(context.clock() - started)}")
             if paid and not progress.dispatched:
                 self._refund()
@@ -316,9 +335,12 @@ class _Sequence:
             SENDING.reset(sending)
         if not nothing_sent(progress, result):
             context.mark_sent()
-        verdict = classify(result, self._attempted(progress), self._policy, now=self._wall_clock())
+        now = self._wall_clock()
+        verdict = classify(result, self._attempted(progress), self._policy, now=now)
+        own = classify(result, self._as_call(progress), self._policy, now=now).retryable
+        self._mark(result, own=own)
         context.add_note(f"{prefix}: {_describe(result, verdict)} after {_rounded(context.clock() - started)}")
-        return _Attempt(result, verdict, request)
+        return _Attempt(result, verdict, request, own)
 
     async def _round(self, *, paid: bool = False) -> _Attempt:
         """Run one attempt: hedged when a hedge is configured and the request is idempotent with an in-memory body.

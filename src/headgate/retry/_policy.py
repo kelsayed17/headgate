@@ -11,8 +11,9 @@ request). Each value is frozen and validates on construction, so a bad configura
 The values the retry layer exchanges with the rest of the stack through a call's
 :class:`~headgate._core.CallContext` are declared here as slots: :data:`RETRY_POLICY` (a call's own policy),
 :data:`REPLAYABLE_BODY` (``False`` for a body that cannot be sent twice), :data:`FRESH_KEY` (the call's idempotency
-key is one the policy made, not the caller's) and :data:`RETRY_OUTCOME` (what the retry layer concluded about the call's
-last attempt, which the client folds into the error it raises).
+key is one the policy made, not the caller's), :data:`PROCESSED` (a send of the call may have been processed) and
+:data:`RETRY_OUTCOME` (what the retry layer concluded about the call's last attempt, which the client folds into the
+error it raises).
 """
 
 import math
@@ -49,6 +50,7 @@ __all__ = [
     "IDEMPOTENT_METHODS",
     "NETWORK_ERRORS",
     "NEVER_SENT_ERRORS",
+    "PROCESSED",
     "REPLAYABLE_BODY",
     "RETRY_OUTCOME",
     "RETRY_POLICY",
@@ -411,6 +413,11 @@ RETRY_POLICY = Slot[RetryPolicy]("retry")
 
 #: ``True`` when the call's idempotency key is a fresh one the policy's ``IdempotencyKeys`` made, not the caller's.
 FRESH_KEY = Slot[bool]("fresh_idempotency_key")
+
+#: ``True`` once a send of the call, on any hop, may have been processed: it may have written something, and nothing
+#: that answered it proves no server took it (a 425, a refused stream, a 401, a 307 or 308). Until then the call is safe
+#: to send again whatever its method.
+PROCESSED = Slot[bool]("processed")
 
 #: ``False`` when the call's body cannot be sent a second time (a one-shot stream); absent means replayable.
 REPLAYABLE_BODY = Slot[bool]("replayable_body")
