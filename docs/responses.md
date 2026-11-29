@@ -81,9 +81,12 @@ A reader's `repr` names its function, or the `name=` it was given. `Reader` rais
 cannot be called, and for a class, where it is written rather than at the first response: `Reader(str)` would return
 the response's `repr`. Its message names the reader the class stands for: `as_text` for `str`, `as_bytes` for
 `bytes`, `as_json` for `dict` and `list`, and a function, `Reader(lambda r: Cls(r))`, for a class built from a
-response. `expect=`, `Expect` and `conditional` take
+response. A reader is a synchronous function of the response, called once its body has arrived and never awaited, so
+`Reader` and `body_reader` raise `TypeError` for an `async def` function, or an object whose `__call__` is one, which
+would hand the call a coroutine in place of its value: write it with `def`. `expect=`, `Expect` and `conditional` take
 only a `Reader` (or, for `expect=`, an `Expect`) and raise `TypeError` for anything else, such as a model class (`expect=Order`
-where `expect=reader(Order)` was meant) or a bare function, which are callable too.
+where `expect=reader(Order)` was meant) or a bare function, which are callable too. For `expect=None`, the message says
+to pass `expect=nothing`, the reader of a response whose body is ignored.
 
 ## Declared non-2xx answers
 

@@ -23,6 +23,7 @@ from code over ``response.json()``, or nesting too deep to parse) become ``Respo
 
 import codecs
 import functools
+import inspect
 import json
 import math
 import re
@@ -89,7 +90,9 @@ class Reader[T]:
         """Wrap *read*, the function that turns a response into a value, under *name* or *read*'s own.
 
         :raises TypeError: for a *read* that cannot be called, and for a class, here rather than at the first
-            response: ``Reader(str)`` would return the response's ``repr``; and for a *name* that is not a ``str``.
+            response: ``Reader(str)`` would return the response's ``repr``; for a coroutine function, or an object
+            whose ``__call__`` is one, which would return a coroutine in place of the value; and for a *name* that is
+            not a ``str``.
         """
         if isinstance(read, type):
             fallback = f"for a class built from a response, write Reader(lambda r: {read.__name__}(r))"
@@ -99,6 +102,7 @@ class Reader[T]:
             # Anything not callable is an instance, so its type's name is what _kinds would print.
             msg = f"Reader takes a function of the response (got {type(read).__name__})"
             raise TypeError(msg)
+        _refuse_coroutine("Reader", "a function of the response", read)
         check_kind("name", name, (str, type(None)), "the name its repr shows, a str, or None for the function's")
         # Private, so the type parameter stays covariant: a Reader[Order] is a Reader[Order | None].
         self._read = read
@@ -176,6 +180,28 @@ def _name_of(read: object) -> str:
     target = read.func if isinstance(read, functools.partial) else read
     name = getattr(target, "__name__", None)
     return name if isinstance(name, str) else type(target).__name__
+
+
+def _refuse_coroutine(where: str, wanted: str, read: object) -> None:
+    """Refuse *read*, given to *where*, when it is a coroutine function or an object whose ``__call__`` is one.
+
+    A reader is called once the body has arrived, and never awaited, so an ``async def`` one returned a coroutine in
+    place of its value, which Python then warned was never awaited.
+
+    :raises TypeError: naming *where*, what it takes (*wanted*) and what it got.
+    """
+    if inspect.iscoroutinefunction(read):
+        got = f"the coroutine function {_name_of(read)}"
+    # Calling an object runs its class's __call__; a class's own __call__ is its instances', not what calling it runs.
+    elif inspect.iscoroutinefunction(type(read).__call__):
+        got = f"{type(read).__name__}, whose __call__ is a coroutine function"
+    else:
+        return
+    msg = (
+        f"{where} takes {wanted} (got {got}): readers are synchronous functions of the response, called once its body "
+        "has arrived and never awaited: write def, not async def"
+    )
+    raise TypeError(msg)
 
 
 #: Statuses that mean "we could not ask", never an answer about the request: our own credentials (401, 407), and the
@@ -433,8 +459,9 @@ def body_reader[T](
     would read as failure (auth, quota, rate limit, server, a malformed request, any undocumented code) and leave a
     code about the subject (an unknown instrument, a rejected order) in the value for the caller.
 
-    :raises TypeError: for a *decode* or a ``refuse`` that cannot be called, an ``empty`` that is not ``bytes``, and a
-        *decode* that is a class or a type that would misread every body, saying which reader to write:
+    :raises TypeError: for a *decode* or a ``refuse`` that cannot be called, an ``empty`` that is not ``bytes``, a
+        *decode* that is a coroutine function, or an object whose ``__call__`` is one, since a reader is never awaited,
+        and a *decode* that is a class or a type that would misread every body, saying which reader to write:
         ``body_reader(str)`` would return the body's ``repr``, a model class would hold the bytes, and ``bool``,
         ``tuple``, ``set`` and ``frozenset``, and a class of your own that keeps a builtin's constructor
         (``class Symbol(str)``), would read the bytes as those builtins do. A class built from the bytes, such as
@@ -456,6 +483,7 @@ def _body_reader[T](
     :raises TypeError: as :func:`body_reader` documents.
     """
     check_callable("body_reader(decode)", decode, "a function of the body's bytes")
+    _refuse_coroutine("body_reader(decode)", "a function of the body's bytes", decode)
     if (hint := _misreading_hint(decode)) is not None:
         if decode is bytes and refuse is not None:
             # as_bytes takes no refuse=, so the bytes are read with a function that hands them on as they are.

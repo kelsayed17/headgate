@@ -171,10 +171,11 @@ _CALLS: dict[str, Callable[[Client, Any], Awaitable[object]]] = {
 
 
 #: What a reader goes, for each value that is not one, and what ``expect=`` says of it: a class or a type is the
-#: model where its reader goes, so the refusal names the reader of it.
+#: model where its reader goes, so the refusal names the reader of it, and ``None`` names ``nothing``.
 _NOT_EXPECTATIONS = pytest.mark.parametrize(
     ("value", "refusal"),
     [
+        (None, "NoneType): pass expect=nothing for a response whose body is ignored"),
         (str, "the class str): for the body as text, use as_text"),
         (
             Order,
@@ -190,7 +191,7 @@ _NOT_EXPECTATIONS = pytest.mark.parametrize(
         (_plain, "function)"),
         (lambda resp: resp, "function)"),
     ],
-    ids=["str", "class", "type", "function", "lambda"],
+    ids=["none", "str", "class", "type", "function", "lambda"],
 )
 
 

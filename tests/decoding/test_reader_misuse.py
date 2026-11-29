@@ -11,6 +11,7 @@ caller's bug, not a body of the wrong shape.
 from __future__ import annotations
 
 import enum
+import functools
 import io
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, Self, TypedDict, cast, override
 
@@ -221,6 +222,48 @@ def test_a_reader_takes_a_function_and_a_callable_object() -> None:
         return response.status_code
 
     assert repr(status) == "Reader(status)"
+
+
+async def _read_later(response: httpx2.Response, /) -> int:
+    """Return *response*'s status, written as a coroutine function, which a reader's caller never awaits."""
+    return response.status_code
+
+
+class _AwaitedRows:
+    """An object whose call is a coroutine function, which a reader's caller never awaits."""
+
+    async def __call__(self, response: httpx2.Response, /) -> int:
+        """Return *response*'s status."""
+        return response.status_code
+
+
+@pytest.mark.parametrize(
+    ("build", "takes"),
+    [
+        (Reader, "Reader takes a function of the response"),
+        (body_reader, "body_reader(decode) takes a function of the body's bytes"),
+    ],
+    ids=["reader", "body-reader"],
+)
+@pytest.mark.parametrize(
+    ("read", "got"),
+    [
+        (_read_later, "the coroutine function _read_later"),
+        (functools.partial(_read_later), "the coroutine function _read_later"),
+        (_AwaitedRows(), "_AwaitedRows, whose __call__ is a coroutine function"),
+    ],
+    ids=["function", "partial", "callable-object"],
+)
+def test_a_reader_refuses_a_coroutine_function(
+    build: Callable[[Any], object], takes: str, read: object, got: str
+) -> None:
+    """Refuse an ``async def`` reader where it is given: called and never awaited, it returned a coroutine."""
+    with pytest.raises(TypeError) as caught:
+        build(read)
+    assert str(caught.value) == (
+        f"{takes} (got {got}): readers are synchronous functions of the response, called once its body has arrived "
+        "and never awaited: write def, not async def"
+    )
 
 
 def test_the_msgspec_flavor_refuses_a_pydantic_model() -> None:

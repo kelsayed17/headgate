@@ -42,6 +42,13 @@ is cut off once the clock passes its deadline.
   or a dataclass field of that name) was accepted, and its margin ignored: the cache reads the class's. Setting it on
   an instance now raises `AttributeError` naming the class and saying to set it on the class, as
   `refresh_margin: ClassVar = 30.0`, or `refresh_margin = 30.0` in the class body.
+- `Reader` and `body_reader` refuse an `async def` function, and an object whose `__call__` is one, with `TypeError`
+  where they are given: a reader is called once the body has arrived and never awaited, so such a reader made each
+  call return a coroutine in place of its value, and Python warned that it was never awaited. Write the reader, or the
+  function that decodes the bytes, with `def`.
+- A pager of your own whose `page_items` returns a mapping (the page itself, say) raises `TypeError` from the walk,
+  naming it as `Class.page_items()`, as a strategy's `items=` does: the walk yielded the mapping's keys as items.
+  Return the list inside it, or its `.values()` (`.keys()` where the keys are the items).
 
 ### Fixed
 
@@ -134,6 +141,16 @@ is cut off once the clock passes its deadline.
   where it is read, as a client with a cache is built, naming the class's `credential_identity` and the type it
   returned, never the value, and saying to return bytes, such as `key.encode()`. A client without a cache never reads
   it.
+- A pager of your own whose `first` returned no `PageRequest`, `None` from a forgotten `return` above all, failed
+  `paginate()` with `AttributeError: 'NoneType' object has no attribute 'payload'`, and one whose `next_page` returned
+  neither a `PageRequest` nor `None`, the next page's `httpx2.URL` say, failed the walk with `AttributeError: 'URL'
+  object has no attribute 'url'`. Each now raises `TypeError` where the walk takes what it returned, `first` from
+  `paginate()` and `next_page` from the iteration, naming the pager's class, the method and the type it returned:
+  return the request, and a next page's URL as `PageRequest(url)`.
+- `expect=None` raised `TypeError` saying only that `expect=` takes a `Reader` or an `Expect`; it now says to pass
+  `expect=nothing`, the reader of a response whose body is ignored.
+- A `Cursor` or `BodyCursor` `next=` that returns a number, a numeric cursor read from the body, raised `TypeError`
+  saying only that a cursor is a `str`; it now says to return its text, `str(cursor)`, or `None` for the last page.
 
 ## [0.13.3] - 2026-11-29
 

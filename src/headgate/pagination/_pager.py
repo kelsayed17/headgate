@@ -117,16 +117,23 @@ class Pager[I, P, B = None](Protocol):
 
         It runs once, when :meth:`~headgate.Client.paginate` builds the walk, and every iteration starts from
         what it returned, so it is a function of *request* alone: nothing that should change between iterations, such
-        as the time, belongs here. Its refusals raise from ``paginate``.
+        as the time, belongs here. Its refusals raise from ``paginate``, as a ``TypeError`` naming it does when it
+        returns anything but a :class:`PageRequest` (``None``, from a forgotten ``return``).
         """
         ...
 
     def page_items(self, page: P) -> Iterable[I]:
-        """Return the items on *page*."""
+        """Return the items on *page*: any iterable but a mapping, whose keys the walk would yield as items.
+
+        Anything else raises ``TypeError`` from the walk, naming it.
+        """
         ...
 
     def next_page(self, page: P, request: PageRequest[B], response: httpx2.Response) -> PageRequest[B] | None:
-        """Return the request for the page after *page* (fetched by *request*, answered by *response*), or ``None``."""
+        """Return the request for the page after *page* (fetched by *request*, answered by *response*), or ``None``.
+
+        Anything else raises ``TypeError`` from the walk, naming it: a next page's URL goes in ``PageRequest(url)``.
+        """
         ...
 
 
@@ -210,7 +217,7 @@ def _check_pager(pager: object) -> None:
 
 
 #: What each hook returns, for the refusal of anything else, as ``refuse=`` names what a reader's returns.
-_CURSOR: Final = "the next page's cursor, a str, or None"
+_CURSOR: Final = "the next page's cursor as a str, such as str(cursor) for a numeric one, or None for the last page"
 _NEXT_URL: Final = "the next page's URL, a str or an httpx2.URL, or None"
 _TOTAL: Final = "the collection's exact size, an int, or None"
 ITEMS: Final = "the items on a page, an iterable"
@@ -232,6 +239,19 @@ def returned(hook: str, value: object, kind: type | tuple[type, ...], wanted: st
     raise TypeError(msg)
 
 
+def refuse_mapping(hook: str, items: object, wanted: str) -> None:
+    """Refuse *items*, what *hook* returned as a page's items, when it is a mapping, whose keys the walk would yield.
+
+    :raises TypeError: naming *hook*, what it returns (*wanted*) and what it returned, saying to return its values.
+    """
+    if isinstance(items, Mapping):
+        msg = (
+            f"{hook} returns {wanted}, not a mapping, whose keys would be walked as items (got {named(items)}): "
+            "return the list inside it, or its .values()"
+        )
+        raise TypeError(msg)
+
+
 def _items_of[I, P](items: Callable[[P], Sequence[I]], page: P) -> Sequence[I]:
     """Return the items a built-in strategy's *items* reads from *page*, refusing what it cannot count them in.
 
@@ -244,12 +264,7 @@ def _items_of[I, P](items: Callable[[P], Sequence[I]], page: P) -> Sequence[I]:
     if isinstance(found, str | bytes):
         msg = f"items= returns {_SEQUENCE}, not text, whose characters would be walked as items (got {named(found)})"
         raise TypeError(msg)
-    if isinstance(found, Mapping):
-        msg = (
-            f"items= returns {_SEQUENCE}, not a mapping, whose keys would be walked as items (got {named(found)}): "
-            "return the list inside it, or its .values()"
-        )
-        raise TypeError(msg)
+    refuse_mapping("items=", found, _SEQUENCE)
     returned("items=", found, Collection, _SEQUENCE, optional=False)
     return cast("Sequence[I]", found)
 
