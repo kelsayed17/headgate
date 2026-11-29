@@ -6,6 +6,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-11-29
+
+A fix for a regression in 0.13.1: a `stream()` or `events()` read after the head timed out at the call's deadline
+under a `SigningAuth`, rather than by its read timeout. The same fix covers a hedge that answered and curl, which
+timed out that way before 0.13.1 too, and curl keeps its connect limit beside an event stream's unlimited reads.
+
 ### Fixed
 
 - A `stream()` or `events()` read after the head timed out at the call's deadline, rather than by the per-read
@@ -2255,7 +2261,8 @@ Python 3.14.
 - The `headgate.msgspec` and `headgate.pydantic` codec flavors, the optional `AsyncCurlTransport` (`headgate[curl]`),
   `headgate.health` snapshots and `headgate.policy.policy_disabled()`.
 
-[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.13.2...HEAD
+[0.13.2]: https://github.com/kelsayed17/headgate/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/kelsayed17/headgate/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/kelsayed17/headgate/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/kelsayed17/headgate/compare/v0.12.0...v0.12.1
