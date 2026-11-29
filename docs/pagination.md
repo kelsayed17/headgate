@@ -330,12 +330,46 @@ A pager reads every page with its `read` and speaks `PageRequest`: `paginate` bu
 and `payload=`, `first` prepares it once (so its refusals raise from `paginate`, and it depends on the request alone),
 and the pager returns each next. `PageRequest(url, params)` is the GET for one page, and `PageRequest(url, params,
 payload=)` the POST, each sent as a verb sends its URL and `params=`: the URL's own query kept, with the params merged
-into it. So a pager that follows a next URL the page names, keeping the caller's filters on every page, returns
-`PageRequest(httpx2.URL(next_url), request.params)`, and the cursor in that URL goes out beside them. A pager that
-returns a next URL it read from the wire wraps it in `httpx2.URL`, absolute or relative, and returns it as it is: the
-walk resolves it against the URL that answered the page and refuses a step from `https` to `http`, for every pager. A
-literal or a t-string is as valid as in a verb. How a body is sent is the walk's, not the request's: a writing pager's
-`write` encodes every page's body, whatever request the pager returns. Every page with a body is held to the same rules
-as the first, so a pager that turns a walk of GETs into POSTs halfway raises `ValueError` from the iteration if its body
-cannot be sent. `with_param(name, value)` returns a request with one query parameter set, and `with_payload(payload)`
-with another payload. `next_page` sees the page, the request that fetched it and the response (for its headers).
+into it. A pager that returns a next URL it read from the wire wraps it in `httpx2.URL`, absolute or relative, and
+returns it as it is: the walk resolves it against the URL that answered the page and refuses a step from `https` to
+`http`, for every pager. A literal or a t-string is as valid as in a verb. How a body is sent is the walk's, not the
+request's: a writing pager's `write` encodes every page's body, whatever request the pager returns. Every page with a
+body is held to the same rules as the first, so a pager that turns a walk of GETs into POSTs halfway raises
+`ValueError` from the iteration if its body cannot be sent. `with_param(name, value)` returns a request with one query
+parameter set, and `with_payload(payload)` with another payload. `next_page` sees the page, the request that fetched it
+and the response (for its headers).
+
+A pager that follows a next URL the page names, and keeps the caller's filters on every page, passes them on beside
+it, `PageRequest(httpx2.URL(next_url), filters)`, and the cursor in that URL goes out with them. A name both give takes
+the params' value, so the params passed on leave out the cursor's own name. Passed on whole, the params of a walk
+resumed from a saved cursor (`params={"cursor": saved}`) would send that cursor on every page: the second page would be
+the first again, and the walk would raise a pagination loop.
+
+<!-- docs-test: run -->
+```python
+from dataclasses import dataclass
+
+import httpx2
+
+from headgate import Reader
+from headgate.pagination import PageRequest
+
+
+@dataclass(frozen=True, slots=True)
+class NextFilings:
+    """Pages whose body names the next page's URL, its cursor in the query, walked with the caller's filters."""
+
+    read: Reader[FilingsPage]
+
+    def first(self, request: PageRequest) -> PageRequest:
+        return request
+
+    def page_items(self, page: FilingsPage) -> list[Item]:
+        return page.results
+
+    def next_page(self, page: FilingsPage, request: PageRequest, response: httpx2.Response) -> PageRequest | None:
+        if page.next is None:
+            return None
+        filters = {name: value for name, value in (request.params or {}).items() if name != "cursor"}
+        return PageRequest(httpx2.URL(page.next), filters)
+```

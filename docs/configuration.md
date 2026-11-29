@@ -326,11 +326,12 @@ parameter, before anything is sent (a `Form` or `Multipart` when it is built): a
 a model, whose text would be its Python `repr`, and a list or tuple inside a list or tuple. Encode such a value into
 text first, with `json.dumps` or the API's own format.
 
-A URL with a query of its own keeps it: `params=` is merged into it as httpx2's `URL.copy_merge_params` merges, the
-URL's parameters first and a name `params=` gives too taking its values there, so
-`get("items?status=open&limit=5", expect=..., params={"limit": 10})` sends `items?status=open&limit=10`. The merged
-query is encoded as `params=` is, so the URL's `ids=a,b` goes out as `ids=a%2Cb`; without `params=`, or with `params=`
-that add no parameter, the URL goes out as written.
+A URL with a query of its own keeps it as written, less each parameter whose name `params=` gives too, and `params=`
+follow it, encoded as httpx2 encodes them: `get("items?limit=5&status=open", expect=..., params={"limit": 10})` sends
+`items?status=open&limit=10`. A name is compared decoded (`li%6Dit` is `limit`, and a `+` a space), and nothing else in
+the URL's query is decoded or encoded again, so a percent-escape that is not UTF-8 (`q=r%E9sum%E9`), a name with no
+value (`?uploads`) and a `;` go out as the URL has them. Without `params=`, or with `params=` that add no parameter,
+the URL goes out as written.
 
 `cache_ttl=None` removes headgate's lifetime only: the cache is TTL-only and never reads a response's own cache headers,
 so an entry stored with `cache_ttl=None` is served until its storage evicts it, past any `Cache-Control: max-age` and

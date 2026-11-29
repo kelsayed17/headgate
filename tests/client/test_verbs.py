@@ -17,7 +17,7 @@ wire.
 
 from __future__ import annotations
 
-from typing import Any, assert_type, cast
+from typing import Any, LiteralString, assert_type, cast
 
 import httpx2
 import msgspec
@@ -353,12 +353,40 @@ async def test_every_verb_renders_a_tstring_path(verb: str) -> None:
 
 @pytest.mark.parametrize("verb", ["get", "post", "put", "patch", "delete", "head"])
 async def test_every_verb_merges_params_into_the_urls_own_query(verb: str) -> None:
-    """Keep the URL's own query and merge ``params=`` into it: a name both give takes the params' values, in place."""
+    """Keep the URL's own query and send ``params=`` after it: a name both give takes the params' values."""
     wire = _Wire()
     async with _client(wire) as c:
-        await getattr(c, verb)("items?status=open&limit=5", expect=nothing, params={"limit": 10, "tag": ["a", "b"]})
+        await getattr(c, verb)("items?limit=5&status=open", expect=nothing, params={"limit": 10, "tag": ["a", "b"]})
 
     assert wire.last.url.raw_path == b"/items?status=open&limit=10&tag=a&tag=b"
+
+
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [
+        ("search?q=r%E9sum%E9", b"/search?q=r%E9sum%E9&limit=10"),
+        ("page?cursor=%FA%01%9C", b"/page?cursor=%FA%01%9C&limit=10"),
+        ("objects?uploads", b"/objects?uploads&limit=10"),
+        ("legacy?a=1;b=2", b"/legacy?a=1;b=2&limit=10"),
+    ],
+    ids=["latin-1-escape", "binary-cursor", "valueless-name", "semicolon"],
+)
+async def test_params_leave_the_urls_own_query_as_written(url: LiteralString, sent: bytes) -> None:
+    """Send the URL's own query byte for byte beside ``params=``: nothing in it is decoded and encoded again."""
+    wire = _Wire()
+    async with _client(wire) as c:
+        await c.get(url, expect=nothing, params={"limit": 10})
+
+    assert wire.last.url.raw_path == sent
+
+
+async def test_params_replace_the_urls_own_parameters_of_their_names_compared_decoded() -> None:
+    """Drop each of the URL's own parameters whose name, decoded, ``params=`` give, and keep the rest as written."""
+    wire = _Wire()
+    async with _client(wire) as c:
+        await c.get("items?li%6Dit=5&a+b=1&%FA=x&n=1", expect=nothing, params={"limit": 10, "a b": 2})
+
+    assert wire.last.url.raw_path == b"/items?%FA=x&n=1&limit=10&a+b=2"
 
 
 async def test_params_that_add_nothing_leave_the_urls_own_query_as_written() -> None:

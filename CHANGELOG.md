@@ -32,10 +32,10 @@ change the public API; such changes are listed under **Changed** and **Removed**
   waits for that slot until the deadline, which now gives it back.
 - A URL's own query was dropped when `params=` was given too: `client.get("items?status=open", params={"limit": 10})`
   sent `items?limit=10`, on every verb, `stream()`, `events()` and every page of a walk. A pager that followed a
-  page's next URL and kept the caller's filters with `PageRequest(url, request.params)` lost the cursor that URL
-  carried, and a `Cursor`, `Offset` or `PageNumber` walk of a URL with a query lost it once the walk added its
-  parameter. httpx2 replaces a URL's query with `params=`; the client now merges `params=` into it as httpx2's
-  `URL.copy_merge_params` does: the URL's parameters first, and a name `params=` gives too takes its values there.
+  page's next URL and kept the caller's filters with `PageRequest(url, filters)` lost the cursor that URL carried, and
+  a `Cursor`, `Offset` or `PageNumber` walk of a URL with a query lost it once the walk added its parameter. httpx2
+  replaces a URL's query with `params=`; the client now keeps the URL's query as written, less each parameter whose
+  name `params=` gives too, and sends `params=` after it.
 - A `Sunset` or `Deprecation` header naming a date on the last day `datetime` holds, in a zone west of UTC
   (`Fri, 31 Dec 9999 23:59:59 -2359`), made a call on a client with observers raise a bare `OverflowError`: the date
   runs past `datetime`'s range once converted to UTC, and that conversion was left out of the check that catches a

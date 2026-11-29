@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from string.templatelib import Template
 from types import TracebackType
 from typing import Final, Literal, Self, Unpack, cast, final, get_args, overload
+from urllib.parse import unquote_plus
 
 import httpx2
 
@@ -972,8 +973,7 @@ class Client:
                 files=body.files,
                 timeout=httpx_timeout(self._timeout, options.get("timeout")),
             )
-            # httpx2 would replace the URL's own query with params=, so they are merged into it, the URL's first.
-            request.url = request.url.copy_merge_params(pairs) if pairs else request.url
+            request.url = _merged_query(request.url, pairs)
         except httpx2.InvalidURL as exc:
             raise _invalid_url(exc, CallSite(self._source, call.method, log_url)) from exc
         content_type = body.content_type if body.content_type is not None else _encoded_type(request, body)
@@ -1496,6 +1496,22 @@ def _query_pairs(params: Mapping[str, object]) -> list[tuple[str, WireValue]]:
         items = value if isinstance(value, list | tuple) else (value,)
         pairs.extend((key, wire_value("params=", key, item)) for item in items)
     return pairs
+
+
+def _merged_query(url: httpx2.URL, pairs: list[tuple[str, WireValue]]) -> httpx2.URL:
+    """Return *url* with *pairs* after its own query, which is kept as written but for the names *pairs* give.
+
+    httpx2 would replace the URL's query with ``params=``, and ``URL.copy_merge_params`` decodes it and encodes it
+    again, which loses a percent-escape that is not UTF-8 and rewrites a name with no value and a ``;``. So the query is
+    split on ``&`` alone, each of its pairs whose name, decoded as httpx2 decodes one, *pairs* give too is dropped, and
+    *pairs* follow, encoded as httpx2 encodes ``params=``. Without pairs, *url* is returned as it is.
+    """
+    if not pairs:
+        return url
+    names = {name for name, _ in pairs}
+    own = (part for part in url.query.decode().split("&") if unquote_plus(part.partition("=")[0]) not in names)
+    kept, added = "&".join(own), str(httpx2.QueryParams(pairs))
+    return url.copy_with(query=(f"{kept}&{added}" if kept else added).encode())
 
 
 def _encoded_type(request: httpx2.Request, body: Lowered) -> str | None:

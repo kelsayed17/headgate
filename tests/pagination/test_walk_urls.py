@@ -65,7 +65,7 @@ class _BodyStr:
 
 @dataclass(frozen=True)
 class _FilteredNext:
-    """A pager following the body's ``next`` URL with the caller's params (its filters) on every page."""
+    """A pager following the body's ``next`` URL with the caller's params on every page, less the cursor's name."""
 
     read: Reader[_Page] = _INTS
 
@@ -78,7 +78,8 @@ class _FilteredNext:
     def next_page(self, page: _Page, request: PageRequest, response: httpx2.Response) -> PageRequest | None:
         del response
         following: Any = page.get("next")
-        return None if following is None else PageRequest(httpx2.URL(following), request.params)
+        filters = {name: value for name, value in (request.params or {}).items() if name != "cursor"}
+        return None if following is None else PageRequest(httpx2.URL(following), filters)
 
 
 def _client(answers: dict[str, httpx2.Response], sent: list[httpx2.Request]) -> Client:
@@ -156,7 +157,7 @@ async def test_a_relative_str_next_url_still_joins_base_url() -> None:
 
 
 async def test_a_next_urls_own_query_is_sent_with_the_requests_params() -> None:
-    """Send the cursor a next URL carries with the caller's filters merged into its query, as a verb sends both."""
+    """Send the cursor a next URL carries with the caller's filters after it, on a walk resumed from a saved cursor."""
     fake = FakeTransport().reply(
         "GET",
         "/v1/items",
@@ -164,10 +165,11 @@ async def test_a_next_urls_own_query_is_sent_with_the_requests_params() -> None:
         httpx2.Response(200, json={"items": [2]}),
     )
     async with Client(base_url="https://api.example/v1", http=HttpOptions(transport=fake)) as client:
-        items = await client.paginate("items", pager=_FilteredNext(), params={"status": "open"}).collect()
+        walk = client.paginate("items", pager=_FilteredNext(), params={"cursor": "c1", "status": "open"})
+        items = await walk.collect()
 
     assert items == [1, 2]
     assert [str(call.url) for call in fake.calls] == [
-        "https://api.example/v1/items?status=open",
+        "https://api.example/v1/items?cursor=c1&status=open",
         "https://api.example/v1/items?cursor=c2&status=open",
     ]
