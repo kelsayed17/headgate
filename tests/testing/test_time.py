@@ -57,7 +57,7 @@ from headgate.timing import Timing
 from tests.support.events import Recorder
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
+    from collections.abc import Awaitable, Callable, Coroutine, Iterator
 
 _START = 100.0
 _STEP = 2.5
@@ -463,6 +463,16 @@ def _blocking_looped(seconds: float, /) -> None:
     time.sleep(seconds)
 
 
+def _yielding[**P, R](function: Callable[P, R]) -> Callable[P, Iterator[R]]:
+    """Wrap *function* in a sync generator that yields what it returns, named after it with ``functools.wraps``."""
+
+    @functools.wraps(function)
+    def yielding(*args: P.args, **kwargs: P.kwargs) -> Iterator[R]:
+        yield function(*args, **kwargs)
+
+    return yielding
+
+
 @pytest.mark.parametrize(
     ("sleep", "name"),
     [
@@ -471,6 +481,7 @@ def _blocking_looped(seconds: float, /) -> None:
         (_sleep_later, "_sleep_later"),
         (_logged(time.sleep), "sleep"),
         (_blocking_looped, "_blocking_looped"),
+        (_yielding(asyncio.sleep), "sleep"),
         (mock.call, "_Call"),
     ],
     ids=[
@@ -479,6 +490,7 @@ def _blocking_looped(seconds: float, /) -> None:
         "function-returning-a-coroutine",
         "decorated-sync-function",
         "wrapper-loop",
+        "generator-wrapping-an-async-function",
         "attribute-for-anything",
     ],
 )
@@ -575,10 +587,10 @@ async def _looped(seconds: float, /) -> None:
 async def test_an_async_wrapper_is_taken_as_it_is_whatever_it_wraps() -> None:
     """Take an async function or object that wraps a blocking sleep, and an async one that wraps itself, and await each.
 
-    An async wrapper is judged as it is, before what it wraps: one that runs ``time.sleep`` in a thread is async. Each
-    was taken in 0.13.4.
+    An async wrapper is judged as it is, before what it wraps: one that runs ``time.sleep`` in a thread is async, and so
+    is a plain decorator stacked on it, judged by the wrapper it calls. Each was taken in 0.13.4.
     """
-    for sleep in (_in_a_thread(time.sleep), _InAThread(time.sleep), _looped):
+    for sleep in (_in_a_thread(time.sleep), _logged(_in_a_thread(time.sleep)), _InAThread(time.sleep), _looped):
         await Timing(sleep=sleep).sleep(0.0)
 
 

@@ -9,6 +9,7 @@ origin: the client refuses it when it is built, ``httpx2.BasicAuth`` and ``httpx
 
 from __future__ import annotations
 
+import abc
 import annotationlib
 import asyncio
 import functools
@@ -35,7 +36,7 @@ from headgate.security import CredentialStamper
 from headgate.testing import FakeTransport, Respond
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Generator, Iterator
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Iterator
     from pathlib import Path
 
 
@@ -155,6 +156,26 @@ def _passes_through[**P, R](flow: Callable[P, R]) -> Callable[P, R]:
     return wrapper
 
 
+def _awaiting[**P, R](flow: Callable[P, R]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap *flow* in an ``async def`` that returns what it returns, as a decorator for coroutines does."""
+
+    @functools.wraps(flow)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        return flow(*args, **kwargs)
+
+    return wrapper
+
+
+def _iterating[**P, R](flow: Callable[P, R]) -> Callable[P, Iterator[R]]:
+    """Wrap *flow* in a sync generator that yields what it returns, named after it."""
+
+    @functools.wraps(flow)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> Iterator[R]:
+        yield flow(*args, **kwargs)
+
+    return wrapper
+
+
 @pytest.mark.parametrize(
     ("flow", "kind"),
     [
@@ -162,8 +183,17 @@ def _passes_through[**P, R](flow: Callable[P, R]) -> Callable[P, R]:
         (_sync_generator, "generator function"),
         (_returns_the_request, "plain function"),
         (_passes_through(_returns_the_request), "plain function"),
+        (_awaiting(_KeyAuth.async_auth_flow), "coroutine function"),
+        (_iterating(_KeyAuth.async_auth_flow), "generator function"),
     ],
-    ids=["no-yield", "sync-generator", "plain", "decorated-plain"],
+    ids=[
+        "no-yield",
+        "sync-generator",
+        "plain",
+        "decorated-plain",
+        "coroutine-wrapping-an-async-generator",
+        "generator-wrapping-an-async-generator",
+    ],
 )
 def test_a_flow_that_is_not_an_async_generator_is_refused_when_defined(flow: object, kind: str) -> None:
     """Refuse an ``async_auth_flow`` httpx2 cannot drive, showing the spelling to write (E4).
@@ -308,6 +338,21 @@ class _FinalFlowKeyAuth(_KeyAuth):
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         request.headers["X-Api-Key"] = "final"
         yield request
+
+
+def test_an_abstract_mark_a_wrapper_left_behind_passes_no_plain_flow() -> None:
+    """Refuse a plain wrapper of an abstract plain flow that left its mark behind: ``abc`` reads the wrapper's."""
+
+    @abc.abstractmethod
+    def flow(_self: object, request: httpx2.Request) -> httpx2.Request:
+        return request
+
+    def wrapper(self: object, request: httpx2.Request) -> httpx2.Request:
+        return flow(self, request)
+
+    functools.update_wrapper(wrapper, flow, updated=())
+    with pytest.raises(TypeError, match=r"^_Wrong\.async_auth_flow is a plain function: write async def"):
+        type("_Wrong", (_KeyAuth,), {"async_auth_flow": wrapper})
 
 
 def test_a_flow_below_a_final_flow_of_your_own_is_checked() -> None:

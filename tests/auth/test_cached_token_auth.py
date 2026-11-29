@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import math
 import pickle
 import threading
@@ -29,7 +30,7 @@ from tests.support.responses import RESPONSE
 from tests.support.tokens import TEST_BEARER, premint
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Iterator
 
 #: The default ``refresh_margin``.
 _MARGIN_S = 120.0
@@ -902,10 +903,30 @@ def _plain_mint(_self: object, _request: httpx2.Request) -> None:
     """Mint as a plain function, which yields nothing."""
 
 
+async def _async_generator_mint(_self: object, _request: httpx2.Request) -> AsyncIterator[Minted[str]]:
+    """Mint as an async generator, as the flow drives it."""
+    yield Minted("tok", 3600.0)
+
+
+def _awaiting[**P, R](mint: Callable[P, R]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap *mint* in an ``async def`` that returns what it returns, as a decorator for coroutines does."""
+
+    @functools.wraps(mint)
+    async def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        return mint(*args, **kwargs)
+
+    return wrapper
+
+
 @pytest.mark.parametrize(
     ("mint", "kind"),
-    [(_coroutine_mint, "coroutine function"), (_generator_mint, "generator function"), (_plain_mint, "plain function")],
-    ids=["coroutine", "sync-generator", "plain"],
+    [
+        (_coroutine_mint, "coroutine function"),
+        (_generator_mint, "generator function"),
+        (_plain_mint, "plain function"),
+        (_awaiting(_async_generator_mint), "coroutine function"),
+    ],
+    ids=["coroutine", "sync-generator", "plain", "coroutine-wrapping-an-async-generator"],
 )
 def test_a_mint_that_is_not_an_async_generator_is_refused_when_defined(mint: object, kind: str) -> None:
     """Refuse a mint the flow cannot drive (R1), showing the spelling to write; it died at the first call."""

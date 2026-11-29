@@ -58,7 +58,7 @@ from headgate._core import (
     sendable_header_value,
     type_text,
 )
-from headgate._core._time import unwrapped
+from headgate._core._time import layers_of
 from headgate._errors import ClientError
 from headgate._failures import CallSite, loggable_url, mint_error, shorten, transport_error
 from headgate._url import redact_secrets, register_secret_params, with_query_pairs
@@ -467,18 +467,20 @@ def _refuse_async_hooks(cls: type, base: type, *hooks: str) -> None:
 def _not_async_generator(function: Callable[..., object]) -> str | None:
     """Return what *function* is when it is not an async generator function, or ``None`` when it is one or abstract.
 
-    A decorator's wrapper is judged as it is before what it wraps, so one that is an async generator function is one,
-    whatever it drives (a sync generator, say). One that is not, a plain wrapper that ``functools.wraps`` names after
-    the function it calls, is judged by that function.
+    A decorator's wrapper is judged as it is, before what it wraps (:func:`layers_of`): an async generator function is
+    one, whatever it drives (a sync generator, say), and a coroutine or generator function is not, whatever it wraps.
+    Only a plain function, a wrapper that ``functools.wraps`` names after the function it calls, is judged by that
+    function. *function*'s own abstract mark counts, as ``abc`` reads it, not one a wrapper left behind.
     """
-    inner = unwrapped(function)
-    for layer in (function, inner):
-        if getattr(layer, "__isabstractmethod__", False) or inspect.isasyncgenfunction(layer):
+    if getattr(function, "__isabstractmethod__", False):
+        return None
+    for layer in layers_of(function):
+        if inspect.isasyncgenfunction(layer):
             return None
-    if inspect.iscoroutinefunction(inner):
-        return "coroutine function"
-    if inspect.isgeneratorfunction(inner):
-        return "generator function"
+        if inspect.iscoroutinefunction(layer):
+            return "coroutine function"
+        if inspect.isgeneratorfunction(layer):
+            return "generator function"
     return "plain function"
 
 

@@ -410,6 +410,7 @@ def _blocking_private_names(host: str, port: int) -> Sequence[str]:
         functools.partial(_Names(api_example="10.0.0.1")),
         _decorated,
         _in_a_thread(_blocking_private_names),
+        _logged(_in_a_thread(_blocking_private_names)),
     ],
     ids=[
         "async-callable-object",
@@ -417,6 +418,7 @@ def _blocking_private_names(host: str, port: int) -> Sequence[str]:
         "partial-of-an-async-callable-object",
         "decorated-async-function",
         "async-wrapper-of-a-sync-function",
+        "decorated-async-wrapper-of-a-sync-function",
     ],
 )
 async def test_an_async_resolver_of_any_shape_is_taken_and_awaited(resolver: Resolver) -> None:

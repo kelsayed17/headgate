@@ -56,9 +56,9 @@ withholds from every origin you do not trust whatever an auth declares (httpx2's
 whose names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
 class is defined (or, for a property, when the client is built). An `async_auth_flow` is an async generator, an
 `async def` that yields, since httpx2 drives it: a plain `def` that returns the request, or an `async def` that never
-yields it, raises `TypeError` when the class is defined. A decorator's wrapper is judged as it is, so one that is an
-async generator function is taken whatever it drives, and a plain one (`functools.wraps`) is judged by the function it
-wraps. `credential_identity()` returns `bytes`, the credential's secret material (`key.encode()` for a key
+yields it, raises `TypeError` when the class is defined. A decorator's wrapper is judged as it is: an async generator
+function is taken whatever it drives, a coroutine or generator function is refused whatever it wraps, and a plain one
+(`functools.wraps`) is judged by the function it wraps. `credential_identity()` returns `bytes`, the credential's secret material (`key.encode()` for a key
 held as text), which a client's cache hashes, as it does a middleware's; another buffer, a `bytearray` say, is taken as
 the bytes it holds. Anything else, or a `credential_identity` written as a property, raises `TypeError` naming the
 class where the cache reads it, as a client with a cache is built. A base class of your own whose `__init_subclass__`

@@ -17,11 +17,11 @@ import functools
 import inspect
 import random
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Protocol, cast, final
+from typing import Final, Protocol, cast, final
 
 from headgate._core._kinds import callable_name, check_callable, check_kind, sealed
 
@@ -79,42 +79,51 @@ async def asyncio_sleep(seconds: float, /) -> None:
 system_random: RandomSource = random.SystemRandom().random
 
 
-def unwrapped(function: Callable[..., object]) -> Callable[..., object]:
-    """Return the function a chain of ``functools.wraps`` wrappers ends in, or *function* itself for one that loops.
+#: How many layers of a callable :func:`layers_of` walks: a stack of decorators is a handful deep, and an object that
+#: answers every attribute with another (``unittest.mock.call``) has no end.
+_MOST_LAYERS: Final = 64
 
-    ``inspect.unwrap`` raises ``ValueError`` for a ``__wrapped__`` that leads back, and for an object that answers every
-    attribute with another (``unittest.mock.call``): such a callable is judged as it is.
+
+def layers_of(function: Callable[..., object], *, unwrap: bool = True) -> Iterator[Callable[..., object]]:
+    """Yield *function*, then each callable it calls as it is, one at a time, outermost first.
+
+    That is a ``functools.partial``'s function and, with *unwrap*, the function a wrapper that ``functools.wraps`` names
+    after it wraps (``__wrapped__``), but not a class's, since calling a class builds an instance. The walk ends at a
+    layer it met before, and after :data:`_MOST_LAYERS`.
     """
-    try:
-        return inspect.unwrap(function)
-    except ValueError:
-        return function
+    held: dict[int, object] = {}  # each layer met, so that no id is reused while the walk runs
+    layer: object = function
+    while callable(layer) and id(layer) not in held and len(held) < _MOST_LAYERS:
+        held[id(layer)] = layer
+        yield layer
+        if isinstance(layer, functools.partial):
+            layer = layer.func
+        elif unwrap and not isinstance(layer, type):
+            layer = getattr(layer, "__wrapped__", None)
+        else:
+            return
 
 
 def is_async(function: Callable[..., object], *, unwrap: bool) -> bool:
     """Return whether calling *function* makes a coroutine, which only awaiting runs: whether it, or what it calls, is.
 
-    Each layer is judged as it is before what it wraps, so an async wrapper of a blocking function (one that runs it in
-    a thread) is async. A ``functools.partial`` is judged by its function too, which it calls as it is. With *unwrap*,
-    so is a plain wrapper that ``functools.wraps`` names after a function (``__wrapped__``): a sleep or a resolver
-    behind a logging decorator is the async function it decorates. Without, a wrapper that is not async is not, since
-    it may hand the coroutine to a task. A coroutine function, a method of one, and an object whose class's
-    ``__call__`` is one, which is what Python calls, are async; a class is not, since calling it builds an instance,
-    whatever its own ``__call__``.
+    Each layer (:func:`layers_of`) is judged as it is, before what it wraps: a coroutine function, a method of one, or
+    an object whose class's ``__call__`` is one, which is what Python calls, is async, whatever it wraps (an async
+    wrapper that runs a blocking function in a thread, say); a generator function of either kind is not, whatever it
+    wraps. Only a layer that is neither is judged by the next: a ``functools.partial``'s function, which it calls as it
+    is, and with *unwrap* the function a plain wrapper calls, so a sleep or a resolver behind a logging decorator is the
+    async function it decorates. Without, a plain wrapper is not async, since it may hand the coroutine to a task. A
+    class is not, since calling it builds an instance, whatever its own ``__call__``.
     """
-    seen: set[int] = set()
-    layer = function
-    while id(layer) not in seen:
-        seen.add(id(layer))
-        call = type(layer).__call__
-        if inspect.iscoroutinefunction(layer) or inspect.iscoroutinefunction(call):
+    for layer in layers_of(function, unwrap=unwrap):
+        if inspect.iscoroutinefunction(layer):
             return True
-        if unwrap and inspect.iscoroutinefunction(unwrapped(call)):
+        if inspect.isgeneratorfunction(layer) or inspect.isasyncgenfunction(layer):
+            return False
+        if not inspect.isroutine(layer) and any(
+            inspect.iscoroutinefunction(call) for call in layers_of(type(layer).__call__, unwrap=unwrap)
+        ):
             return True
-        if isinstance(layer, functools.partial):
-            layer = layer.func
-        elif unwrap:
-            layer = unwrapped(layer)
     return False
 
 

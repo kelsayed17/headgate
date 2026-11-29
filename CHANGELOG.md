@@ -29,9 +29,10 @@ change the public API; such changes are listed under **Changed** and **Removed**
   its first call with an `AttributeError` from inside the client, and a plain `def` that returns an async generator ran.
   The class definition now raises `TypeError`, naming the class and saying to write `async def async_auth_flow(self,
   request): ... yield request`, as a `CachedTokenAuth`'s `mint` is refused; write a flow that returns another's
-  generator as an async generator of its own. A decorator's wrapper is judged as it is, so one that is an async
-  generator function is taken, whatever it drives, and a plain one that keeps `__wrapped__` (`functools.wraps`) is
-  judged by the function it wraps, as a `mint`'s is. An `auth_flow` of an auth that writes no `async_auth_flow`, which
+  generator as an async generator of its own. A decorator's wrapper is judged as it is: one that is an async generator
+  function is taken, whatever it drives, and one that is a coroutine or generator function is refused, whatever it
+  wraps; a plain one that keeps `__wrapped__` (`functools.wraps`) is judged by the function it wraps, as a `mint`'s
+  is. An `auth_flow` of an auth that writes no `async_auth_flow`, which
   httpx2's own async flow runs, is still taken, as is an auth that writes neither.
 - A `CachedTokenAuth` subclass that set `refresh_margin` on an instance (`self.refresh_margin = 30.0` in `__init__`,
   or a dataclass field of that name) was accepted, and its margin ignored: the cache reads the class's. Such a margin
