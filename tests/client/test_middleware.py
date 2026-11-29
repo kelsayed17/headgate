@@ -1287,8 +1287,167 @@ async def test_a_call_next_a_task_begins_after_the_middleware_returned_is_refuse
 
     assert isinstance(raised, RuntimeError)
     assert str(raised) == (
-        "middleware _ShadowsLater called call_next after it returned, from outside the body it returned: await "
-        "every call_next before returning, or make it as that body is read; send a request of its own through a "
-        "client of its own"
+        "middleware _ShadowsLater called call_next after it returned, from a task that is not reading or closing "
+        "the body it returned: await every call_next before returning, or make it in that body as it is read or "
+        "closed; send a request of its own through a client of its own"
     )
     assert (len(fake.calls), budget.in_flight) == (1, 0)
+
+
+class _Releases(httpx2.AsyncByteStream):
+    """A body passed on as it arrives that, as it is closed, sends a request releasing what the call leased."""
+
+    def __init__(self, response: httpx2.Response, request: httpx2.Request, call_next: Next) -> None:
+        """Pass *response*'s body on; once it is closed, send a release of *request*'s URL through *call_next*."""
+        self._response = response
+        self._request = request
+        self._call_next = call_next
+        self.released: list[httpx2.Response] = []
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._response.aiter_raw():
+            yield chunk
+
+    @override
+    async def aclose(self) -> None:
+        await self._response.aclose()
+        url = self._request.url.copy_with(path="/release")
+        self.released.append(await self._call_next(httpx2.Request("POST", url, extensions=self._request.extensions)))
+
+
+class _ReleasesOnClose:
+    """A middleware whose body sends a request releasing a lease as it is closed."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Start with no body returned."""
+        self.bodies: list[_Releases] = []
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Send, then return the body that releases the lease as it is closed."""
+        response = await call_next(request)
+        body = _Releases(response, request, call_next)
+        self.bodies.append(body)
+        return httpx2.Response(response.status_code, headers=response.headers, stream=body, request=request)
+
+
+async def test_the_body_a_middleware_returns_may_send_as_it_is_closed() -> None:
+    """Let the body a middleware returned call ``call_next`` as it is closed, to release a lease.
+
+    What that send gets is closed with the call's response, so the one slot comes back.
+    """
+    middleware = _ReleasesOnClose()
+    budget = RateBudget(_INSTANT, max_in_flight=1)
+    fake = FakeTransport().reply("GET", "/x", httpx2.Response(200, content=b"body")).reply("POST", "/release", 204)
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=budget, retry=None),
+        http=HttpOptions(transport=fake),
+        middleware=(middleware,),
+    )
+    async with client:
+        body = await client.get("x", expect=as_bytes, deadline=1.0)
+
+    ((release,),) = [returned.released for returned in middleware.bodies]
+    sent = [(call.method, call.url.path) for call in fake.calls]
+    assert (body, sent, release.is_closed, budget.in_flight) == (
+        b"body",
+        [("GET", "/x"), ("POST", "/release")],
+        True,
+        0,
+    )
+
+
+class _SendsAgainFromItsBody(httpx2.AsyncByteStream):
+    """A body passed on as it arrives that, as it is first read, starts a task sending its request again on *go*.
+
+    With *at_once*, the body sets *go* itself and waits for the task within the step it is making; otherwise something
+    sets it once the call has ended.
+    """
+
+    def __init__(
+        self, response: httpx2.Response, request: httpx2.Request, call_next: Next, go: asyncio.Event, *, at_once: bool
+    ) -> None:
+        """Pass *response*'s body on, sending *request* again through *call_next* from a task."""
+        self._response = response
+        self._request = request
+        self._call_next = call_next
+        self._go = go
+        self._at_once = at_once
+        self.tasks: list[asyncio.Future[httpx2.Response]] = []
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        task = asyncio.ensure_future(self._send_again())
+        self.tasks.append(task)
+        if self._at_once:
+            self._go.set()
+            await asyncio.wait([task])
+        async for chunk in self._response.aiter_raw():
+            yield chunk
+
+    async def _send_again(self) -> httpx2.Response:
+        """Send the request again once *go* is set."""
+        await self._go.wait()
+        return await self._call_next(self._request)
+
+    @override
+    async def aclose(self) -> None:
+        await self._response.aclose()
+
+
+class _StartsATaskFromItsBody:
+    """A middleware whose body starts a task, as it is first read, that sends the request again."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self, go: asyncio.Event, *, at_once: bool) -> None:
+        """Return bodies whose task sends once *go* is set, which the body sets itself when *at_once*."""
+        self._go = go
+        self._at_once = at_once
+        self.bodies: list[_SendsAgainFromItsBody] = []
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Send, then return the body that starts the task."""
+        response = await call_next(request)
+        body = _SendsAgainFromItsBody(response, request, call_next, self._go, at_once=self._at_once)
+        self.bodies.append(body)
+        return httpx2.Response(response.status_code, headers=response.headers, stream=body, request=request)
+
+
+@pytest.mark.parametrize("at_once", [False, True], ids=["after-the-call", "while-the-body-is-read"])
+async def test_a_call_next_a_task_the_returned_body_starts_is_refused_before_it_is_sent(*, at_once: bool) -> None:
+    """Refuse a ``call_next`` from a task the body a middleware returned started, as from one the middleware started.
+
+    Only the task reading or closing that body may send once the middleware returned: one it starts could send the
+    POST again after the call has ended, or beside the body's own reading.
+    """
+    go = asyncio.Event()
+    middleware = _StartsATaskFromItsBody(go, at_once=at_once)
+    budget = RateBudget(_INSTANT, max_in_flight=2)
+    fake = FakeTransport().reply("POST", "/orders", httpx2.Response(201, content=b"created"))
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=budget, retry=None),
+        http=HttpOptions(transport=fake),
+        middleware=(middleware,),
+    )
+    async with client:
+        body = await client.post("orders", body=Json({"sku": 1}), expect=as_bytes)
+        go.set()
+        ((task,),) = [returned.tasks for returned in middleware.bodies]
+        async with asyncio.timeout(5.0):
+            await asyncio.wait([task])
+
+    refused = task.exception()
+    assert isinstance(refused, RuntimeError)
+    assert str(refused) == (
+        "middleware _StartsATaskFromItsBody called call_next after it returned, from a task that is not reading or "
+        "closing the body it returned: await every call_next before returning, or make it in that body as it is read "
+        "or closed; send a request of its own through a client of its own"
+    )
+    assert (body, len(fake.calls), budget.in_flight) == (b"created", 1, 0)
