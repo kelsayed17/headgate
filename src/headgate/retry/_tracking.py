@@ -170,8 +170,7 @@ class SendTrackingTransport(httpx2.AsyncBaseTransport):
             one_shot = context.get(REPLAYABLE_BODY) is False and not isinstance(stream, httpx2.ByteStream)
             request.stream = _CountingStream(stream, progress, context if one_shot else None, request)
         request.extensions[_TRACE] = _tracer(request, progress, chained)
-        progress.mark_dispatched()
-        context.mark_sending()
+        progress.mark_dispatched(context.remaining())
         try:
             response = await self._transport.handle_async_request(request)
         finally:
@@ -181,9 +180,9 @@ class SendTrackingTransport(httpx2.AsyncBaseTransport):
             else:
                 request.extensions[_TRACE] = chained
         if response.status_code == httpx2.codes.TOO_MANY_REQUESTS:
-            # The origin's pushback, which records nothing: the wait it asks for is the client's, so the send after it
-            # counts as the call's first (see CallContext.first_send_left).
-            context.forget_first_send()
+            # The origin's pushback, which records nothing: the wait it asks for is the client's (see
+            # CallContext.earliest_send_left).
+            progress.mark_throttled()
         return response
 
     @override

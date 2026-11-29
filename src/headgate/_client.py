@@ -1568,7 +1568,7 @@ def _cut_off_on_the_wire(context: CallContext) -> bool:
     # A call whose first send went out with less than half the deadline left, the rest spent on the client's own side
     # (a rate-budget turn, a middleware, a mint), gave the origin the lesser part: its cut proves too little. The time
     # its attempts spent on the network after that, retries and hedges, was the origin's.
-    left, deadline = context.first_send_left, context.deadline
+    left, deadline = context.earliest_send_left, context.deadline
     return left is not None and deadline is not None and 2 * left >= deadline - context.started_at
 
 

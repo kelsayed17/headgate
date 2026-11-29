@@ -42,7 +42,7 @@ from headgate import (
 from headgate.breaker import BreakerRegistry, BreakerState
 from headgate.breaker._registry import table_of
 from headgate.errors import CircuitOpenError, ClientConfigurationError, ResponseTooLargeError
-from headgate.retry import Backoff
+from headgate.retry import Backoff, Hedge
 from headgate.testing import TestClock, breakers_of, policy_disabled
 from tests.support.responses import RESPONSE
 
@@ -447,6 +447,46 @@ async def test_a_deadline_cut_after_a_429_counts_only_the_time_since_the_wait_it
     registry = breakers_of(client)
     assert registry is not None
     assert (origin.sends, table_of(registry).breaker_for(_URL).failure_count) == (2, 0)
+
+
+class _HangsWhileItsHedgeIsThrottled(httpx2.AsyncBaseTransport):
+    """An origin that hangs on the first request, on the test clock, and answers the hedge beside it with a 429."""
+
+    def __init__(self, clock: TestClock) -> None:
+        """Hang on *clock*."""
+        self._clock = clock
+        self.sends = 0
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.sends += 1
+        if self.sends == 1:
+            await self._clock.sleep(3600.0)
+        return httpx2.Response(429, headers={"retry-after-ms": "100"})
+
+
+async def test_a_429_to_a_hedge_leaves_the_hanging_first_send_counted() -> None:
+    """Count an origin that hangs on the first send, though the hedge sent beside it got a 429.
+
+    The 429 forgot the call's first send while that send was still on the network, so the deadline's cut of it
+    recorded nothing.
+    """
+    clock = TestClock(random=lambda: 1.0)
+    origin = _HangsWhileItsHedgeIsThrottled(clock)
+    retry = RetryPolicy(attempts=2, budget=None, hedge=Hedge(after=0.3))
+    with clock.install():
+        client = Client(
+            base_url=_URL,
+            policy=CallPolicy(rate=Rate.per_second(1000), retry=retry, breaker=BreakerPolicy(), deadline=1.0),
+            http=HttpOptions(transport=origin),
+        )
+
+    with pytest.raises(ClientError):
+        await client.get("x", expect=RESPONSE)
+
+    registry = breakers_of(client)
+    assert registry is not None
+    assert (origin.sends, table_of(registry).breaker_for(_URL).failure_count) == (2, 1)
 
 
 async def test_a_retried_request_counts_one_failure(breaker: CircuitBreaker) -> None:
