@@ -417,3 +417,11 @@ async def test_a_guard_is_refused_on_a_transport_that_sent_requests_no_guard_vet
         with pytest.raises(ValueError, match=r"already sent requests no SSRF guard vetted"):
             _client(transport, _GUARDED)
     await transport.aclose()
+
+
+@pytest.mark.parametrize("option", [CurlOpt.ALTSVC_CTRL, CurlOpt.HSTS_CTRL], ids=["ALTSVC_CTRL", "HSTS_CTRL"])
+async def test_a_curl_option_turning_alt_svc_or_hsts_off_is_accepted_with_the_guard(option: CurlOpt) -> None:
+    """Accept ``ALTSVC_CTRL`` or ``HSTS_CTRL`` set to 0, which turns the engine off, as leaving it out does."""
+    transport = AsyncCurlTransport(impersonate="chrome", curl_options={option: 0})
+    async with _client(transport, _GUARDED):
+        pass

@@ -111,6 +111,7 @@ except ImportError as exc:
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from io import BytesIO
 
+from curl_cffi.requests import Headers as _CurlHeaders
 from curl_cffi.requests import Response as _Response
 from curl_cffi.requests.impersonate import BrowserTypeLiteral
 
@@ -178,6 +179,15 @@ _ADDRESS_OPTIONS = (
     CurlOpt.HSTS_CTRL,
     CurlOpt.HSTS,
 )
+
+#: The address options that 0 turns off, as leaving them out does: no Alt-Svc or HSTS engine runs then.
+_OFF_AT_ZERO: Final = frozenset({CurlOpt.ALTSVC_CTRL, CurlOpt.HSTS_CTRL})
+
+
+def _sets(given: Mapping[CurlOpt, Any], option: CurlOpt) -> bool:
+    """Return whether *given* sets *option*: names it, but not as 0 for an option that 0 turns off."""
+    return option in given and not (option in _OFF_AT_ZERO and given[option] == 0)
+
 
 #: The curl options that put a header or a credential on requests below every hook, where it would reach the other
 #: origins a redirect leads to, past the credential guard and the redaction of secrets; a header list adds its lines to
@@ -397,10 +407,12 @@ def _refuse_misframed(request: httpx2.Request, body: bytes) -> None:
 
 
 def _refuse_unsendable_headers(request: httpx2.Request) -> None:
-    """Refuse *request* when a header's name or value holds a line break or a NUL, as httpx2's own transport does.
+    """Refuse *request* when a header holds what curl cannot send as given: a line break or a NUL, or bytes not UTF-8.
 
     The options that set a header refuse one where it is given; a value set on the way (a minted token, a middleware's
-    or a signer's stamp, an idempotency key) reaches here. The value is not quoted, since it may be a credential.
+    or a signer's stamp, an idempotency key) reaches here. curl_cffi writes each header line as UTF-8 text, so bytes
+    that are not UTF-8 (Latin-1, say) would go out re-encoded, other bytes than the ones given. The value is not
+    quoted, since it may be a credential.
 
     :raises httpx2.LocalProtocolError: naming the header, before anything is sent.
     """
@@ -408,6 +420,15 @@ def _refuse_unsendable_headers(request: httpx2.Request) -> None:
         if _UNSENDABLE.search(name) or _UNSENDABLE.search(value):
             msg = f"the header {name.decode('latin-1')!r} holds a line break or a NUL, which no request can send"
             raise httpx2.LocalProtocolError(msg, request=request)
+        if not value.isascii():
+            try:
+                value.decode()
+            except UnicodeDecodeError:
+                msg = (
+                    f"the header {name.decode('latin-1')!r} holds bytes that are not UTF-8, which curl cannot send as "
+                    "given: it writes each header line as UTF-8"
+                )
+                raise httpx2.LocalProtocolError(msg, request=request) from None
 
 
 def guard_binding(transport: httpx2.AsyncBaseTransport) -> GuardBinding | None:
@@ -511,7 +532,7 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
             **given,
         }
         self._default_headers = default_headers
-        self._guard = GuardBinding([option.name for option in _ADDRESS_OPTIONS if option in given])
+        self._guard = GuardBinding([option.name for option in _ADDRESS_OPTIONS if _sets(given, option)])
         self._session = _Session(
             max_clients=max_connections,
             impersonate=impersonate,
@@ -552,7 +573,9 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
                 method=method,
                 url=str(request.url),
                 data=body,
-                headers=headers.raw,
+                # As UTF-8, which curl_cffi writes each line in: left to guess, it guesses from its own default
+                # headers, ASCII, and a value outside it fails to decode.
+                headers=_CurlHeaders(headers.raw, encoding="utf-8"),
                 # The call's own timeouts, not those its deadline cut: curl keeps them for the whole transfer, a
                 # stream's body included, while the call's deadline bounds waiting for the head.
                 timeout=_curl_timeout(dict(CallContext.requested_timeouts(request))),

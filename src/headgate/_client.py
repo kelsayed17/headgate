@@ -76,6 +76,7 @@ from headgate._core import (
     Slot,
     Timing,
     check_header_line,
+    check_header_value,
     check_kind,
     check_options,
     named,
@@ -1105,6 +1106,7 @@ class Client:
             if not key.strip():
                 msg = f"IdempotencyKeys(factory=...) must return a key that is not empty or blank (got {key!r})"
                 raise ValueError(msg)
+            check_header_value("IdempotencyKeys(factory=...)", key, header)
         if key is not None:
             request.headers.setdefault(header, key)
         context.idempotency_key = request.headers.get(header)

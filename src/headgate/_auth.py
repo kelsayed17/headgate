@@ -23,13 +23,14 @@ Only the async flow is implemented; the clients are async-only.
 
 import asyncio
 import copy
+import functools
 import inspect
 import math
 import secrets
 import threading
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import UnionType
 from typing import Any, ClassVar, Final, cast, final, get_args, get_origin, override
@@ -45,6 +46,7 @@ from headgate._core import (
     Slot,
     Timing,
     check_default_headers,
+    check_header_value,
     check_kind,
     check_number,
     check_str_mapping,
@@ -474,15 +476,18 @@ def stamped_names(request: httpx2.Request) -> Stamped:
     return frozenset(request.headers.keys()), request.url.query, framing, request.stream
 
 
-def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: Stamped) -> None:
+def refuse_undeclared(
+    auth: Auth, hook: str, request: httpx2.Request, before: Stamped, *, exempt: frozenset[str] = frozenset()
+) -> None:
     """Raise ``TypeError`` when *hook* set a header or query parameter on *request* that *auth* does not declare.
 
     *before* is :func:`stamped_names` of the request before the hook ran. The guard withholds only what is declared,
     so an undeclared name would follow the request to any origin; it is refused before anything is sent. Header names
-    are compared case-insensitively. The query is parsed only when the hook changed it, since this runs on every
-    attempt. A body the hook rewrote is judged by :func:`settled`.
+    are compared case-insensitively, and the headers in *exempt* (lower case) need no declaration. The query is parsed
+    only when the hook changed it, since this runs on every attempt. A body the hook rewrote is judged by
+    :func:`settled`.
     """
-    headers, query, framing, _ = before
+    _, _, framing, _ = before
     now = tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)
     changed = [name for name, was, is_ in zip(_FRAMING_ORDER, framing, now, strict=True) if was != is_]
     if changed == ["content-length"]:
@@ -501,9 +506,21 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
             "credential to another name on the same address)"
         )
         raise TypeError(msg)
-    # A header that is never a credential is one a hook may set without declaring it; one that frames the request was
-    # judged above.
-    added = frozenset(request.headers.keys()) - headers - UNDECLARABLE
+    refuse_undeclared_names(auth, hook, request, before, exempt=exempt)
+
+
+def refuse_undeclared_names(
+    auth: Auth, hook: str, request: httpx2.Request, before: Stamped, *, exempt: frozenset[str] = frozenset()
+) -> None:
+    """Raise ``TypeError`` when *request* carries a header or query parameter *before* did not, undeclared by *auth*.
+
+    The names :func:`refuse_undeclared` judges, alone: for a request a flow built, which frames itself, against the
+    call's (*before*), whose names it may carry. The headers in *exempt* (lower case) need no declaration.
+    """
+    headers, query, _, _ = before
+    # A header that is never a credential is one a hook may set without declaring it; one that frames the request is
+    # judged by refuse_undeclared.
+    added = frozenset(request.headers.keys()) - headers - UNDECLARABLE - exempt
     undeclared = set(added - {name.lower() for name in auth.credential_headers}) if added else set[str]()
     if request.url.query != query:
         params = frozenset(request.url.params) - frozenset(httpx2.QueryParams(query))
@@ -589,7 +606,13 @@ async def signed(auth: SigningAuth, request: httpx2.Request, now: float) -> http
     )
     copy.read()
     before, origin = stamped_names(copy), httpx2.Origin(copy.url)
-    auth.sign(copy, now)
+    if not _encodes(functools.partial(auth.sign, copy, now)):
+        msg = (
+            f"{type(auth).__name__}.sign wrote a value no header can carry (a character outside ASCII, the encoding "
+            "httpx2 writes a str value in), which is not shown, since it may be the credential: encode it as the API "
+            "asks"
+        )
+        raise ValueError(msg)
     refuse_undeclared(auth, "sign", copy, before)
     refuse_moved(auth, "sign", copy, origin)
     request.extensions[SIGNED_HOP] = weakref.ref(request)
@@ -598,6 +621,19 @@ async def signed(auth: SigningAuth, request: httpx2.Request, now: float) -> http
     # has arrived, which a stream's later reads go by.
     wire.extensions = request.extensions
     return wire
+
+
+def _encodes(write: Callable[[], None]) -> bool:
+    """Run *write*, a hook writing on a request, and return ``False`` when it wrote a ``str`` httpx2 cannot encode.
+
+    httpx2 writes a ``str`` header value as ASCII, and its ``UnicodeEncodeError`` holds the whole value, a credential:
+    it is dropped here, so the caller's own error, raised outside this handler, chains nothing that holds it.
+    """
+    try:
+        write()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 async def _read(request: httpx2.Request) -> bytes:
@@ -792,6 +828,7 @@ class BearerAuth(StaticHeaderAuth):
         if stripped != token:
             msg = "BearerAuth(token=) takes a token without whitespace around it: strip the value it was read from"
             raise ValueError(msg)
+        check_header_value("BearerAuth(token=)", token, "Authorization")
         super().__init__({"Authorization": f"{_SCHEME} {token}"})
 
 
@@ -957,10 +994,19 @@ async def _attached[T](
 
     A re-send after a 401 attaches to the call's own request, as the first send did, not to what that one's ``attach``
     wrote; :func:`settled` frames what it writes.
+
+    :raises ResponseParseError: for a token ``attach`` cannot send (the default's refusal, an override's own, or a
+        value outside ASCII it wrote): the flow does not cache a fresh one.
     """
     request.stream, request.headers, request.url = call[0], call[1].copy(), call[2]
     before = stamped_names(request)
-    auth.attach(request, token)
+    if not _encodes(functools.partial(auth.attach, request, token)):
+        msg = (
+            f"unusable token: {type(auth).__name__}.attach wrote a value from it that no header can carry (a "
+            "character outside ASCII, the encoding httpx2 writes a str value in), so it was dropped, and the next call "
+            "mints afresh"
+        )
+        raise ResponseParseError(msg, source=type(auth).__name__)
     refuse_undeclared(auth, "attach", request, before)
     return await settled(auth, "attach", request, before)
 
@@ -1353,7 +1399,6 @@ class CachedTokenAuth[TokenT = str](Auth):
             )
             raise TypeError(msg)
         if not sendable_header_value(token):
-            self._forget(token)
             msg = (
                 "unusable token: it holds a character no header can carry (one outside ASCII, or a line break), so it "
                 "was dropped, and the next call mints afresh"
@@ -1486,10 +1531,9 @@ class CachedTokenAuth[TokenT = str](Auth):
             flight = self.__state.flight()
             # The mint this call waits behind: the one in flight on its loop, or else the next to start.
             behind = flight.attempts if flight.minting else flight.attempts + 1
+            sent: httpx2.Request | None = None
             async with flight.lock:
-                token = self._usable(rejected)
-                if token is None:
-                    token = self._after_failed_wait(flight, rejected, behind)
+                token = self._held_or_shared(flight, rejected, behind)
                 if token is None:
                     flight.attempts += 1
                     flight.minting = True
@@ -1509,6 +1553,9 @@ class CachedTokenAuth[TokenT = str](Auth):
                             raise RuntimeError(msg) from None
                         finally:
                             await mint.aclose()
+                        # Attached under the lock, before it is cached: a token attach cannot send fails the calls
+                        # waiting on this mint as a failed mint does, rather than each minting again in turn.
+                        sent = await _attached(self, request, step.token, call)
                     except ClientError as exc:
                         token = self._after_failed_mint(flight, exc, rejected)
                     else:
@@ -1518,7 +1565,10 @@ class CachedTokenAuth[TokenT = str](Auth):
                     finally:
                         flight.minting = False
             _mark_minting(context, minting=False)
-            sent = await _attached(self, request, token, call)
+            if sent is None:
+                # A held token attached to an earlier request when it was minted, so one refused here is refused for
+                # this request alone, and stays held.
+                sent = await _attached(self, request, token, call)
             response = yield sent
             # ``rejected`` is set only after the first 401, so this re-sends at most once. A 401 to a request the token
             # never reached (the credential guard withheld it from an untrusted origin, or httpx2 from a cross-origin
@@ -1526,6 +1576,11 @@ class CachedTokenAuth[TokenT = str](Auth):
             if not await self._re_sends(response, sent, token, rejected, context):
                 return
             rejected = token
+
+    def _held_or_shared(self, flight: _Flight, rejected: TokenT | None, behind: int) -> TokenT | None:
+        """Return the cached token a call uses, or what the failed mint it waited behind leaves it; ``None`` to mint."""
+        token = self._usable(rejected)
+        return token if token is not None else self._after_failed_wait(flight, rejected, behind)
 
     def _after_failed_wait(self, flight: _Flight, rejected: TokenT | None, behind: int) -> TokenT | None:
         """Return the token a call that waited behind *flight*'s mint number *behind* uses, or ``None`` to mint itself.

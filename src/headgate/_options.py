@@ -36,6 +36,7 @@ from headgate._core import (
     check_default_headers,
     check_fragment,
     check_header_name,
+    check_header_value,
     check_int,
     check_kind,
     check_names,
@@ -734,6 +735,8 @@ class HttpOptions:
         if self.user_agent is not None and (not self.user_agent or not self.user_agent.isprintable()):
             msg = "user_agent must be a non-empty, printable product token"
             raise ValueError(msg)
+        if self.user_agent is not None:
+            check_header_value("user_agent", self.user_agent, "User-Agent")
         if self.user_agent is not None and "user-agent" in {name.lower() for name in self.headers}:
             msg = (
                 "user_agent= and headers= both set User-Agent: give user_agent= for a product token sent before "

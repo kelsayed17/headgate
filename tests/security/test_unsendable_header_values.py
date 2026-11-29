@@ -6,14 +6,17 @@
 httpx2 writes a ``str`` header value as ASCII, so a character outside it raised ``UnicodeEncodeError``, outside
 headgate's errors, whose ``object`` held the whole value: a token, a key. A token minted so stayed cached, and failed
 every call until it was due for refresh. A static value is refused where it is given, naming the header; a minted
-token fails its call as an unusable token response, and the next call mints afresh. An event stream's
-``Last-Event-ID`` is the one value sent as UTF-8, as the HTML standard sends it.
+token fails its call as an unusable token response, the calls waiting on its mint share that failure, and the next
+call mints afresh, whether the default ``attach`` or an override wrote it. A value given as bytes is sent as given. An
+event stream's ``Last-Event-ID`` is the one ``str`` value sent as UTF-8, as the HTML standard sends it.
 """
 
 from __future__ import annotations
 
+import asyncio
+import re
 import traceback
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, ClassVar, override
 
 import httpx2
 import pytest
@@ -21,9 +24,13 @@ import pytest
 from headgate import (
     BearerAuth,
     CachedTokenAuth,
+    CallPolicy,
     Client,
     HttpOptions,
+    IdempotencyKeys,
+    Json,
     Minted,
+    SigningAuth,
     StaticHeaderAuth,
     nothing,
 )
@@ -49,37 +56,135 @@ class _MintsUnsendable(CachedTokenAuth):
     @override
     async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
         self.mints += 1
+        # A mint takes a round trip: the calls behind this one wait on its lock meanwhile.
+        await asyncio.sleep(0)
         yield Minted(_UNSENDABLE, 3600.0)
 
 
-async def test_a_minted_token_no_header_can_carry_fails_the_call_and_is_not_kept() -> None:
+class _AttachesUnsendable(_MintsUnsendable):
+    """The same, its token attached in a header of its own by an ``attach`` override."""
+
+    credential_headers: ClassVar = frozenset({"x-token"})
+
+    @override
+    def attach(self, request: httpx2.Request, token: str) -> None:
+        request.headers["X-Token"] = token
+
+
+def _holds(error: BaseException | None, secret: str) -> bool:
+    """Return whether *error*, or one chained to it, holds *secret*: in its traceback, its notes or its ``object``."""
+    while error is not None:
+        if secret in "".join(traceback.format_exception(error)) or secret in str(getattr(error, "object", "")):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+@pytest.mark.parametrize("auth", [_MintsUnsendable, _AttachesUnsendable], ids=["default-attach", "attach-override"])
+async def test_a_minted_token_no_header_can_carry_fails_the_call_and_is_not_kept(auth: type[_MintsUnsendable]) -> None:
     """Raise an unusable-token ``ResponseParseError`` that holds no part of the token; the next call mints afresh."""
-    auth = _MintsUnsendable()
+    minting = auth()
     fake = FakeTransport().reply("GET", "/v1/x", 200)
-    built = Client(base_url=_BASE, auth=auth, http=HttpOptions(transport=fake))
+    built = Client(base_url=_BASE, auth=minting, http=HttpOptions(transport=fake))
 
     for _ in range(2):
-        with pytest.raises(ResponseParseError, match=r"^\[_MintsUnsendable\] unusable token: ") as raised:
+        with pytest.raises(ResponseParseError, match=rf"^\[{auth.__name__}\] unusable token: ") as raised:
             await built.get("x", expect=nothing)
-        assert _UNSENDABLE not in "".join(traceback.format_exception(raised.value))
+        assert not _holds(raised.value, _UNSENDABLE)
 
-    assert (auth.mints, fake.calls) == (2, ())
+    assert (minting.mints, fake.calls) == (2, ())
+
+
+@pytest.mark.parametrize("auth", [_MintsUnsendable, _AttachesUnsendable], ids=["default-attach", "attach-override"])
+async def test_calls_waiting_on_a_mint_share_its_unusable_tokens_failure(auth: type[_MintsUnsendable]) -> None:
+    """Fail every call that waited on the mint with its error, rather than mint once more for each of them.
+
+    The token was dropped after the mint lock was released, with no failure recorded for the calls waiting on it, so
+    each found no token and minted again in turn.
+    """
+    minting = auth()
+    fake = FakeTransport().reply("GET", "/v1/x", 200)
+    built = Client(base_url=_BASE, auth=minting, http=HttpOptions(transport=fake))
+
+    results = await asyncio.gather(*(built.get("x", expect=nothing) for _ in range(5)), return_exceptions=True)
+
+    assert [type(result) for result in results] == [ResponseParseError] * 5
+    assert (minting.mints, fake.calls) == (1, ())
+
+
+class _SignsUnsendable(SigningAuth):
+    """A signer whose signature holds a character outside ASCII."""
+
+    credential_headers: ClassVar = frozenset({"x-signature"})
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        request.headers["X-Signature"] = _UNSENDABLE
+
+
+async def test_a_signature_no_header_can_carry_fails_the_call_without_it() -> None:
+    """Raise ``ValueError`` naming the ``sign`` that wrote it, holding no part of the value, before it is sent."""
+    fake = FakeTransport().reply("GET", "/v1/x", 200)
+    built = Client(base_url=_BASE, auth=_SignsUnsendable(), http=HttpOptions(transport=fake))
+
+    with pytest.raises(ValueError, match=r"^_SignsUnsendable\.sign wrote a value no header can carry") as raised:
+        await built.get("x", expect=nothing)
+    assert (_holds(raised.value, _UNSENDABLE), fake.calls) == (False, ())
+
+
+async def test_an_idempotency_key_no_header_can_carry_is_refused_before_it_is_sent() -> None:
+    """Refuse a key from ``IdempotencyKeys(factory=)`` outside ASCII with ``ValueError`` naming the factory."""
+    fake = FakeTransport().reply("POST", "/v1/x", 200)
+    policy = CallPolicy(idempotency=IdempotencyKeys(factory=lambda: "cl\u00e9-1"))
+    built = Client(base_url=_BASE, policy=policy, http=HttpOptions(transport=fake))
+
+    with pytest.raises(ValueError, match=r"^IdempotencyKeys\(factory=\.\.\.\) takes header values in ASCII"):
+        await built.post("x", body=Json({}), expect=nothing)
+    assert fake.calls == ()
 
 
 @pytest.mark.parametrize(
-    "build",
+    ("build", "option"),
     [
-        lambda: BearerAuth(_UNSENDABLE),
-        lambda: StaticHeaderAuth({"X-Api-Key": _UNSENDABLE}),
-        lambda: HttpOptions(headers={"X-Api-Key": _UNSENDABLE}),
+        (lambda: BearerAuth(_UNSENDABLE), "BearerAuth(token=)"),
+        (lambda: StaticHeaderAuth({"X-Api-Key": _UNSENDABLE}), "headers="),
+        (lambda: HttpOptions(headers={"X-Api-Key": _UNSENDABLE}), "headers="),
+        (lambda: HttpOptions(user_agent=f"{_UNSENDABLE}/1.0"), "user_agent="),
     ],
-    ids=["bearer", "static-header", "default-header"],
+    ids=["bearer", "static-header", "default-header", "user-agent"],
 )
-def test_a_header_value_no_request_can_carry_is_refused_where_it_is_given(build: Callable[[], object]) -> None:
-    """Refuse it with ``ValueError`` naming the header, and not the value, rather than fail every call with it."""
-    with pytest.raises(ValueError, match=r"a character outside ASCII") as raised:
+def test_a_header_value_no_request_can_carry_is_refused_where_it_is_given(
+    build: Callable[[], object], option: str
+) -> None:
+    """Refuse it with ``ValueError`` naming the option, and not the value, rather than fail every call with it."""
+    with pytest.raises(ValueError, match=rf"^{re.escape(option)} takes header values in ASCII") as raised:
         build()
     assert _UNSENDABLE not in str(raised.value)
+
+
+async def test_a_calls_header_value_given_as_bytes_is_sent_as_given() -> None:
+    """Send the bytes of a call's ``httpx2.Headers`` value as given, as httpx2 writes them, though not ASCII."""
+    value = "\u65e5\u672c.txt".encode()
+    fake = FakeTransport().reply("GET", "/v1/x", 200)
+    built = Client(base_url=_BASE, http=HttpOptions(transport=fake))
+
+    await built.get("x", headers=httpx2.Headers([(b"X-Filename", value)]), expect=nothing)
+
+    [sent] = fake.calls
+    assert (b"X-Filename", value) in sent.headers.raw
+
+
+def test_a_default_header_value_given_as_bytes_outside_ascii_is_refused() -> None:
+    """Refuse it where it is given, since default headers are kept as text, pointing at a call's own ``headers=``."""
+    headers = httpx2.Headers([(b"X-Filename", "\u65e5\u672c.txt".encode())])
+    with pytest.raises(ValueError, match=r"^headers= takes header values in ASCII, which it keeps as text"):
+        HttpOptions(headers=headers)
+
+
+def test_a_header_value_given_as_bytes_is_refused_for_a_line_break() -> None:
+    """Refuse bytes holding a line break, which would end the header there, as for a ``str`` value."""
+    with pytest.raises(ValueError, match=r"^headers= takes header values with no CR, LF or NUL \(got one under"):
+        HttpOptions(headers=httpx2.Headers([(b"X-Key", b"a\r\nX-Evil: 1")]))
 
 
 async def test_a_calls_header_value_no_request_can_carry_is_refused_before_it_is_sent() -> None:
