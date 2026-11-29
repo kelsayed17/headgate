@@ -6,43 +6,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
-## [0.15.0] - 2026-11-29
-
-Security and data-integrity fixes from a fresh review of 0.14.0, each present since 0.13.x. An auth's retry after a
-401 no longer sends a POST a 303 answered again: the call goes on as the redirected GET. `retryable` now judges the
-call as it stands, so rescheduling a call whose write the server may have taken, or whose idempotency key the client
-made for it, no longer repeats the write. A middleware's `call_next` refuses a request built without the call's
-extensions, which could serve one tenant another's cached response and send the call's headers to a moved origin, and
-a late call from a task the middleware left running. A `CassetteFilter` set up through vcrpy's config alone keeps a
-token mint's secrets out of the cassette. Two changes for code that ran: such a middleware call is now refused, and a
-GET cut off by its deadline is now `retryable`.
-
 ### Security
 
 - `otp`, the one-time password a verification endpoint takes in its query, was not a secret name: an error message,
   an event and httpx2's `HTTP Request:` log line showed `verify?otp=123456` as it was sent. It is now redacted as
   `otp=***`, as `token` is, whatever its case or separator.
-- docs/caching.md said that a middleware whose credential changes on every request implements
-  `credential_identity()` and is then partitioned by it. A client reads it once, as it is built, so a middleware that
-  stamped each tenant's key, read from a `ContextVar`, and returned that key from `credential_identity()` put every
-  tenant in one partition, and one tenant was served another's entry. The docs and `CredentialStamper`'s docstring now
-  say that it is read once and names the one credential a middleware stamps on every request (a signature under one
-  key). Take `credential_identity()` off a middleware whose credential differs by caller: the cache then partitions by
-  the value it stamps on each request.
-- A `CassetteFilter` set up through vcrpy's configuration alone (`vcr.VCR(**CASSETTES.vcr_config())`, or
-  pytest-recording's `vcr_config` fixture), not also given to the client as `middleware=`, recorded a
-  `CachedTokenAuth` mint's hops: the cassette held the mint's form, the client secret in it, and the token response.
-  An SDK's tests usually cannot add middleware to the client the SDK builds, so the usual setup wrote a real secret
-  into a committed file, and either set-up recorded a mint that yields only its `Minted` and calls a vendor SDK, the
-  key in the SDK's request. A client now marks what an auth flow sends for as long as it sends it, a mint as a whole,
-  and the filter's vcrpy hooks read that mark, so the configuration alone keeps a mint out of the cassette, whatever
-  sends it, and a filter built with `replaying=True` fails a replay's unseeded mint with an `AssertionError` before
-  vcrpy sends it on to the network. Without `replaying=True`, a replay's unseeded mint now reaches the real token
-  host, as it always did with the filter as middleware, where through the configuration alone it was matched against
-  the cassette that held it: build the replay's filter with `replaying=True`, and seed the auth. As middleware, the
-  filter works as it did. A request an auth of your own sends, its own token exchange included, is recorded as it is
-  sent, as before: record with the auth swapped for one that sends no exchange, or write the exchange as a
-  `CachedTokenAuth`'s `mint`.
 
 ### Added
 
@@ -149,39 +117,6 @@ GET cut off by its deadline is now `retryable`.
   fake it ended as a pagination loop naming no cause. Such a `put` now raises `TypeError` at the first page it
   rewrites, saying to return a new body: write `{**body, "cursor": cursor}`, or `msgspec.structs.replace(body,
   cursor=cursor)` for a struct.
-- A middleware that passed `call_next` a request without the call's extensions, one it built afresh without
-  `request.extensions` (`call_next(httpx2.Request(request.method, url, headers=request.headers))`) or its own with
-  `request.extensions` replaced or cleared, had it sent as one no call had made, since the layers below read the
-  call's state from those extensions: two views with different `X-Tenant-Key` headers shared one cache entry, so one
-  tenant was served the other's response; a view's and a call's own `headers=` reached an untrusted origin the
-  middleware sent the request to, where a request moved in place has them removed; the breaker never counted its
-  failures; `Route(cache=None)` and the call's timeouts were ignored; and `call_view()` was `None` in the middleware
-  after it. `call_next` now refuses such a request with `TypeError` naming the middleware and saying which it was,
-  before anything is sent. Build the new request with `extensions=request.extensions`, or change the request in place
-  (`request.url = request.url.copy_with(host=...)`), adding to `request.extensions` rather than replacing it. A request
-  of the middleware's own beside the call's (a token refresh, a JWKS fetch) goes through a client of its own.
-- A `call_next` begun in a task after the middleware had returned, one the middleware left running or one the body it
-  returned started that outlived the read it was started in (a shadow copy of the request sent in the background),
-  went out beside the call, where no retry policy decided on it: a POST without an idempotency key reached the server
-  twice, and no breaker saw the copy. It now raises `RuntimeError` naming the middleware, before anything is sent. The
-  body the middleware returned may still call `call_next` within a read or its close, from the task doing it or from
-  tasks it starts and awaits there (to resume a download whose connection dropped with a `Range` request, to fetch two
-  ranges at once with `asyncio.gather` or a `TaskGroup`, or to release a lease), and a task's `call_next` begun before
-  the middleware returned is sent as before. Await every `call_next` before the middleware returns; a shadow copy, or
-  any request of the middleware's own, goes through a client of its own.
-- The `ClientTimeoutError` a call's deadline raised was judged by the retry policy's verdict on the last attempt it
-  had judged, and was not `retryable` when it had judged none: a GET the deadline cut off on its first attempt, or in
-  its body read, was not retryable, though one cut off after a 503 was; a POST whose one attempt the deadline cut off
-  once it had its connection, before it wrote a byte, was not, though nothing of it had reached the server, nor was
-  one a 307 answered whose deadline passed before the redirect's send left, though no server took it; and a POST whose
-  first attempt never connected stayed retryable after its retry wrote the whole body and the deadline cut it off, so
-  rescheduling it could repeat the write. A deadline is now judged as a timeout of the call as it stands, wherever it
-  cut: `retryable` while no send of the call may have been processed (a `max_in_flight` wait, a token mint, a
-  connection that wrote no byte, a send a 401, a 307 or a 308 answered), whatever its method, and otherwise when its
-  method is idempotent or it carries an idempotency key you gave it. A send the deadline cut off once it was handed to
-  the network, with no connection reported yet, may have been processed, so a POST's stays not retryable. A GET's
-  deadline is now retryable on any attempt: code that reschedules on `retryable` and must not reschedule a call that
-  ran out of time checks `isinstance(exc, ClientTimeoutError)` first.
 
 ### Fixed
 
@@ -279,6 +214,80 @@ GET cut off by its deadline is now `retryable`.
   pager of GETs, so ty refuses it beside `payload={"q": "a"}`. The guide and the `Cursor` and `Offset` docstrings now
   say to name the body's type in the pager's, building a `Cursor[Item, Page, dict[str, object]]`, and to pass a body
   of that type.
+
+## [0.15.0] - 2026-11-29
+
+Security and data-integrity fixes from a fresh review of 0.14.0, each present since 0.13.x. An auth's retry after a
+401 no longer sends a POST a 303 answered again: the call goes on as the redirected GET. `retryable` now judges the
+call as it stands, so rescheduling a call whose write the server may have taken, or whose idempotency key the client
+made for it, no longer repeats the write. A middleware's `call_next` refuses a request built without the call's
+extensions, which could serve one tenant another's cached response and send the call's headers to a moved origin, and
+a late call from a task the middleware left running. A `CassetteFilter` set up through vcrpy's config alone keeps a
+token mint's secrets out of the cassette. Two changes for code that ran: such a middleware call is now refused, and a
+GET cut off by its deadline is now `retryable`.
+
+### Security
+
+- docs/caching.md said that a middleware whose credential changes on every request implements
+  `credential_identity()` and is then partitioned by it. A client reads it once, as it is built, so a middleware that
+  stamped each tenant's key, read from a `ContextVar`, and returned that key from `credential_identity()` put every
+  tenant in one partition, and one tenant was served another's entry. The docs and `CredentialStamper`'s docstring now
+  say that it is read once and names the one credential a middleware stamps on every request (a signature under one
+  key). Take `credential_identity()` off a middleware whose credential differs by caller: the cache then partitions by
+  the value it stamps on each request.
+- A `CassetteFilter` set up through vcrpy's configuration alone (`vcr.VCR(**CASSETTES.vcr_config())`, or
+  pytest-recording's `vcr_config` fixture), not also given to the client as `middleware=`, recorded a
+  `CachedTokenAuth` mint's hops: the cassette held the mint's form, the client secret in it, and the token response.
+  An SDK's tests usually cannot add middleware to the client the SDK builds, so the usual setup wrote a real secret
+  into a committed file, and either set-up recorded a mint that yields only its `Minted` and calls a vendor SDK, the
+  key in the SDK's request. A client now marks what an auth flow sends for as long as it sends it, a mint as a whole,
+  and the filter's vcrpy hooks read that mark, so the configuration alone keeps a mint out of the cassette, whatever
+  sends it, and a filter built with `replaying=True` fails a replay's unseeded mint with an `AssertionError` before
+  vcrpy sends it on to the network. Without `replaying=True`, a replay's unseeded mint now reaches the real token
+  host, as it always did with the filter as middleware, where through the configuration alone it was matched against
+  the cassette that held it: build the replay's filter with `replaying=True`, and seed the auth. As middleware, the
+  filter works as it did. A request an auth of your own sends, its own token exchange included, is recorded as it is
+  sent, as before: record with the auth swapped for one that sends no exchange, or write the exchange as a
+  `CachedTokenAuth`'s `mint`.
+
+### Changed
+
+- A middleware that passed `call_next` a request without the call's extensions, one it built afresh without
+  `request.extensions` (`call_next(httpx2.Request(request.method, url, headers=request.headers))`) or its own with
+  `request.extensions` replaced or cleared, had it sent as one no call had made, since the layers below read the
+  call's state from those extensions: two views with different `X-Tenant-Key` headers shared one cache entry, so one
+  tenant was served the other's response; a view's and a call's own `headers=` reached an untrusted origin the
+  middleware sent the request to, where a request moved in place has them removed; the breaker never counted its
+  failures; `Route(cache=None)` and the call's timeouts were ignored; and `call_view()` was `None` in the middleware
+  after it. `call_next` now refuses such a request with `TypeError` naming the middleware and saying which it was,
+  before anything is sent. Build the new request with `extensions=request.extensions`, or change the request in place
+  (`request.url = request.url.copy_with(host=...)`), adding to `request.extensions` rather than replacing it. A request
+  of the middleware's own beside the call's (a token refresh, a JWKS fetch) goes through a client of its own.
+- A `call_next` begun in a task after the middleware had returned, one the middleware left running or one the body it
+  returned started that outlived the read it was started in (a shadow copy of the request sent in the background),
+  went out beside the call, where no retry policy decided on it: a POST without an idempotency key reached the server
+  twice, and no breaker saw the copy. It now raises `RuntimeError` naming the middleware, before anything is sent. The
+  body the middleware returned may still call `call_next` within a read or its close, from the task doing it or from
+  tasks it starts and awaits there (to resume a download whose connection dropped with a `Range` request, to fetch two
+  ranges at once with `asyncio.gather` or a `TaskGroup`, or to release a lease), and a task's `call_next` begun before
+  the middleware returned is sent as before. Await every `call_next` before the middleware returns; a shadow copy, or
+  any request of the middleware's own, goes through a client of its own.
+- The `ClientTimeoutError` a call's deadline raised was judged by the retry policy's verdict on the last attempt it
+  had judged, and was not `retryable` when it had judged none: a GET the deadline cut off on its first attempt, or in
+  its body read, was not retryable, though one cut off after a 503 was; a POST whose one attempt the deadline cut off
+  once it had its connection, before it wrote a byte, was not, though nothing of it had reached the server, nor was
+  one a 307 answered whose deadline passed before the redirect's send left, though no server took it; and a POST whose
+  first attempt never connected stayed retryable after its retry wrote the whole body and the deadline cut it off, so
+  rescheduling it could repeat the write. A deadline is now judged as a timeout of the call as it stands, wherever it
+  cut: `retryable` while no send of the call may have been processed (a `max_in_flight` wait, a token mint, a
+  connection that wrote no byte, a send a 401, a 307 or a 308 answered), whatever its method, and otherwise when its
+  method is idempotent or it carries an idempotency key you gave it. A send the deadline cut off once it was handed to
+  the network, with no connection reported yet, may have been processed, so a POST's stays not retryable. A GET's
+  deadline is now retryable on any attempt: code that reschedules on `retryable` and must not reschedule a call that
+  ran out of time checks `isinstance(exc, ClientTimeoutError)` first.
+
+### Fixed
+
 - A response that came back after the middleware returned, to a `call_next` it had left running in a task or one the
   body it returned made as it was read, was closed only if the code that awaited it closed it: one a task dropped held
   its connection and its `max_in_flight` slot for good, so under a budget with one slot every later call on it failed
