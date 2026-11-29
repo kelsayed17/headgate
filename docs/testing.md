@@ -310,20 +310,27 @@ It filters `Authorization`, `Proxy-Authorization`, `Cookie`, every header and pa
 auth or a middleware; anything that declares nothing raises `TypeError`), the headers named in `headers=` and the query
 parameters named in `params=` (each a collection, such as `("x-partner-signature",)`: a bare `str` raises `TypeError`,
 since it would be read one letter at a time), redacts secret query values and userinfo before a request is recorded or
-matched, and drops `Set-Cookie` from recorded responses. It keeps every request an auth flow sends to acquire its
-credential out of the cassette, a `CachedTokenAuth` mint's hops and an auth's own token exchange, since a token
-response is a credential and the request may carry the client secret. The configuration alone does all of it, so a
-client an SDK builds is tested as it is, with no middleware of the filter's; giving the filter to the client as
-`middleware=(CASSETTES,)` too, as earlier releases needed, still works.
+matched, and drops `Set-Cookie` from recorded responses. What an auth flow sends to acquire its credential, the
+client marks while it sends it, and the filter keeps its secrets out:
 
-A skipped mint is not recorded, so it cannot be replayed: when replaying, seed the auth with a token
+- a `CachedTokenAuth`'s mint is left out of the cassette, whatever it sends: the hops it yields, and a request a
+  vendor SDK's client sends from inside it. A token response is a credential, and the request carries the secret;
+- an auth's own token exchange is recorded without its body, and with the value of every secret-named field of its
+  answer (`access_token`, `refresh_token`, a JSON document's at any depth, or a form's) as `***`. A replay matches it
+  by its method and URL, and hands the flow `***` for a token, which the call sends, so such a client replays with no
+  network and nothing to seed.
+
+The configuration alone does all of it, so a client an SDK builds is tested as it is, with no middleware of the
+filter's; giving the filter to the client as `middleware=(CASSETTES,)` too, as earlier releases needed, still works.
+
+A mint is not recorded, so it cannot be replayed: when replaying, seed the auth with a token
 (`auth.seed(Minted("test-token", 3600))`), and build the replay's filter with `replaying=True`, as
 `CassetteFilter(auths=(partner_auth,), replaying=True)` for `record_mode="none"`. An unseeded mint then fails the test
 with an `AssertionError` that says to seed the auth; without it, vcrpy sends the mint it skips on to the real token
 host, the client secret with it. A custom transport (`FakeTransport`, the curl transport) is not patched by vcrpy, so it
 is neither recorded nor replayed.
-`RecordedRequest` is the protocol of the vcrpy request `before_record_request` reads, for a hook of your own that calls
-it first.
+`RecordedRequest` is the protocol of the vcrpy request `before_record_request` reads and rewrites (its `uri`, and an
+exchange's `body`), for a hook of your own that calls it first.
 
 ## Switching the policy off
 

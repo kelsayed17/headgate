@@ -70,8 +70,10 @@ The hops a [`CachedTokenAuth`](auth.md#cachedtokenauth) mint flow yields may car
 endpoint its code addressed, and to the redirects that endpoint answers with on the same origin, and nowhere else. A
 mint hop's redirect to any other origin is refused before it is sent, as `ForbiddenDestinationError`, rather than
 followed unsigned: the hop's own headers and form body (a client secret) are credentials the guard cannot tell apart,
-and httpx2 sends the body again on a 307 or 308. The same holds for [an auth of your own](auth.md#your-own-auth)'s token
-exchange: any request its flow yields without the call's extensions, whether or not its host is trusted.
+and httpx2 sends the body again on a 307 or 308. [An auth of your own](auth.md#your-own-auth)'s token exchange, any
+request its flow yields that is not the call's, is held to its origin the same way, but trusted only as any request
+is: a flow may take its token host from the server (a 401's `Bearer realm`), so the credentials go there only when
+that origin is in `trusted_origins`.
 
 A body an auth's hook rewrote goes to a trusted origin only, for the same reason. A
 [`SigningAuth`](auth.md#signingauth)'s `sign` or a `CachedTokenAuth`'s `attach` that puts a nonce, a key, a signature

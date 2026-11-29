@@ -342,6 +342,22 @@ class TestAFailedMint:
         assert seen == ["Bearer tok-1"]
         assert auth.attempts == _MINT_AND_RE_MINT + 1, "the next call minted first"
 
+    async def test_a_token_a_401_rejected_is_forgotten_when_its_re_mint_is_cut_short(self) -> None:
+        """Mint first on the next call when the re-mint after a 401 was cut short, as by the deadline, not only failed.
+
+        Only a re-mint that raised a ``ClientError`` dropped the token, so one a hanging token host held past the call's
+        deadline, a cancellation, or a hop's network failure left the refused token for the next call to send again.
+        """
+        auth = premint(_ReadsTheHostsLifetime())
+        flow = auth.async_auth_flow(_get())
+        rejected = await anext(flow)
+        hop = await flow.asend(httpx2.Response(httpx2.codes.UNAUTHORIZED, request=rejected))
+        assert hop.url.path == "/token", "the 401 started a re-mint"
+
+        await flow.aclose()  # what httpx2 does when the hop's send is cut off or fails
+
+        assert (await anext(auth.async_auth_flow(_get()))).url.path == "/token", "the next call mints first"
+
 
 @pytest.mark.usefixtures("held_tokens")
 class TestRejection:

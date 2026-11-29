@@ -422,6 +422,7 @@
       def handle_async_request(self, request: 'httpx2.Request') -> 'httpx2.Response'
   class PoolFull(object)() -> 'None'
   class RecordedRequest(Protocol)(*args, **kwargs)
+      attribute body: bytes | None
       attribute uri: str
   class RefusedStream(object)() -> 'None'
   type Reply = Respond | httpx2.Response | int | Callable[[httpx2.Request], httpx2.Response | Awaitable[httpx2.Response]]

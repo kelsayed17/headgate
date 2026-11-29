@@ -46,12 +46,17 @@ The flow is held to its declarations: a header or query parameter it sets that i
 naming it before the request is sent, as for a `sign` or an `attach`, since the guard withholds only declared names from
 an origin you do not trust. That holds for every request the flow sends: the call's own, one it builds in its place, and
 one of its own (a token exchange), which may carry the call's headers and parameters but no other undeclared one. A
-request built in the call's place keeps the call's extensions (`extensions=request.extensions`); any other request the
-flow yields is its own exchange, sent as a [`CachedTokenAuth`](#cachedtokenauth) mint's hop is: to the origin it names
-with the credentials it carries, so that host needs no `trusted_origins`, and to no other, a redirect off it refused as
-`ForbiddenDestinationError` (a 307 would send the form, and the client secret in it, again); with the call's timeouts
-and `User-Agent`, unless it sets its own; and kept out of a [`CassetteFilter`](testing.md#recorded-cassettes)'s
-cassettes. A network failure there is the exchange's, named for the auth class, as a mint hop's is. The flow answers
+request built in the call's place is the call's: one built with its extensions (`extensions=request.extensions`), or
+anew with its method and URL, which is given them. Any other request the flow yields is its own exchange. It goes to
+the origin it names and no other: a redirect off it is refused as `ForbiddenDestinationError` (a 307 would send the
+form, and the client secret in it, again). Its credentials are withheld there, as from any request, unless that origin
+is `base_url`'s or in `SecurityOptions(trusted_origins=...)`, since a flow may take the origin from the server (a
+401's `Bearer realm`): trust the token host to send it the credentials. It is sent with the call's timeouts and
+`User-Agent` unless it sets its own, a network failure there is the exchange's, named for the auth class, and a
+[`CassetteFilter`](testing.md#recorded-cassettes) records it without its body, so a replay needs no network. A flow
+that sends the call's request again on a 401 (as httpx2's `DigestAuth` does) does not after a redirect that changed the
+method (a POST a 303 made a GET): the server answered the call's request, so the 401 is the call's result, raised as
+`AuthError`, and the request the flow yields next is not sent. The flow answers
 only for what it sets, in the names the client read when it was built: not for what a middleware or the guard changed
 on a request it sends again after a 401, nor for `Authorization`, `Proxy-Authorization` and `Cookie`, which the guard
 withholds from every origin you do not trust whatever an auth declares (httpx2's `DigestAuth` sends back the cookies a
@@ -263,9 +268,10 @@ it:
   401 reaches the caller and the next call mints a new token. Give `Raw` a factory to have it re-sent. The same goes for
   a 401 to a redirect that changed the method (a POST a 303, a 302 or a 301 made a GET), as for a
   [`SigningAuth`](#signingauth): the server answered the call's request, so it is not sent again. When the re-mint
-  itself fails, the rejected token is dropped too, so a call that starts later mints first rather than sending it
-  again: during a token endpoint's outage, each call then fails on the mint alone. A 401 the token did not deserve is
-  then not survived by the held token: the next call needs the token endpoint.
+  gives no token, because it fails or the call's deadline or a cancellation cuts it short, the rejected token is
+  dropped too, so a call that starts later mints first rather than sending it again: during a token endpoint's outage,
+  each call then fails on the mint alone. A 401 the token did not deserve is then not survived by the held token: the
+  next call needs the token endpoint.
 
 The exchange is the subclass's `mint(request)`: an async generator that yields the requests the exchange needs, so
 they travel through the owning client's own stack (its transport, rate budget, retries, error mapping and, in a test,

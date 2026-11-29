@@ -30,13 +30,14 @@ The request is still sent, unsigned: a provider may hand out a signed download U
 those names that the call set itself is removed too, since nothing on the request tells the two apart; a credential
 meant for another origin needs that origin in ``trusted_origins``.
 
-**An auth flow's own hops** (requests a :class:`~headgate.CachedTokenAuth` mint yields, and any other a flow yields
-without the call's extensions, its own token exchange, each marked with :data:`CHAIN_ORIGIN`) carry the credentials the
-mint needs to the token endpoint the code addressed, so that origin is trusted for the hop and for the redirects it is
-answered with on that origin. A redirect to any other origin is refused as
-:class:`~headgate.errors.ForbiddenDestinationError` before it is sent, rather than followed unsigned: a mint's
-credentials are not only what the guard knows to remove (a client secret in a header of the flow's own, or in the form
-body, which httpx2 sends again on a 307 or 308).
+**An auth flow's own hops** (requests a :class:`~headgate.CachedTokenAuth` mint yields, and any other request a flow
+yields that is not the call's, its own token exchange) are held to the origin each addresses, marked with
+:data:`PINNED_ORIGIN`: a redirect to any other origin is refused as :class:`~headgate.errors.ForbiddenDestinationError`
+before it is sent, rather than followed unsigned, since a hop's credentials are not only what the guard knows to remove
+(a client secret in a header of the flow's own, or in the form body, which httpx2 sends again on a 307 or 308). A
+mint's hops carry the credentials the mint needs to the token endpoint its code addressed, so that origin is trusted
+for them (:data:`CHAIN_ORIGIN`). A flow's own exchange is trusted as any request is, since its origin may be one a
+server named (a 401's ``Bearer realm``): the credentials are withheld unless it is ``base_url``'s or a trusted one.
 
 **A body an auth's hook rewrote** (marked with :data:`BODY_STAMPED`: a token an ``attach`` put in the form) goes to
 trusted origins only, for the same reason: a hop to any other origin that sends it, a 307 or 308 redirect or a call
@@ -78,12 +79,17 @@ if TYPE_CHECKING:
     from headgate._middleware import Middleware
     from headgate._options import HttpOptions
 
-__all__ = ["CHAIN_ORIGIN", "CredentialGuard", "check_declarations"]
+__all__ = ["CHAIN_ORIGIN", "PINNED_ORIGIN", "CredentialGuard", "check_declarations"]
 
 #: The request extension holding the origin (as :func:`~headgate._core.origin_text`) a hop chain may carry credentials
-#: to besides the trusted ones. It is set on each request an auth flow yields to acquire a credential (a mint's hop, the
-#: flow's own token exchange); httpx2 hands a request's extensions to the redirects that follow it.
+#: to besides the trusted ones: a ``CachedTokenAuth`` mint's hops, whose origin the mint's code chose. httpx2 hands a
+#: request's extensions to the redirects that follow it.
 CHAIN_ORIGIN: Final = "headgate.chain_origin"
+
+#: The request extension holding the origin (as :func:`~headgate._core.origin_text`) a hop chain may not leave: set on
+#: each request an auth flow yields to acquire a credential (a mint's hop, the flow's own token exchange), so a redirect
+#: off it is refused. It trusts nothing.
+PINNED_ORIGIN: Final = "headgate.pinned_origin"
 
 #: The request extension naming the hook (``Class.hook``) that rewrote a request's body, which may hold the credential
 #: (a key, a signature, a token in the form): the guard sends that body to a trusted origin only. httpx2 hands a
@@ -181,19 +187,25 @@ class CredentialGuard:
     async def __call__(self, request: httpx2.Request) -> None:
         """Remove the credentials from *request* unless it is addressed to a trusted origin.
 
-        The middleware's are removed unless the origin is ``base_url``'s or a trusted one; an auth flow's chain origin
-        is trusted for the auth's credentials only.
+        The middleware's are removed unless the origin is ``base_url``'s or a trusted one; a mint's chain origin is
+        trusted for the auth's credentials only.
 
-        :raises ForbiddenDestinationError: for an auth flow's hop redirected off its chain origin, and for a hop to an
-            origin it does not trust that carries a body the auth's hook rewrote.
+        :raises ForbiddenDestinationError: for an auth flow's hop redirected off the origin it is pinned to, and for a
+            hop to an origin it does not trust that carries a body the auth's hook rewrote.
         """
         origin = request.url.origin
-        chain = request.extensions.get(CHAIN_ORIGIN)
-        if isinstance(chain, str) and chain != origin_text(origin):
+        # A chain origin pins too, wherever it was set.
+        pinned = request.extensions.get(PINNED_ORIGIN, request.extensions.get(CHAIN_ORIGIN))
+        if isinstance(pinned, str) and pinned != origin_text(origin):
+            what = (
+                "a token mint's redirect"
+                if CHAIN_ORIGIN in request.extensions
+                else "the redirect of an auth flow's own request (a token exchange)"
+            )
             msg = (
-                f"refused to follow a token mint's redirect from {chain} to {origin_text(origin)}: a mint hop's "
-                f"credentials (its headers and body) go only to the origin its flow addressed. A flow that means to "
-                f"go there yields that request itself"
+                f"refused to follow {what} from {pinned} to {origin_text(origin)}: its headers and body, which may "
+                f"hold a client secret, go only to the origin its flow addressed. A flow that means to go there yields "
+                f"that request itself"
             )
             raise ForbiddenDestinationError(msg)
         if origin not in self._trusted:

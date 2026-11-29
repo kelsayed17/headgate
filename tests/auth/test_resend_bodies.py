@@ -189,6 +189,11 @@ async def test_concurrent_one_shot_uploads_rejected_together_each_reach_the_call
 _ORDER = Json({"qty": 1})
 
 
+#: What ``/orders/1`` answers in the redirect tests: a 401 challenging a digest, with a body of its own.
+_CHALLENGED = {"WWW-Authenticate": 'Digest realm="api", nonce="abc", qop="auth"'}
+_REJECTION = b'{"error": "expired"}'
+
+
 def _redirected(status: int, sent: list[tuple[str, str, str | None]]) -> httpx2.MockTransport:
     """Answer ``/orders`` with a *status* redirect to ``/orders/1``, which answers 401; record each send.
 
@@ -199,12 +204,27 @@ def _redirected(status: int, sent: list[tuple[str, str, str | None]]) -> httpx2.
         sent.append((request.method, request.url.path, request.headers.get("Authorization")))
         if request.url.path == "/orders":
             return httpx2.Response(status, headers={"Location": f"{_BASE}/orders/1"})
-        return httpx2.Response(httpx2.codes.UNAUTHORIZED)
+        return httpx2.Response(httpx2.codes.UNAUTHORIZED, headers=_CHALLENGED, content=_REJECTION)
 
     return httpx2.MockTransport(answer)
 
 
-@pytest.mark.parametrize("auth", [_Signer, lambda: premint(_Minting(), "stale")], ids=["signing", "cached-token"])
+class _Digest(Auth, httpx2.DigestAuth):
+    """The auth guide's digest auth: httpx2's own flow, which answers a 401's challenge by sending the call again."""
+
+    credential_headers: ClassVar = frozenset({"authorization"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"user:pass"
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [_Signer, lambda: premint(_Minting(), "stale"), lambda: _Digest("user", "pass")],
+    ids=["signing", "cached-token", "digest"],
+)
 @pytest.mark.parametrize(
     ("method", "status", "re_sent"),
     [
@@ -225,15 +245,17 @@ async def test_a_401_is_re_sent_only_to_a_redirect_that_kept_the_calls_method(
     """Re-send the call on a 401 its redirect got only when the redirect sent it on as it was, method and body.
 
     A 301, 302 or 303 that made a POST a GET left the server's answer to the POST behind it: the POST was re-sent after
-    the GET's 401, so an order the server had processed was placed twice.
+    the GET's 401, so an order the server had processed was placed twice; any auth's flow that answers a 401 by
+    sending the call again did it, the guide's digest auth among them. The 401 reaches the caller with its body.
     """
     sent: list[tuple[str, str, str | None]] = []
     options = {} if method == "GET" else {"body": _ORDER}
     async with _client(auth(), _redirected(status, sent)) as client:
-        with pytest.raises(AuthError):
+        with pytest.raises(AuthError) as raised:
             await getattr(client, method.lower())("orders", expect=nothing, **options)
 
     assert [path for _, path, _ in sent].count("/orders") == (2 if re_sent else 1)
+    assert _REJECTION.decode() in str(raised.value)
 
 
 async def test_a_token_auth_forgets_the_stale_token_a_401_it_cannot_re_send_rejected() -> None:

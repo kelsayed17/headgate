@@ -19,28 +19,37 @@ change the public API; such changes are listed under **Changed** and **Removed**
   none of a `CachedTokenAuth` mint hop's protections: a 307 from the token host to another origin, trusted or not,
   sent the exchange's form there again, the client secret in it; a `CassetteFilter` recorded the secret and the
   minted token; and it went out with no `timeout`, so under `deadline=None` nothing bounded it. Any request a flow
-  yields without the call's extensions is now its own exchange, sent as a mint's hop is: to the origin it names with
-  the credentials it carries, so that host needs no `trusted_origins`; a redirect to another origin refused as
-  `ForbiddenDestinationError` before it is sent; with the call's timeouts, cut to its deadline, and the call's
-  `User-Agent`, unless it sets its own; and kept out of cassettes. A network failure there is the exchange's,
-  `TransportError` naming the auth class and the exchange's URL, where it named the API call. A flow that means to
-  follow such a redirect yields the redirected request itself. One that builds a request in the call's place builds
-  it with `extensions=request.extensions`, as one changed in place keeps them, or it is taken for an exchange. An
-  exchange to a relative URL raises `ValueError` naming the flow, as a mint's hop does, where the guard raised
-  `URL must be absolute to have an origin`.
+  yields that is not the call's is now its own exchange: held to the origin it names, a redirect to another refused as
+  `ForbiddenDestinationError` before it is sent (`refused to follow the redirect of an auth flow's own request (a
+  token exchange)`); sent with the call's timeouts, cut to its deadline, and the call's `User-Agent`, unless it sets
+  its own; and recorded without its body, its answer's secret-named fields as `***`, so a replay needs no network.
+  Its credentials reach that origin only when it is `base_url`'s or in `trusted_origins`, as any request's do, since
+  a flow may take it from the server (a 401's `Bearer realm`): trust the token host to send it the credentials. A
+  network failure there is the exchange's, `TransportError` naming the auth class and the exchange's URL, where it
+  named the API call. A flow that means to follow such a redirect yields the redirected request itself. The call's
+  request is the one the flow is given, one built with its extensions (`extensions=request.extensions`), or one built
+  anew with its method and URL, which is now given the call's extensions where it lacks them, since the stack below
+  reads the call from them: it went out with no timeouts. An exchange to a relative URL raises `ValueError` naming the
+  flow, as a mint's hop does, where the guard raised `URL must be absolute to have an origin`.
 - A `CassetteFilter` set up through vcrpy's configuration alone (`vcr.VCR(**CASSETTES.vcr_config())`, or
   pytest-recording's `vcr_config` fixture), not also given to the client as `middleware=`, recorded a
   `CachedTokenAuth` mint's hops: the cassette held the mint's form, the client secret in it, and the token response.
   An SDK's tests usually cannot add middleware to the client the SDK builds, so the usual setup wrote a real secret
-  into a committed file. A client now marks each hop an auth flow sends for as long as it sends it, and the filter's
-  vcrpy hooks read that mark, so the configuration alone keeps every hop out of the cassette, and a filter built with
-  `replaying=True` fails a replay's unseeded mint with an `AssertionError` before vcrpy sends it on to the network.
-  Without `replaying=True`, a replay's unseeded mint now reaches the real token host, as it always did with the
-  filter as middleware, where through the configuration alone it was matched against the cassette that held it:
-  build the replay's filter with `replaying=True`, and seed the auth. As middleware, the filter works as it did.
+  into a committed file, and either set-up recorded a mint that yields only its `Minted` and calls a vendor SDK, the
+  key in the SDK's request. A client now marks what an auth flow sends for as long as it sends it, a mint as a whole,
+  and the filter's vcrpy hooks read that mark, so the configuration alone keeps a mint out of the cassette, whatever
+  sends it, and a filter built with `replaying=True` fails a replay's unseeded mint with an `AssertionError` before
+  vcrpy sends it on to the network. Without `replaying=True`, a replay's unseeded mint now reaches the real token
+  host, as it always did with the filter as middleware, where through the configuration alone it was matched against
+  the cassette that held it: build the replay's filter with `replaying=True`, and seed the auth. An auth's own token
+  exchange, which has nothing to seed, is recorded and replayed with no secret in it (see the entry above). As
+  middleware, the filter works as it did.
 
 ### Changed
 
+- `RecordedRequest`, the protocol of the vcrpy request `CassetteFilter.before_record_request` reads and rewrites, has a
+  `body` (`bytes | None`) beside its `uri`: the hook now empties an auth's own token exchange's body before vcrpy
+  records or matches it. A request object of your own that a test hands the hook carries a `body`, `None` for none.
 - A middleware that passed `call_next` a request without the call's extensions, one it built afresh without
   `request.extensions` (`call_next(httpx2.Request(request.method, url, headers=request.headers))`) or its own with
   `request.extensions` replaced or cleared, had it sent as one no call had made, since the layers below read the
@@ -74,20 +83,24 @@ change the public API; such changes are listed under **Changed** and **Removed**
   with `ClientTimeoutError` before its first attempt was sent. Such a response is now closed with the response the
   middleware returned, which may still read it (a resumed download's `Range` request), or as it arrives once that one
   is closed, giving back its connection and its slot.
-- A `SigningAuth` or a `CachedTokenAuth` re-sent the call's own request after a 401 to a redirect that had changed its
-  method: a POST answered 303 to a GET that answered 401 was sent again, so the server processed it twice (an order
-  placed twice) and the call then succeeded, with `retry=None` too, and under `IdempotencyKeys()` with one key on both
-  POSTs. A 401 to a hop a 301, 302 or 303 made a GET is now the call's result, raised as the `AuthError` it is, and
-  nothing is sent again; a `CachedTokenAuth` drops the rejected token, unless it is less than 60 seconds old, so the
-  next call mints, as after a one-shot upload's 401. A 401 after a redirect that keeps the method and the body (a 307,
-  a 308, any redirect of a GET) is re-sent as before.
+- An auth's flow re-sent the call's own request after a 401 to a redirect that had changed its method: a POST
+  answered 303 to a GET that answered 401 was sent again, so the server processed it twice (an order placed twice)
+  and the call then succeeded, with `retry=None` too, and under `IdempotencyKeys()` with one key on both POSTs. A
+  `SigningAuth`, a `CachedTokenAuth` and an auth of your own that answers a 401 by sending the call again (the auth
+  guide's `Digest`, httpx2's `DigestAuth`) all did. A 401 to a hop a 301, 302 or 303 made a GET is now the call's
+  result, raised as the `AuthError` it is, with its body, and the client sends nothing the flow yields after it; a
+  `CachedTokenAuth` drops the rejected token, unless it is less than 60 seconds old, so the next call mints, as after
+  a one-shot upload's 401. A 401 after a redirect that keeps the method and the body (a 307, a 308, any redirect of a
+  GET) is re-sent as before.
 - A `CachedTokenAuth` mint's hops went out with no `User-Agent` over the default transport, while the API call
   carried the client's (`shop-sync/1.4 headgate/...`), so a provider that refuses a request without one (GitHub's
   API) refused the mint. Every hop now carries the call's `User-Agent`, the client's, unless the mint set one itself.
 - A `CachedTokenAuth` whose re-mint after a 401 failed kept the token the 401 rejected, so during a token endpoint's
   outage every call sent that token again and spent a 401 on it before its own re-mint failed. The rejected token is
-  now dropped when its re-mint fails, so a call that starts later mints first. A 401 the token did not deserve is no
-  longer survived by sending it again once its re-mint failed: the next call needs the token endpoint.
+  now dropped whenever its re-mint gives no token: when it fails, and when the call's deadline, a cancellation or a
+  hop's network failure cuts it short, as a token host that hangs does. A call that starts later mints first. A 401
+  the token did not deserve is no longer survived by sending it again once its re-mint gave none: the next call needs
+  the token endpoint.
 - A POST or PATCH keyed by `CallPolicy(idempotency=IdempotencyKeys())` that outlasted its retries (a 503 to every
   send, say) raised an error that was `retryable`, though its key is made for each call: a call rescheduled as the
   errors guide shows was given another key, which the server could not match to the first, so it stored the write
