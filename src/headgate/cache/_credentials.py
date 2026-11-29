@@ -59,8 +59,14 @@ from typing import TYPE_CHECKING, Final, override
 
 import httpx2
 
-from headgate._auth import Stamped, refuse_undeclared, refuse_undeclared_names, stamped_names
-from headgate._core import EXPLICIT_HEADERS, CredentialCarrier, CredentialStamper, ExplicitHeaders
+from headgate._auth import CachedTokenAuth, Stamped, refuse_names, refuse_undeclared, stamped_names
+from headgate._core import (
+    EXPLICIT_HEADERS,
+    UNDECLARABLE,
+    CredentialCarrier,
+    CredentialStamper,
+    ExplicitHeaders,
+)
 from headgate._url import is_secret_param
 from headgate.cache._policy import Partition
 from headgate.security._addresses import deciders, forbidden_reason
@@ -117,7 +123,8 @@ class _CallerMarking(httpx2.Auth):
     call's names, and frames itself. The flow answers only for what it set while it held the request: what the send
     changed on one it sends again (a middleware's header, the guard's ``Host`` for another origin) is not its own. The
     headers the guard withholds from every untrusted origin, whatever an auth declares (:data:`ALWAYS_SECRET_HEADERS`),
-    need no declaration: httpx2's ``DigestAuth`` sends back the cookies a 401 sets. A mint's hop (marked with the
+    need no declaration: httpx2's ``DigestAuth`` sends back the cookies a 401 sets. The names are the ones the guard
+    read when the client was built. A ``CachedTokenAuth``'s mint hop (marked with the
     :data:`~headgate.security._credentials.CHAIN_ORIGIN`) is not held to them: the guard keeps whatever it carries (a
     client secret, in a header or the body) to the origin its flow addressed, and refuses a redirect off it.
     """
@@ -127,6 +134,8 @@ class _CallerMarking(httpx2.Auth):
         self._auth = auth
         self._headers = headers
         self._params = params
+        # Only a CachedTokenAuth's flow, which is final, marks its mint hops with a chain origin.
+        self._mints = isinstance(auth, CachedTokenAuth)
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
@@ -138,14 +147,19 @@ class _CallerMarking(httpx2.Auth):
         # Each request the flow sent, by identity, as the flow last held it: the call's before the flow ran, and each
         # as it came back from its send. Each is kept alive here, so no other request takes its id.
         held = {id(request): (request, stamped_names(request))}
+        # Every name the call's request carried, before a send changed it or after (a header the guard withheld).
+        carried = (set(request.headers.keys()), set(request.url.params))
         flow = self._auth.async_auth_flow(request)
         try:
             sent = await anext(flow)
             while True:
-                if CHAIN_ORIGIN not in sent.extensions:
-                    self._refuse_undeclared(hook, sent, held, request)
+                if not (self._mints and CHAIN_ORIGIN in sent.extensions):
+                    self._refuse_undeclared(hook, sent, held, carried)
                 response = yield sent
                 held[id(sent)] = (sent, stamped_names(sent))
+                if sent is request:
+                    carried[0].update(request.headers.keys())
+                    carried[1].update(request.url.params)
                 sent = await flow.asend(response)
         except StopAsyncIteration:
             return
@@ -157,17 +171,21 @@ class _CallerMarking(httpx2.Auth):
         hook: str,
         sent: httpx2.Request,
         held: dict[int, tuple[httpx2.Request, Stamped]],
-        call: httpx2.Request,
+        carried: tuple[set[str], set[str]],
     ) -> None:
         """Refuse a name *sent* carries that the auth does not declare and it did not when the flow last held it.
 
-        A request the flow did not hold before (one it built) frames itself, and may carry *call*'s names.
+        A request the flow did not hold before (one it built) frames itself, and may carry any name the call's request
+        *carried*: its header names and its query parameter names.
         """
         own = held.get(id(sent))
+        declared = (self._headers, self._params)
         if own is not None:
-            refuse_undeclared(self._auth, hook, sent, own[1], exempt=ALWAYS_SECRET_HEADERS)
-        else:
-            refuse_undeclared_names(self._auth, hook, sent, held[id(call)][1], exempt=ALWAYS_SECRET_HEADERS)
+            refuse_undeclared(self._auth, hook, sent, own[1], exempt=ALWAYS_SECRET_HEADERS, declared=declared)
+            return
+        headers = frozenset(sent.headers.keys()) - carried[0] - UNDECLARABLE - ALWAYS_SECRET_HEADERS - self._headers
+        params = frozenset(sent.url.params) - carried[1] - self._params
+        refuse_names(self._auth, hook, headers | params)
 
 
 def _flow_name(auth: Auth) -> str:

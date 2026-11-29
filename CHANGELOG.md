@@ -30,7 +30,17 @@ change the public API; such changes are listed under **Changed** and **Removed**
   writes one fails the call with `ValueError` naming it, without the value. A minted token no header can carry stayed
   cached and failed every call until it was due for refresh: the default `attach` refuses it, and an override's write
   of one is caught, so the call raises `ResponseParseError` as an unusable token, without it; the calls waiting on
-  that mint share the failure, and the next call mints afresh.
+  that mint share the failure, and the token is dropped, a held one (`seed()`) included, so the next call mints
+  afresh.
+
+### Changed
+
+- A plain `Auth` flow's request of its own (a token exchange) is held to the auth's declarations, as the call's
+  request is: a header or query parameter on it that the call's request did not carry, and that the auth does not
+  declare, raises `TypeError` before it is sent, where it went out and followed a redirect anywhere. Declare those
+  names and trust the token host (`SecurityOptions(trusted_origins=...)`), since the guard withholds declared names
+  from an origin it does not trust, or subclass `CachedTokenAuth`, whose mint hops go to the origin their mint
+  addresses, and no other.
 
 ### Fixed
 
@@ -38,8 +48,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `Last-Event-ID` is sent UTF-8 encoded, as the HTML standard sends it.
 - Over curl, a header value given as UTF-8 bytes (a call's `headers=` as an `httpx2.Headers`) raised
   `UnicodeDecodeError` before anything was sent: curl_cffi decoded the headers in the encoding it guessed from its own
-  defaults, ASCII. They go out as given, as an event stream's `Last-Event-ID` does; bytes that are not UTF-8 raise
-  `httpx2.LocalProtocolError` naming the header, since curl writes each header line as UTF-8.
+  defaults, ASCII. They go out as given, as an event stream's `Last-Event-ID` does. Bytes that are not UTF-8, and a
+  header name outside ASCII, fail the call before anything is sent, as a `TransportError` that is not retryable
+  ("the request could not be encoded"), since curl writes each header line as UTF-8.
 
 ## [0.13.2] - 2026-11-29
 

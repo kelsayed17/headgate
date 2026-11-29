@@ -209,3 +209,73 @@ async def test_an_event_streams_last_event_id_is_sent_as_utf_8() -> None:
     [sent] = fake.calls
     assert (event.data, sent.headers.get_list("Last-Event-ID")) == ("x", ["\u65e5\u672c-42"])
     assert (b"Last-Event-ID", "\u65e5\u672c-42".encode()) in sent.headers.raw
+
+
+class _AttachesUndeclared(CachedTokenAuth):
+    """A token auth whose ``attach`` sets a header it does not declare (a typo), counting its mints."""
+
+    credential_headers: ClassVar = frozenset({"x-token"})
+
+    def __init__(self) -> None:
+        """Start with no mints."""
+        self.mints = 0
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        self.mints += 1
+        await asyncio.sleep(0)
+        yield Minted("token", 3600.0)
+
+    @override
+    def attach(self, request: httpx2.Request, token: str) -> None:
+        request.headers["X-Undeclared"] = token
+
+
+async def test_an_attach_error_of_its_own_keeps_the_token_it_was_handed() -> None:
+    """Fail every call on the ``attach`` that sets an undeclared header, minting once, as it did before.
+
+    The fresh token's first ``attach`` runs under the mint lock, before it is cached; one that raised ``TypeError``
+    cached nothing and recorded no failure, so every call, and every call waiting on the mint, minted again.
+    """
+    auth = _AttachesUndeclared()
+    fake = FakeTransport().reply("GET", "/v1/x", 200)
+    built = Client(base_url=_BASE, auth=auth, http=HttpOptions(transport=fake))
+
+    results = await asyncio.gather(*(built.get("x", expect=nothing) for _ in range(5)), return_exceptions=True)
+    with pytest.raises(TypeError, match=r"^_AttachesUndeclared\.attach set x-undeclared"):
+        await built.get("x", expect=nothing)
+
+    assert [type(result) for result in results] == [TypeError] * 5
+    assert (auth.mints, fake.calls) == (1, ())
+
+
+class _MintsSendable(CachedTokenAuth):
+    """A token auth whose token endpoint answers with a token a header can carry, counting its mints."""
+
+    def __init__(self) -> None:
+        """Start with no mints."""
+        self.mints = 0
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        self.mints += 1
+        yield Minted("token", 3600.0)
+
+
+async def test_a_held_token_no_header_can_carry_is_dropped() -> None:
+    """Drop a seeded token the default ``attach`` refuses, so the next call mints afresh, as the error says.
+
+    A held token skipped the check made under the mint lock, and a refusal of it kept it held, so every call failed
+    with an error saying the token was dropped.
+    """
+    auth = _MintsSendable()
+    auth.seed(Minted(_UNSENDABLE, 3600.0))
+    fake = FakeTransport().reply("GET", "/v1/x", 200)
+    built = Client(base_url=_BASE, auth=auth, http=HttpOptions(transport=fake))
+
+    with pytest.raises(ResponseParseError, match=r"unusable token: .* was dropped, and the next call mints afresh"):
+        await built.get("x", expect=nothing)
+    await built.get("x", expect=nothing)
+
+    [sent] = fake.calls
+    assert (auth.mints, sent.headers["authorization"]) == (1, "Bearer token")

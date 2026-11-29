@@ -407,9 +407,10 @@ def _refuse_misframed(request: httpx2.Request, body: bytes) -> None:
 
 
 def _refuse_unsendable_headers(request: httpx2.Request) -> None:
-    """Refuse *request* when a header holds what curl cannot send as given: a line break or a NUL, or bytes not UTF-8.
+    """Refuse *request* when a header holds what curl cannot send as given, a line break or a NUL among them.
 
-    The options that set a header refuse one where it is given; a value set on the way (a minted token, a middleware's
+    That is also a value of bytes that are not UTF-8, or a name outside ASCII. The options that set a header refuse one
+    where it is given; a value set on the way (a minted token, a middleware's
     or a signer's stamp, an idempotency key) reaches here. curl_cffi writes each header line as UTF-8 text, so bytes
     that are not UTF-8 (Latin-1, say) would go out re-encoded, other bytes than the ones given. The value is not
     quoted, since it may be a credential.
@@ -419,6 +420,9 @@ def _refuse_unsendable_headers(request: httpx2.Request) -> None:
     for name, value in request.headers.raw:
         if _UNSENDABLE.search(name) or _UNSENDABLE.search(value):
             msg = f"the header {name.decode('latin-1')!r} holds a line break or a NUL, which no request can send"
+            raise httpx2.LocalProtocolError(msg, request=request)
+        if not name.isascii():
+            msg = f"the header name {name.decode('latin-1')!r} holds a byte outside ASCII, which no header name holds"
             raise httpx2.LocalProtocolError(msg, request=request)
         if not value.isascii():
             try:

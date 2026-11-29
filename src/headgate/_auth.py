@@ -476,16 +476,31 @@ def stamped_names(request: httpx2.Request) -> Stamped:
     return frozenset(request.headers.keys()), request.url.query, framing, request.stream
 
 
+#: What an auth declares, as the guard reads it: its header names (lower case) and its query parameter names.
+type Declared = tuple[frozenset[str], frozenset[str]]
+
+
+def declared_by(auth: Auth) -> Declared:
+    """Return what *auth* declares now (see :data:`Declared`)."""
+    return frozenset(name.lower() for name in auth.credential_headers), auth.credential_params
+
+
 def refuse_undeclared(
-    auth: Auth, hook: str, request: httpx2.Request, before: Stamped, *, exempt: frozenset[str] = frozenset()
+    auth: Auth,
+    hook: str,
+    request: httpx2.Request,
+    before: Stamped,
+    *,
+    exempt: frozenset[str] = frozenset(),
+    declared: Declared | None = None,
 ) -> None:
     """Raise ``TypeError`` when *hook* set a header or query parameter on *request* that *auth* does not declare.
 
     *before* is :func:`stamped_names` of the request before the hook ran. The guard withholds only what is declared,
     so an undeclared name would follow the request to any origin; it is refused before anything is sent. Header names
-    are compared case-insensitively, and the headers in *exempt* (lower case) need no declaration. The query is parsed
-    only when the hook changed it, since this runs on every attempt. A body the hook rewrote is judged by
-    :func:`settled`.
+    are compared case-insensitively, and the headers in *exempt* (lower case) need no declaration. *declared* is what
+    the guard read when the client was built, or what *auth* declares now. The query is parsed only when the hook
+    changed it, since this runs on every attempt. A body the hook rewrote is judged by :func:`settled`.
     """
     _, _, framing, _ = before
     now = tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)
@@ -506,25 +521,18 @@ def refuse_undeclared(
             "credential to another name on the same address)"
         )
         raise TypeError(msg)
-    refuse_undeclared_names(auth, hook, request, before, exempt=exempt)
-
-
-def refuse_undeclared_names(
-    auth: Auth, hook: str, request: httpx2.Request, before: Stamped, *, exempt: frozenset[str] = frozenset()
-) -> None:
-    """Raise ``TypeError`` when *request* carries a header or query parameter *before* did not, undeclared by *auth*.
-
-    The names :func:`refuse_undeclared` judges, alone: for a request a flow built, which frames itself, against the
-    call's (*before*), whose names it may carry. The headers in *exempt* (lower case) need no declaration.
-    """
     headers, query, _, _ = before
-    # A header that is never a credential is one a hook may set without declaring it; one that frames the request is
-    # judged by refuse_undeclared.
-    added = frozenset(request.headers.keys()) - headers - UNDECLARABLE - exempt
-    undeclared = set(added - {name.lower() for name in auth.credential_headers}) if added else set[str]()
+    declared_headers, declared_params = declared or declared_by(auth)
+    # A header that is never a credential is one a hook may set without declaring it; one that frames the request was
+    # judged above.
+    added = frozenset(request.headers.keys()) - headers - UNDECLARABLE - exempt - declared_headers
     if request.url.query != query:
-        params = frozenset(request.url.params) - frozenset(httpx2.QueryParams(query))
-        undeclared |= params - auth.credential_params
+        added |= frozenset(request.url.params) - frozenset(httpx2.QueryParams(query)) - declared_params
+    refuse_names(auth, hook, added)
+
+
+def refuse_names(auth: Auth, hook: str, undeclared: frozenset[str]) -> None:
+    """Raise ``TypeError`` naming the *undeclared* headers and query parameters *hook* set, if there are any."""
     if undeclared:
         msg = (
             f"{type(auth).__name__}.{hook} set {', '.join(sorted(undeclared))}, which it does not declare, so the "
@@ -1553,22 +1561,15 @@ class CachedTokenAuth[TokenT = str](Auth):
                             raise RuntimeError(msg) from None
                         finally:
                             await mint.aclose()
-                        # Attached under the lock, before it is cached: a token attach cannot send fails the calls
-                        # waiting on this mint as a failed mint does, rather than each minting again in turn.
-                        sent = await _attached(self, request, step.token, call)
                     except ClientError as exc:
                         token = self._after_failed_mint(flight, exc, rejected)
                     else:
-                        flight.failed = None
-                        token = step.token
-                        self._cache(token, step.lifetime, minted_at=self.__state.clock())
+                        token, sent = await self._first_attach(flight, request, step, call, rejected)
                     finally:
                         flight.minting = False
             _mark_minting(context, minting=False)
             if sent is None:
-                # A held token attached to an earlier request when it was minted, so one refused here is refused for
-                # this request alone, and stays held.
-                sent = await _attached(self, request, token, call)
+                sent = await self._attach_held(request, token, call)
             response = yield sent
             # ``rejected`` is set only after the first 401, so this re-sends at most once. A 401 to a request the token
             # never reached (the credential guard withheld it from an untrusted origin, or httpx2 from a cross-origin
@@ -1576,6 +1577,49 @@ class CachedTokenAuth[TokenT = str](Auth):
             if not await self._re_sends(response, sent, token, rejected, context):
                 return
             rejected = token
+
+    async def _first_attach(
+        self,
+        flight: _Flight,
+        request: httpx2.Request,
+        minted: Minted[TokenT],
+        call: tuple[httpx2.SyncByteStream | httpx2.AsyncByteStream, httpx2.Headers, httpx2.URL],
+        rejected: TokenT | None,
+    ) -> tuple[TokenT, httpx2.Request | None]:
+        """Attach the *minted* token under the mint lock, caching it unless ``attach`` cannot send it.
+
+        Return the token the call goes on with, and the request it goes on as: ``None`` for the held token a failed
+        mint falls back to, which is attached outside the lock. A token ``attach`` cannot send (``ResponseParseError``)
+        fails the calls waiting on this mint as a failed mint does, rather than each minting again in turn, and is not
+        cached. Any other error is ``attach``'s own (a header it does not declare): the token is cached all the same,
+        so every later call meets that error without minting.
+        """
+        unusable = False
+        try:
+            return minted.token, await _attached(self, request, minted.token, call)
+        except ClientError as exc:
+            unusable = True
+            return self._after_failed_mint(flight, exc, rejected), None
+        finally:
+            if not unusable:
+                flight.failed = None
+                self._cache(minted.token, minted.lifetime, minted_at=self.__state.clock())
+
+    async def _attach_held(
+        self,
+        request: httpx2.Request,
+        token: TokenT,
+        call: tuple[httpx2.SyncByteStream | httpx2.AsyncByteStream, httpx2.Headers, httpx2.URL],
+    ) -> httpx2.Request:
+        """Return *request* with the held *token* attached (:func:`_attached`), dropping a token ``attach`` cannot send.
+
+        A seeded token was never attached under the mint lock, and an override may refuse a token for one request.
+        """
+        try:
+            return await _attached(self, request, token, call)
+        except ResponseParseError:
+            self._forget(token)
+            raise
 
     def _held_or_shared(self, flight: _Flight, rejected: TokenT | None, behind: int) -> TokenT | None:
         """Return the cached token a call uses, or what the failed mint it waited behind leaves it; ``None`` to mint."""

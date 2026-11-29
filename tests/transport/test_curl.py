@@ -983,3 +983,15 @@ async def test_curl_refuses_a_header_value_it_cannot_send_as_given() -> None:
             await transport.handle_async_request(request)
     finally:
         await transport.aclose()
+
+
+async def test_curl_refuses_a_header_name_outside_ascii() -> None:
+    """Refuse a header name holding a byte outside ASCII, which no header name holds, before curl_cffi decodes it."""
+    transport = AsyncCurlTransport(impersonate="chrome")
+    named = httpx2.Headers([("X-Näme".encode(), b"1")])
+    request = httpx2.Request("GET", "https://api.example.test/", headers=named)
+    try:
+        with pytest.raises(httpx2.LocalProtocolError, match=r"^the header name 'X-N.*' holds a byte outside ASCII"):
+            await transport.handle_async_request(request)
+    finally:
+        await transport.aclose()

@@ -20,6 +20,7 @@ import httpx2
 import pytest
 
 from headgate import Auth, Client, HttpOptions, nothing
+from headgate.security._credentials import CHAIN_ORIGIN
 from headgate.testing import FakeTransport
 
 if TYPE_CHECKING:
@@ -257,3 +258,124 @@ async def test_a_refused_flow_is_named_as_it_was_written() -> None:
 
     with pytest.raises(TypeError, match=r"^_SyncFlow\.auth_flow set x-api-key, which it does not declare"):
         await built.get("x", expect=nothing)
+
+
+class _RebuildsFromSaved(Auth):
+    """An auth that answers a 401 with a request rebuilt from the headers the call's request had before it was sent."""
+
+    credential_headers: ClassVar = frozenset({"authorization"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"saved"
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        saved = request.headers.copy()
+        response = yield request
+        if response.status_code == httpx2.codes.UNAUTHORIZED:
+            saved["Authorization"] = "Digest answer"
+            yield httpx2.Request(request.method, request.url, headers=saved, extensions=request.extensions)
+
+
+async def test_a_request_a_flow_builds_may_carry_any_name_the_calls_request_carried() -> None:
+    """Send a rebuild carrying a client-wide header the guard took off the call's request for the other origin.
+
+    The rebuild was measured against the call's request as the send left it, without the header the guard withheld,
+    so the flow was refused for setting it, though the guard withholds it again.
+    """
+    fake = FakeTransport().reply("GET", "https://other.example.test/x", 401, 200)
+    http = HttpOptions(transport=fake, headers={"X-Tenant": "acme"})
+    built = Client(base_url=_BASE, auth=_RebuildsFromSaved(), http=http)
+
+    await built.get("https://other.example.test/x", expect=nothing)
+
+    assert [call.headers.get("x-tenant") for call in fake.calls] == [None, None]
+
+
+class _DeclaresLate(Auth):
+    """An auth whose declared headers, a property, gain ``x-late`` after the client is built, and whose flow sets it."""
+
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Declare ``x-key`` alone, for now."""
+        self.declared = frozenset({"x-key"})
+
+    @property
+    @override
+    def credential_headers(self) -> frozenset[str]:
+        return self.declared
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"late"
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["X-Late"] = "secret"
+        yield request
+
+
+async def test_a_flow_is_held_to_the_declarations_the_client_was_built_with() -> None:
+    """Refuse a name the auth came to declare after the client was built, which the guard does not withhold.
+
+    The check read the declarations live, while the guard read them once, so the name passed and followed a redirect.
+    """
+    auth = _DeclaresLate()
+    fake = FakeTransport().reply("GET", "/v1/x", 200)
+    built = Client(base_url=_BASE, auth=auth, http=HttpOptions(transport=fake))
+    auth.declared = frozenset({"x-key", "x-late"})
+
+    with pytest.raises(TypeError, match=r"^_DeclaresLate\.async_auth_flow set x-late, which it does not declare"):
+        await built.get("x", expect=nothing)
+    assert fake.calls == ()
+
+
+def _marked_as_a_mint_hop(request: httpx2.Request) -> httpx2.Request:
+    """Return a request in *request*'s place with an undeclared header, marked as a mint hop for another origin."""
+    marked = {CHAIN_ORIGIN: "https://elsewhere.example.test"}
+    return httpx2.Request(request.method, request.url, headers={"X-Api-Key": "secret"}, extensions=marked)
+
+
+async def test_a_flows_request_marked_as_a_mint_hop_is_still_held_to_its_declarations() -> None:
+    """Hold a plain flow's request to its declarations, though it carries the mark a mint hop is exempt by.
+
+    Only a ``CachedTokenAuth``'s mint hops are exempt: the guard keeps them to the origin their mint addressed. A flow
+    that marked a request of its own skipped the check, and the guard then trusted the origin it named.
+    """
+    fake = FakeTransport().reply("GET", "/v1/x", 200)
+    built = Client(base_url=_BASE, auth=_SendsAnother(_marked_as_a_mint_hop), http=HttpOptions(transport=fake))
+
+    with pytest.raises(TypeError, match=r"^_SendsAnother\.async_auth_flow set x-api-key, which it does not declare"):
+        await built.get("x", expect=nothing)
+    assert fake.calls == ()
+
+
+class _RebuildsFromSent(Auth):
+    """An auth that answers a 401 with a request rebuilt from the headers the call's request came back with."""
+
+    credential_headers: ClassVar = frozenset({"authorization"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"sent"
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        response = yield request
+        if response.status_code == httpx2.codes.UNAUTHORIZED:
+            headers = {**request.headers, "Authorization": "Digest answer"}
+            yield httpx2.Request(request.method, request.url, headers=headers, extensions=request.extensions)
+
+
+async def test_a_request_a_flow_builds_may_carry_a_name_the_send_added_to_the_calls_request() -> None:
+    """Send a rebuild that copies a middleware's header, which the send left on the call's request."""
+    fake = FakeTransport().reply("GET", "/v1/x", 401, 200)
+    built = Client(base_url=_BASE, auth=_RebuildsFromSent(), http=HttpOptions(transport=fake), middleware=[_Traces()])
+
+    await built.get("x", expect=nothing)
+
+    assert [call.headers.get("authorization") for call in fake.calls] == [None, "Digest answer"]
