@@ -40,7 +40,8 @@ statuses=frozenset({200}))`:
 - **`methods` names `GET` and `HEAD` only.** An entry is keyed by its URL, so two POSTs with different bodies would
   share one; any other method raises `ValueError`. A POST is never cached, and neither is any request with a body:
   `get()`, `head()` and a GET or HEAD `stream()` take no `body=`, and a call given one goes straight to the network,
-  never looked up or stored.
+  never looked up or stored. The GET a redirect turns such a call into (a 303's, say) carries no body, so it is cached
+  as any GET is.
 - **`statuses` names 2xx statuses other than 206 only.** hishel stores no other response, and a 206 holds part of a
   body; any other status raises `ValueError`, rather than being accepted and never stored.
 - **A request the three do not name is sent straight past hishel**: never looked up, never stored. A cache shows

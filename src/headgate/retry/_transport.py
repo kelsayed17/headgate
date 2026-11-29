@@ -10,11 +10,15 @@ For each request :class:`RetryTransport` runs a sequence of attempts under the c
    to the time left before the call's deadline. With a :class:`~headgate.retry.Hedge`, an idempotent request that has
    not answered after ``hedge.after`` seconds is sent again beside the first, and the first answer wins.
 2. **Classify** the result (:mod:`headgate.retry._classify`): an answer is returned; a failure is retryable or not.
-   The verdict is put on the context (``RETRY_OUTCOME``) for the error the client raises.
+   The verdict is put on the context (``RETRY_OUTCOME``) for the error the client raises, with the call's own: the
+   call judged by its method, a key the caller gave it, and whether any of its attempts may have been processed. So the
+   GET a 303 made of a POST is re-sent as a GET, and a POST the policy keyed under its own key, while the error either
+   raises judges the POST as a later call of it would send it.
 3. **Stop** with the last failure (re-raise the exception, or return the response for the client to raise) when it is
-   not retryable, the attempts are spent, the body cannot be sent again (``REPLAYABLE_BODY``), the ``Retry-After``
-   is past ``max_retry_after``, the wait would leave less than ``min_attempt_time`` before the deadline, the origin's
-   breaker is refusing (``BREAKER_GATE``), or the retry budget is spent. Each stop that is not plain exhaustion adds a
+   not retryable, the attempts are spent, this request's body cannot be sent again (``REPLAYABLE_BODY``, unless it is
+   in memory, as the empty body of a redirect's GET is), the ``Retry-After`` is past ``max_retry_after``, the wait
+   would leave less than ``min_attempt_time`` before the deadline, the origin's breaker is refusing
+   (``BREAKER_GATE``), or the retry budget is spent. Each stop that is not plain exhaustion adds a
    note: ``"the request body is a one-shot stream, so it is not sent again"``, ``"Retry-After 60.0s exceeds
    max_retry_after 30.0s"``, ``"deadline exhausted"``, ``"circuit opened"`` or ``"retry budget exhausted"``.
 4. **Wait**: a ``Retry-After`` exactly, as classification read it, else the backoff for the retry's number (hedges
@@ -68,7 +72,9 @@ from headgate.retry._policy import (
     RetryOutcome,
     RetryShare,
     is_keyed,
+    keyed_by_caller,
     ledger_of,
+    repeatable,
     wait_after,
 )
 
@@ -210,7 +216,14 @@ class _Sequence:
         self._timeout = request.extensions.get("timeout")
         self._method = request.method.upper()
         self._keyed = is_keyed(context, request)
-        self._replayable = context.get(REPLAYABLE_BODY) is not False
+        # Judged by this request's own body: the GET a 303 makes of a one-shot upload carries an empty one in memory.
+        self._replayable = context.get(REPLAYABLE_BODY) is not False or isinstance(request.stream, httpx2.ByteStream)
+        # The call as its error judges it: its own method, a key only the caller gave it, and what it may have done.
+        self._call_method = context.info.method.upper()
+        self._call_keyed = keyed_by_caller(context, request)
+        self._repeatable = repeatable(context, request, policy)
+        # A later hop (a redirect's, an auth flow's re-send) follows an answer to the call's own request.
+        self._processed = context.sent
         self._retry_budget = budget
         self._sent = 0
         self._retries = 0
@@ -228,17 +241,38 @@ class _Sequence:
         """Return what classification needs to know about this request and one attempt's *progress*."""
         return Attempted(method=self._method, keyed=self._keyed, progress=progress)
 
-    def _judge(self) -> Callable[[httpx2.Response | Exception], RetryOutcome]:
-        """Return this policy's verdict on another result of the call, as the current attempt produced it.
+    def _as_call(self, progress: SendProgress) -> Attempted:
+        """Return the call's own request as its error judges it, with one attempt's *progress*."""
+        return Attempted(method=self._call_method, keyed=self._call_keyed, progress=progress)
+
+    def _outcome(self, attempt: _Attempt) -> RetryOutcome:
+        """Return what the client reads of *attempt*, the call's latest: the call's verdict on it, and a judge of more.
+
+        The call stays retryable only while it is :func:`~headgate.retry._policy.repeatable` or none of its attempts
+        may have been processed: one the policy's own key had re-sent, or the call's own request a redirect answered,
+        may have been, and a later call of a POST would repeat it under another key.
+        """
+        progress, verdict = self._context.progress, attempt.verdict
+        own = classify(attempt.result, self._as_call(progress), self._policy, now=self._wall_clock()).retryable
+        self._processed = self._processed or not own
+        retryable = own and (self._repeatable or not self._processed)
+        judge = self._judge(progress)
+        return RetryOutcome(retryable, verdict.retry_after, judge, failure=verdict.failure, resends=verdict.retryable)
+
+    def _judge(self, progress: SendProgress) -> Callable[[httpx2.Response | Exception], RetryOutcome]:
+        """Return the verdicts :meth:`_outcome` gives, on another result of the attempt with *progress*.
 
         The judge holds the attempt's progress, not the context: it rides on the context (``RETRY_OUTCOME``), and one
         holding the context back would leave every call's objects in a reference cycle, for the garbage collector.
         """
-        attempted, policy, wall_clock = self._attempted(self._context.progress), self._policy, self._wall_clock
+        attempted, as_call = self._attempted(progress), self._as_call(progress)
+        policy, wall_clock, safe = self._policy, self._wall_clock, self._repeatable or not self._processed
 
         def judge(result: httpx2.Response | Exception) -> RetryOutcome:
-            verdict = classify(result, attempted, policy, now=wall_clock())
-            return RetryOutcome(verdict.retryable, verdict.retry_after, failure=verdict.failure)
+            now = wall_clock()
+            verdict = classify(result, attempted, policy, now=now)
+            retryable = safe and classify(result, as_call, policy, now=now).retryable
+            return RetryOutcome(retryable, verdict.retry_after, failure=verdict.failure, resends=verdict.retryable)
 
         return judge
 
@@ -431,10 +465,7 @@ class _Sequence:
             attempt = await self._round()
             while True:
                 verdict = attempt.verdict
-                self._context.put(
-                    RETRY_OUTCOME,
-                    RetryOutcome(verdict.retryable, verdict.retry_after, self._judge(), failure=verdict.failure),
-                )
+                self._context.put(RETRY_OUTCOME, self._outcome(attempt))
                 decision = self._decide(attempt)
                 if decision.delay is None:
                     if decision.note is not None:

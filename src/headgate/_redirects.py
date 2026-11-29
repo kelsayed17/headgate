@@ -78,14 +78,15 @@ async def refuse_unreplayable_redirect(response: httpx2.Response) -> None:
     inside httpx2 with ``StreamConsumed``. The ``Location`` is removed instead, as
     :func:`~headgate.security.refuse_https_downgrade` does: the 3xx reaches the call as its final answer, raised through
     the status ladder unless the call declares it, with a note saying why. A body given as a factory is built afresh for
-    the next hop, so its redirects are followed.
+    the next hop, so its redirects are followed. Each hop is judged by its own body: the GET a 303 made of the call
+    carries an empty one in memory, so a 307 answering it is followed.
     """
     if not response.has_redirect_location:
         return
     context = CallContext.find(response.request)
     if context is None or not context.follow_redirects or context.get(REPLAYABLE_BODY) is not False:
         return
-    if not _resends_body(response):
+    if isinstance(response.request.stream, httpx2.ByteStream) or not _resends_body(response):
         return
     del response.headers["Location"]
     context.add_note(

@@ -55,6 +55,16 @@ change the public API; such changes are listed under **Changed** and **Removed**
   and no breaker saw it. It now raises `RuntimeError` naming the middleware, before anything is sent. Await every
   `call_next` before the middleware returns; a request such a task needs is a call of its own, through the client
   (`await client.get(url, expect=...)`).
+- The `ClientTimeoutError` a call's deadline raised was judged by the retry policy's verdict on the last attempt it
+  had judged, and was not `retryable` when it had judged none: a GET the deadline cut off on its first attempt, or in
+  its body read, was not retryable, though one cut off after a 503 was; a POST whose one attempt the deadline cut off
+  before it wrote a byte was not, though nothing of it had reached the server; and a POST whose first attempt never
+  connected stayed retryable after its retry wrote the whole body and the deadline cut it off, so rescheduling it could
+  repeat the write. A deadline is now judged as a timeout of the call as it stands, wherever it cut: `retryable` when
+  nothing of the call can have reached the server (a `max_in_flight` wait, a token mint, a connection that wrote no
+  byte), whatever its method, and otherwise when its method is idempotent or it carries an idempotency key you gave
+  it. A GET's deadline is now retryable on any attempt: code that reschedules on `retryable` and must not reschedule a
+  call that ran out of time checks `isinstance(exc, ClientTimeoutError)` first.
 
 ### Fixed
 
@@ -77,6 +87,30 @@ change the public API; such changes are listed under **Changed** and **Removed**
   outage every call sent that token again and spent a 401 on it before its own re-mint failed. The rejected token is
   now dropped when its re-mint fails, so a call that starts later mints first. A 401 the token did not deserve is no
   longer survived by sending it again once its re-mint failed: the next call needs the token endpoint.
+- A POST or PATCH keyed by `CallPolicy(idempotency=IdempotencyKeys())` that outlasted its retries (a 503 to every
+  send, say) raised an error that was `retryable`, though its key is made for each call: a call rescheduled as the
+  errors guide shows was given another key, which the server could not match to the first, so it stored the write
+  twice. The error now counts a key only when you gave it, with `idempotency_key=` or the policy's header in
+  `headers=`, and is retryable only when the call's method is idempotent, it carries such a key, or none of its sends
+  may have been processed (none wrote a byte, or each was answered 425 or refused as an HTTP/2 stream); once one may
+  have been, it stays not retryable whatever a later send proves. The key `IdempotencyKeys()` makes still makes the
+  call's own retries safe. To reschedule a keyed write, give the call a key of your own and pass the same key again:
+  `idempotency_key=key`.
+- A call a redirect answered was judged by the redirect's last hop, not as the call: a POST answered 303 whose GET then
+  answered 503 past its retries, or dropped its connection, raised an error that was `retryable`, while the POST's own
+  503 is not; and a POST whose GET the rate budget could not send before the deadline (its turn came too late, or a
+  server pause ran past it) raised a `ClientTimeoutError` saying `never sent`, or a `RateLimitError`, either
+  `retryable` though the POST had been sent. Such an error is now judged as the call: once the call's own request was
+  sent and answered, a later failure is retryable only when its method is idempotent or it carries a key you gave it,
+  and the budget's `ClientTimeoutError` names the attempt it did not send: `POST orders: the rate budget's turn in 60s
+  comes after the call's deadline, before attempt 2 was sent`. The GET is still re-sent as any GET is. An auth flow's
+  re-send after a 401 follows an answer too, and is judged the same way.
+- A one-shot request body's limits followed the call past a redirect that turned it into a GET, which carries no body:
+  for a POST of `Raw(chunks())` answered 303, a 503 to the GET was not re-sent (`the request body is a one-shot stream,
+  so it is not sent again`), a 307 answering the GET was not followed (`did not follow the 307 redirect: it asks for
+  the request body again`), and the GET was kept out of the cache, as the GET a 303 made of any call with a body was.
+  Each hop is now judged by its own body: the GET carries none, so it is re-sent, redirected and cached as any GET is.
+  A 307 or 308 answering the POST itself is still not followed.
 
 ## [0.14.0] - 2026-11-29
 

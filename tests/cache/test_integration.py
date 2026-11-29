@@ -20,13 +20,16 @@ import httpx2
 import pytest
 import time_machine
 
-from headgate import CallOptions, HttpCache, Rate, RequestOptions
+from headgate import CallOptions, HttpCache, Json, Rate, Raw, RequestOptions
 from headgate._client import Client
 from headgate.cache._transport import served_from_cache
+from headgate.testing import FakeTransport, Respond
 from tests.cache._helpers import CloseCountingStorage, series_rules, stamped_ttl, stub_client
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+
     from hishel import AsyncSqliteStorage
 
 _CLIENT_TTL = 3600.0
@@ -86,6 +89,30 @@ async def test_cache_hit_second_call_no_network(storage: AsyncSqliteStorage) -> 
     r2 = await client.get("/series?id=A", expect=RESPONSE)
     assert base.count == 1
     assert served_from_cache(r2)
+
+
+async def _one_shot() -> AsyncIterator[bytes]:
+    """Yield an upload once, as a one-shot stream does."""
+    yield b'{"name": "GDP"}'
+
+
+@pytest.mark.parametrize(
+    "body",
+    [pytest.param(lambda: Json({"name": "GDP"}), id="json"), pytest.param(lambda: Raw(_one_shot()), id="one-shot")],
+)
+async def test_the_get_a_303_makes_of_a_call_with_a_body_is_cached(
+    body: Callable[[], Json | Raw], storage: AsyncSqliteStorage
+) -> None:
+    """Store the GET a 303 turns a POST into, as any GET is stored: it carries none of the POST's body."""
+    moved = httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": "/series/1"})
+    fake = FakeTransport().reply("POST", "/series", moved).reply("GET", "/series/1", Respond(json={"id": 1}))
+    client = stub_client(transport=fake, cache=HttpCache(**series_rules(), storage=storage, ttl=None))
+
+    await client.post("/series", expect=RESPONSE, body=body())
+    later = await client.get("/series/1", expect=RESPONSE)
+
+    assert served_from_cache(later)
+    assert [request.method for request in fake.calls] == ["POST", "GET"]
 
 
 async def test_cache_miss_distinct_url_refetches(storage: AsyncSqliteStorage) -> None:

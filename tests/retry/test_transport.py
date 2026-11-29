@@ -49,7 +49,7 @@ from headgate.timing import Timing
 from tests.support.timing import built_on
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
 
     from headgate._core import Event
     from headgate.testing import Step
@@ -296,8 +296,29 @@ async def test_an_exception_outside_the_network_errors_propagates_at_once() -> N
     assert _attempt_notes(context) == []
 
 
+async def _upload() -> AsyncIterator[bytes]:
+    """Yield a body once, as a one-shot stream does."""
+    yield b'{"qty": 1}'
+
+
 async def test_a_body_that_cannot_be_replayed_is_sent_once() -> None:
     """Send once when a layer marked the call's body as not replayable, however safe a retry would otherwise be."""
+    clock = TestClock()
+    retry, network = _transport([Respond(503), Respond(200)], clock)
+    request, context = _request(clock=clock)
+    request.stream = httpx2.Request("GET", "https://api.test/orders", content=_upload()).stream
+    replayable = False
+    context.put(REPLAYABLE_BODY, replayable)
+
+    response = await retry.handle_async_request(request)
+
+    assert response.status_code == httpx2.codes.SERVICE_UNAVAILABLE
+    assert len(network.calls) == 1
+    await response.aclose()
+
+
+async def test_a_hop_whose_body_is_in_memory_is_re_sent_though_the_calls_is_not_replayable() -> None:
+    """Judge a request by its own body: one in memory, as the GET a 303 makes of a one-shot upload, is sent again."""
     clock = TestClock()
     retry, network = _transport([Respond(503), Respond(200)], clock)
     request, context = _request(clock=clock)
@@ -306,8 +327,8 @@ async def test_a_body_that_cannot_be_replayed_is_sent_once() -> None:
 
     response = await retry.handle_async_request(request)
 
-    assert response.status_code == httpx2.codes.SERVICE_UNAVAILABLE
-    assert len(network.calls) == 1
+    assert response.status_code == httpx2.codes.OK
+    assert len(network.calls) == _TWO_SENDS
     await response.aclose()
 
 
@@ -367,7 +388,7 @@ async def test_a_retry_after_past_the_ceiling_stops_at_once() -> None:
     assert len(network.calls) == 1
     assert clock.sleeps == []
     assert "Retry-After 100.0s exceeds max_retry_after 30.0s" in context.notes
-    assert context.get(RETRY_OUTCOME) == RetryOutcome(retryable=True, retry_after=100.0)
+    assert context.get(RETRY_OUTCOME) == RetryOutcome(retryable=True, retry_after=100.0, resends=True)
     assert network.calls[0].response_closed is False, "the returned response is left for the caller to read"
     await response.aclose()
 

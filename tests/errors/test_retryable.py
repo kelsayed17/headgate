@@ -4,10 +4,10 @@
 """``retryable`` has one meaning: sending the call again later could succeed, and is safe as the call stands.
 
 The retry policy's verdict decides it for a status or a network failure: the outcome is one the policy re-sends after,
-and the method is idempotent, the call is keyed, or nothing of it was sent. Each refusal headgate makes itself before
-the request leaves says ``True`` with its ``retry_after``; an error sending again cannot cure says ``False``. The two
-rate-budget refusals are pinned beside the budget's own tests (``tests/ratelimit/test_client_feedback.py`` and
-``tests/integration/test_deadline.py``).
+and the call's method is idempotent, it carries a key the caller gave it, or none of its attempts may have been
+processed. Each refusal headgate makes itself before the request leaves says ``True`` with its ``retry_after``; an error
+sending again cannot cure says ``False``. The two rate-budget refusals are pinned beside the budget's own tests
+(``tests/ratelimit/test_client_feedback.py`` and ``tests/integration/test_deadline.py``).
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from headgate import (
     Client,
     ClientError,
     HttpOptions,
+    IdempotencyKeys,
     Json,
     RateLimitError,
     RetryPolicy,
@@ -43,9 +44,13 @@ from headgate.errors import (
 )
 from headgate.pagination import Offset
 from headgate.retry import Backoff
+from headgate.testing import ConnectFail, FakeTransport, FaultyTransport, Respond
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+    from headgate import RequestOptions
+    from headgate.testing import Reply, Step
 
 _BASE = "https://api.example.test"
 #: Retries that never wait, so a surviving status is reached at once.
@@ -221,3 +226,151 @@ async def test_the_docs_recipe_reports_a_problem_detail_and_raises_it() -> None:
         await _resilient(lambda: client.get("orders", expect=as_bytes), rescheduled, reported)
 
     assert (rescheduled, reported) == ([], ["out of credit"])
+
+
+# The call's own verdict: a key counts when the caller gave it, and a redirect's hop is judged as the call.
+
+
+def _keyed_client(transport: httpx2.AsyncBaseTransport) -> Client:
+    """Return a client whose policy keys every POST, retried once without waiting, over *transport*."""
+    return Client(
+        base_url=_BASE,
+        policy=CallPolicy(retry=_ONCE_MORE, idempotency=IdempotencyKeys()),
+        http=HttpOptions(transport=transport),
+    )
+
+
+async def test_a_post_keyed_by_the_policy_that_outlasts_its_retries_is_not_retryable() -> None:
+    """Say a POST the policy keyed is not retryable once it may have been processed: a later call gets another key.
+
+    The key made the call's own retry safe, and both sends carried it; the message says nothing of a missing key.
+    """
+    fake = FakeTransport().reply("POST", "/orders", 503)
+
+    error = await _raised(_keyed_client(fake).post("orders", expect=nothing, body=_ORDER))
+
+    assert (error.retryable, error.sent) == (False, True)
+    assert len(fake.calls) == len(("first", "retry"))
+    assert len({request.headers["Idempotency-Key"] for request in fake.calls}) == 1
+    assert str(error) == "[api.example.test] transient 503 for POST orders (status=503)"
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        pytest.param([Respond(503), ConnectFail()], id="then-unsent"),
+        pytest.param([Respond(503), Respond(425)], id="then-too-early"),
+    ],
+)
+async def test_a_policy_keyed_post_is_judged_by_every_attempt_not_its_last(schedule: list[Step]) -> None:
+    """Keep a policy-keyed POST unretryable once any attempt may have been processed, whatever its last one proves."""
+    error = await _raised(_keyed_client(FaultyTransport(schedule=schedule)).post("orders", expect=nothing, body=_ORDER))
+
+    assert (error.retryable, error.sent) == (False, True)
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        pytest.param([ConnectFail(), ConnectFail()], id="never-connected"),
+        pytest.param([Respond(425), Respond(425)], id="too-early"),
+    ],
+)
+async def test_a_post_no_attempt_of_which_was_processed_stays_retryable(schedule: list[Step]) -> None:
+    """Say a POST is retryable when every attempt is proven unprocessed, whatever key it carries."""
+    error = await _raised(_keyed_client(FaultyTransport(schedule=schedule)).post("orders", expect=nothing, body=_ORDER))
+
+    assert error.retryable is True
+
+
+_CALLERS_KEYS: list[RequestOptions] = [
+    {"body": _ORDER, "idempotency_key": "k"},
+    {"body": _ORDER, "headers": {"Idempotency-Key": "k"}},
+]
+
+
+@pytest.mark.parametrize("options", _CALLERS_KEYS, ids=["idempotency_key", "headers"])
+async def test_a_post_carrying_the_callers_key_that_outlasts_its_retries_is_retryable(options: RequestOptions) -> None:
+    """Say a POST is retryable when the caller gave its key, which a rescheduled call sends again."""
+    fake = FakeTransport().reply("POST", "/orders", 503)
+
+    error = await _raised(_keyed_client(fake).post("orders", expect=nothing, **options))
+
+    assert error.retryable is True
+    assert {request.headers["Idempotency-Key"] for request in fake.calls} == {"k"}
+
+
+def _dropped(request: httpx2.Request) -> httpx2.Response:
+    """Drop the connection before answering *request*."""
+    msg = "connection reset"
+    raise httpx2.ReadError(msg, request=request)
+
+
+def _refused(request: httpx2.Request) -> httpx2.Response:
+    """Refuse the connection before any byte of *request* is written."""
+    msg = "connection refused"
+    raise httpx2.ConnectError(msg, request=request)
+
+
+_SEE_OTHER = httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": "/orders/1"})
+
+
+@pytest.mark.parametrize(
+    "hop",
+    [
+        pytest.param(503, id="503"),
+        pytest.param(_dropped, id="dropped"),
+        pytest.param(_refused, id="refused"),
+        pytest.param(425, id="too-early"),
+    ],
+)
+async def test_a_post_whose_redirect_fails_is_judged_as_the_post(hop: Reply) -> None:
+    """Judge a failure of the GET a 303 made of a POST as the POST: it was processed, so it is not retryable.
+
+    The GET is re-sent as any GET is, and the message blames no method for a re-send it made. A GET refused before it
+    was written, or answered 425, proves only that the GET was not processed, not the POST the 303 answered.
+    """
+    fake = FakeTransport().reply("POST", "/orders", _SEE_OTHER).reply("GET", "/orders/1", hop)
+    client = _client(503, http=HttpOptions(transport=fake))
+
+    error = await _raised(client.post("orders", expect=nothing, body=_ORDER))
+
+    assert (error.retryable, error.sent) == (False, True)
+    assert [request.method for request in fake.calls] == ["POST", "GET", "GET"]
+    assert "not re-sent" not in str(error)
+
+
+async def test_a_post_carrying_the_callers_key_whose_redirect_fails_is_retryable() -> None:
+    """Judge the GET a 303 made of a POST the caller keyed as that POST: sending it again under its key is safe."""
+    fake = FakeTransport().reply("POST", "/orders", _SEE_OTHER).reply("GET", "/orders/1", 503)
+    client = _client(503, http=HttpOptions(transport=fake))
+
+    error = await _raised(client.post("orders", expect=nothing, body=_ORDER, idempotency_key="k"))
+
+    assert error.retryable is True
+
+
+async def test_a_redirects_failure_is_judged_by_the_calls_own_method() -> None:
+    """Judge the GET a 303 made of a POST by the POST's method: a policy that treats POSTs as idempotent says retryable.
+
+    That policy re-sends no GET, which its ``methods`` leave out, but the call it judges is the POST.
+    """
+    policy = RetryPolicy(attempts=2, methods=frozenset({"POST"}), backoff=Backoff(factor=0.0))
+    fake = FakeTransport().reply("POST", "/orders", _SEE_OTHER).reply("GET", "/orders/1", 503)
+    client = Client(base_url=_BASE, policy=CallPolicy(retry=policy), http=HttpOptions(transport=fake))
+
+    error = await _raised(client.post("orders", expect=nothing, body=_ORDER))
+
+    assert error.retryable is True
+    assert [request.method for request in fake.calls] == ["POST", "GET"]
+
+
+async def test_a_get_whose_redirect_fails_stays_retryable() -> None:
+    """Judge the GET a 302 sends a GET to as the GET it is: retryable."""
+    moved = httpx2.Response(httpx2.codes.FOUND, headers={"Location": "/orders/1"})
+    fake = FakeTransport().reply("GET", "/orders", moved).reply("GET", "/orders/1", 503)
+    client = _client(503, http=HttpOptions(transport=fake))
+
+    error = await _raised(client.get("orders", expect=nothing))
+
+    assert error.retryable is True

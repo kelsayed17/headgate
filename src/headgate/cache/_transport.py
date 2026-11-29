@@ -697,7 +697,8 @@ class ResilientCacheTransport(AsyncCacheTransport):
 
     **A call given a body is never cached** (:data:`HAS_BODY`), whatever its method: it goes to the network as it
     arrives, never looked up, stored or shared, since the key is its URL and two bodies would share one entry. No GET or
-    HEAD takes a body, a stream's included, so this is a defense.
+    HEAD takes a body, a stream's included, so this is a defense. A hop a redirect turned into a GET (a 303's, say)
+    carries none of the call's body, as httpx2 sends it, so it is cached as any GET is.
     """
 
     def __init__(
@@ -729,7 +730,10 @@ class ResilientCacheTransport(AsyncCacheTransport):
         if self._ttl is not None:
             stamp_ttl(request, self._ttl, keep=True)
         context = CallContext.find(request)
-        uncached = context is not None and bool(context.get(UNCACHED) or context.get(HAS_BODY))
+        # A hop of another method than the call's is a redirect's GET, which carries none of the call's body.
+        uncached = context is not None and bool(
+            context.get(UNCACHED) or (context.get(HAS_BODY) and request.method == context.info.method)
+        )
         # A Range asks for part of a body, which no stored whole one answers and whose 206 is never stored.
         if (
             uncached

@@ -65,10 +65,13 @@ A request whose body is a one-shot stream (`Raw` of an async iterable, or a `Mul
 a regular file nor in memory, such as a pipe) is never sent twice; the error notes why. That holds below the retry
 layer too: when an HTTP/2 server's GOAWAY moves the request to a new connection, the body refuses a second read and the
 call raises `TransportError` rather than sending it empty. Give `Raw` a factory instead to keep it retryable (see
-[streaming](streaming.md#request-bodies)).
+[streaming](streaming.md#request-bodies)). A redirect that turns the call into a GET (a 303, say) sends that GET with no
+body, so it is re-sent, and a 307 answering it followed, as for any GET.
 
 The retry policy applies to each request the client sends: a followed redirect's hop, and a token-mint hop of a
-[`CachedTokenAuth`](auth.md#cachedtokenauth), each run their own sequence of attempts.
+[`CachedTokenAuth`](auth.md#cachedtokenauth), each run their own sequence of attempts. Each hop is re-sent by its own
+method and body, so the GET a 303 makes of a POST is re-sent as a GET; the error the call raises still judges the
+POST (see [below](#what-retryable-means)).
 
 ## Backoff
 
@@ -148,31 +151,44 @@ factory=...)` changes either). A call can pass its own with `idempotency_key=`, 
 An empty or blank key is no key: `idempotency_key=` or a factory giving one raises `ValueError`, and one in `headers=`
 does not make the request retryable. A factory returns the key as a `str`; anything else raises `TypeError`.
 The key is stamped once per call, before the retry layer, so every attempt carries the same one, and a keyed request is
-retried like an idempotent one.
+retried like an idempotent one. A key `IdempotencyKeys()` makes keeps that call's own retries safe, and no more: a
+later call is given another, so a call's error counts a key as making it [retryable](#what-retryable-means) only when
+you gave it, with `idempotency_key=` or the policy's header in `headers=`. To reschedule a keyed write, give the call a
+key of your own and pass the same key again.
 
 ## What `retryable` means
 
 `ClientError.retryable` has one meaning on every error: sending the call again later could succeed, and is safe as the
-call stands (its method is idempotent, it carries an idempotency key, or nothing of it was sent). For a status or a
-network failure, that is the retry policy's own verdict on the outcome that ended the call, by the rules above: it is
-`True` exactly when the call's `RetryPolicy` would re-send after it. So a surviving 503 on a GET is retryable, while a
-501 or 505 (outside `statuses`), a 503 the server marked `x-should-retry: false`, a 503 on a POST without an idempotency
-key, and a redirect loop are not. The message of a surviving 429 or 5xx says what the policy made of it: it calls the
+call stands (its method is idempotent, it carries an idempotency key you gave it, or none of its sends may have been
+processed). For a status or a network failure, that is the retry policy's own verdict on the outcome that ended the
+call, by the rules above, judged as the call: by its own method, and by its key only when you gave it, since a call you
+reschedule is given a fresh key of the policy's. So a surviving 503 on a GET is retryable, while a 501 or 505 (outside
+`statuses`), a 503 the server marked `x-should-retry: false`, a 503 on a POST without a key of yours (one
+`IdempotencyKeys()` keyed and re-sent included), and a redirect loop are not. A POST without a key of yours stays
+retryable while every send of it is proven unprocessed (nothing written, a 425, a refused stream), and stops being so
+once one may have been processed, whatever a later send proves. Past a redirect, the call is judged, not its last hop: once its own request
+was answered, a failure of the GET a 303 made of a POST is retryable only as the POST would be. The message of a
+surviving 429 or 5xx says what the policy made of it: it calls the
 status `transient` when the policy counts it as a failure to retry (`transient 503 for GET orders`), and `upstream`
 when it does not (`upstream 501 for GET orders`). When a policy that allows more than one send did not re-send a
 transient status because of the call's method, the message says so in the policy's terms (`transient 503 for POST
 orders, not re-sent: the retry policy re-sends a POST only with an idempotency key`), as it does for a PUT the policy's
 `methods` leave out. It adds nothing under `retry=None`, which sends a keyed call once too, nor when the server marked
-the status `x-should-retry: false`, which no key would have had re-sent. A network failure while reading the body is
+the status `x-should-retry: false`, which no key would have had re-sent, nor for a request that was re-sent (a POST
+the policy keyed, the GET a 303 made). A network failure while reading the body is
 judged as one in the send would be: retryable for an idempotent or keyed request, not for a POST that was written in
 full. The flag ignores what stopped the sequence (spent attempts, the budget, the deadline), since it answers whether
 sending again later could help.
 
-The refusals headgate makes itself, before the request leaves, are retryable after their `retry_after`: a
-`CircuitOpenError` after the breaker's cooldown, a `RateLimitError` from a [rate budget](rate-budgets.md) paused past
-the deadline, and a `ClientTimeoutError` whose budget turn came after it. So is a `ClientTimeoutError` whose deadline
-passed before the call reached the network (while it waited for a `max_in_flight` slot, say, or for its auth to mint a
-token), which has no `retry_after`. Errors that sending again cannot cure are not: `ForbiddenDestinationError`,
+The refusals headgate makes itself, before the request leaves, are retryable after their `retry_after` while nothing
+of the call can have reached the server: a `CircuitOpenError` after the breaker's cooldown, a `RateLimitError` from a
+[rate budget](rate-budgets.md) paused past the deadline, and a `ClientTimeoutError` whose budget turn came after it.
+One that refuses a redirect's hop, after the call's own request was answered, is retryable only for an idempotent
+method or a key you gave it, and its message names the attempt it did not send (`..., before attempt 2 was sent`)
+rather than saying the call was never sent. A [deadline](deadlines.md) is a timeout, judged the same way wherever it
+cut (a first attempt, a retry, the body read): its `ClientTimeoutError` is retryable when nothing of the call can have
+reached the server (it waited for a `max_in_flight` slot, say, or for its auth to mint a token), or when its method is
+idempotent or it carries a key you gave it. Errors that sending again cannot cure are not: `ForbiddenDestinationError`,
 `ResponseTooLargeError`, `ResponseParseError`, `ClientConfigurationError` and `PageLimitError`. No retry layer judged
 a token mint's failure, and nothing of the call was sent, or, on a re-mint, the server refused it with a 401: a
 network failure the mint raises itself (from a vendor SDK it calls) is retryable for any failure but those re-sending
