@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import uuid
 from typing import TYPE_CHECKING, Any, ClassVar, cast, override
+from unittest import mock
 
 import httpx2
 import pytest
@@ -35,7 +36,9 @@ from headgate._url import is_secret_param
 from tests.support.tokens import premint
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Callable, Sequence
+
+    from headgate import Middleware, Next
 
 
 class _Bearer(CachedTokenAuth):
@@ -224,35 +227,58 @@ class TestIdentity:
         assert first.credential_identity() != _KeyedBearer("key-2").credential_identity()
 
     @pytest.mark.parametrize(("identity", "got"), [("k3y", "str"), (None, "NoneType")], ids=["text", "none"])
-    def test_an_identity_that_is_not_bytes_is_refused(self, identity: object, got: str) -> None:
-        """Refuse the key as text, or ``None``, which failed only inside a cache's hash (E9), naming its type alone."""
+    def test_an_identity_that_is_no_buffer_is_refused_where_a_cache_reads_it(self, identity: object, got: str) -> None:
+        """Refuse the key as text, or ``None``, as a client with a cache is built, naming the class and the type (E9).
+
+        It failed inside the cache's hash, at the first call.
+        """
         message = (
-            rf"^_KeyIdentity\.credential_identity returns bytes, the credential's secret material, such as "
+            r"^_KeyIdentity\.credential_identity returns bytes, the credential's secret material, such as "
             rf"key\.encode\(\) \(got {got}\)$"
         )
         with pytest.raises(TypeError, match=message):
-            _KeyIdentity(identity).credential_identity()
+            _cached_client(auth=_KeyIdentity(identity))
 
-    def test_a_client_with_a_cache_refuses_it_when_it_is_built(self) -> None:
-        """Refuse a text identity as the client is built, where its cache reads the identity to keep entries apart."""
-        cache = HttpCache(storage=AsyncSqliteStorage(database_path=":memory:"), ttl=None)
+    def test_a_middlewares_identity_is_refused_as_an_auths_is(self) -> None:
+        """Refuse a middleware's text identity where the cache reads it, naming the middleware's class (R3)."""
+        with pytest.raises(TypeError, match=r"^_KeyStamper\.credential_identity returns bytes, .* \(got str\)$"):
+            _cached_client(middleware=(_KeyStamper(),))
 
-        with pytest.raises(TypeError, match=r"^_KeyIdentity\.credential_identity returns bytes"):
-            Client(base_url="https://api.example", auth=_KeyIdentity("k3y"), policy=CallPolicy(cache=cache))
+    @pytest.mark.parametrize("identity", [bytearray(b"k3y"), memoryview(b"k3y")], ids=["bytearray", "memoryview"])
+    def test_an_identity_that_is_another_buffer_is_taken(self, identity: object) -> None:
+        """Take a ``bytearray`` or ``memoryview`` identity, which the cache hashes as the bytes it holds (R3)."""
+        _cached_client(auth=_KeyIdentity(identity))
 
-    def test_an_identity_from_a_base_of_another_kind_is_checked_too(self) -> None:
-        """Check an identity an auth takes from a base that is no auth, as its own would be."""
+    def test_an_identity_from_a_base_of_another_kind_is_read_where_it_is_written(self) -> None:
+        """Read an identity a base that is no auth writes through that base, so a patch of it reaches the auth (R3)."""
         mixed = type("_Mixed", (_NamesItself, _KeyIdentity), {})
 
+        with mock.patch.object(_NamesItself, "credential_identity", return_value=b"patched"):
+            assert mixed(b"unused").credential_identity() == b"patched"
         with pytest.raises(TypeError, match=r"^_Mixed\.credential_identity returns bytes, .* \(got str\)$"):
-            mixed(b"k3y").credential_identity()
-        assert _KeyIdentity(b"k3y").credential_identity() == b"k3y"
+            _cached_client(auth=mixed(b"unused"))
 
-    def test_an_identity_that_is_no_plain_function_is_left_as_written(self) -> None:
-        """Leave a static method, which takes no ``self``, as it was written: wrapped, it would be handed one."""
-        static = type("_Static", (_KeyIdentity,), {"credential_identity": staticmethod(lambda: b"k3y")})
 
-        assert static(b"unused").credential_identity() == b"k3y"
+def _cached_client(*, auth: Auth | None = None, middleware: Sequence[Middleware] = ()) -> Client:
+    """Build a client with a cache, which reads the identity of *auth* and of each of *middleware* as it is built."""
+    cache = HttpCache(storage=AsyncSqliteStorage(database_path=":memory:"), ttl=None)
+    return Client(base_url="https://api.example", auth=auth, policy=CallPolicy(cache=cache), middleware=middleware)
+
+
+class _KeyStamper:
+    """A middleware that stamps a key and names it as text: a ``CredentialStamper`` by its shape."""
+
+    credential_headers: ClassVar = frozenset({"x-api-key"})
+    credential_params: ClassVar = frozenset[str]()
+
+    def credential_identity(self) -> str:
+        """Return the key as text."""
+        return "k3y"
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Stamp the key, and send the request on."""
+        request.headers["X-Api-Key"] = "k3y"
+        return await call_next(request)
 
 
 class _KeyIdentity(Auth):

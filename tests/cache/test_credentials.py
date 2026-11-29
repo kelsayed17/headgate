@@ -15,7 +15,7 @@ import dataclasses
 import hashlib
 import math
 import string
-from typing import TYPE_CHECKING, ClassVar, override
+from typing import TYPE_CHECKING, ClassVar, cast, override
 
 import anysqlite
 import httpx2
@@ -33,7 +33,7 @@ from tests.cache._helpers import accept, cache_transport, series_rules
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Generator, Mapping
+    from collections.abc import AsyncIterator, Callable, Generator, Mapping
 
     from headgate import Middleware, Next
 
@@ -632,6 +632,29 @@ def test_every_sources_credential_is_dropped_and_labels_by_its_identity() -> Non
     assert str(stored.copy_with(fragment=None)) == "https://x/series?id=A"
     assert {"x-first", "x-second"}.isdisjoint(headers)
     assert stored.fragment == again.fragment != other.fragment
+
+
+def _scope_of(source: _Declares, *, as_middleware: bool) -> CredentialScope:
+    """Return the scope of a client whose auth is *source*, or whose one middleware is."""
+    return CredentialScope(carriers=(source,)) if as_middleware else CredentialScope(source)
+
+
+@pytest.mark.parametrize("as_middleware", [False, True], ids=["auth", "middleware"])
+@pytest.mark.parametrize("buffer", [lambda held: held, memoryview], ids=["bytearray", "memoryview"])
+def test_an_identity_that_is_another_buffer_labels_as_the_bytes_it_held_when_read(
+    buffer: Callable[[bytearray], object], *, as_middleware: bool
+) -> None:
+    """Take any buffer, an auth's or a middleware's, as a copy of the bytes it held when it was read (R3).
+
+    A ``bytearray`` the stamper changes later, or one a ``memoryview`` shows, labels as the bytes it held then.
+    """
+    held = bytearray(b"alice")
+    scope = _scope_of(_Declares("X-First", "first", cast("bytes", buffer(held))), as_middleware=as_middleware)
+    expected = _label(_scope_of(_Declares("X-First", "first", b"alice"), as_middleware=as_middleware), _URL)
+
+    held[:] = b"bobby"
+
+    assert _label(scope, _URL) == expected
 
 
 def test_a_kept_headers_digest_is_bound_to_its_name() -> None:

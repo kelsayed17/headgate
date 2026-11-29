@@ -461,9 +461,7 @@ def mint_error(exc: Exception, *, source: str, reading: httpx2.Request | None = 
     * one of :data:`SHAPE_ERRORS` (an unreadable token response), or an ``httpx2.StreamError`` or
       ``httpx2.CookieConflict`` (a response handled out of order, a cookie name two cookies share), becomes
       ``ResponseParseError``, naming *reading*, the request whose response the mint was reading, when there is one,
-      and the key a ``KeyError`` says is missing; a ``RecursionError`` is described as ``nested too deeply``. A
-      ``TypeError`` marked by :func:`reader_misuse` is the mint's own mistake, not the response's: ``Minted``'s
-      refusal of a lifetime that is no number, say.
+      and the key a ``KeyError`` says is missing; a ``RecursionError`` is described as ``nested too deeply``.
 
     Anything else is returned as it is, for the caller to re-raise: it is a bug in the mint, not a failure to report.
     """

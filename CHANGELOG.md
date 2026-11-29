@@ -29,12 +29,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
   failed at its first call with an `AttributeError` from inside the client, and a plain `def` that returns an async
   generator ran. The class definition now raises `TypeError`, naming the class and saying to write
   `async def async_auth_flow(self, request): ... yield request`, as a `CachedTokenAuth`'s `mint` is refused; write a
-  flow that returns another's generator as an async generator of its own. An `auth_flow` of an auth that writes no
+  flow that returns another's generator as an async generator of its own. A flow behind a decorator that keeps
+  `__wrapped__` (`functools.wraps`) is judged by the function it wraps. An `auth_flow` of an auth that writes no
   `async_auth_flow`, which httpx2's own async flow runs, is still taken, as is an auth that writes neither.
 - A `CachedTokenAuth` subclass that set `refresh_margin` on an instance (`self.refresh_margin = 30.0` in `__init__`,
-  or a dataclass field of that name) was accepted, and its margin ignored: the cache reads the class's. Setting it on
-  an instance now raises `AttributeError` naming the class and saying to set it on the class, as
-  `refresh_margin: ClassVar = 30.0`, or `refresh_margin = 30.0` in the class body.
+  or a dataclass field of that name) was accepted, and its margin ignored: the cache reads the class's. Such a margin
+  now raises `TypeError` when a token is cached, as a mint ends or at `seed()`, naming the class and saying to set it
+  on the class, as `refresh_margin: ClassVar = 30.0`, or `refresh_margin = 30.0` in the class body. A margin given to
+  the class after it is defined is checked there too, as it is when the class is defined.
 - `Reader` and `body_reader` refuse an `async def` function, and an object whose `__call__` is one, with `TypeError`
   where they are given: a reader is called once the body has arrived and never awaited, so such a reader made each
   call return a coroutine in place of its value, and Python warned that it was never awaited. Write the reader, or the
@@ -92,16 +94,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
   in `Minted`. A hop with a relative URL (`httpx2.Request("POST", "/oauth/token")`) failed with httpx2's bare
   `ValueError: URL must be absolute to have an origin`; it now raises `ValueError` naming the mint and the URL, its
   secrets redacted, and saying a hop needs an absolute URL, since it is sent as it is, not joined onto `base_url`.
-- A mint's own mistake with headgate's API failed as an unreadable token response (`ResponseParseError`), though the
-  response was read: a lifetime that is no number (`Minted(token, "3600")`, an `expires_in` passed on as text, or
-  `None`), or `reject_credential_rotation()` given a credential that is no `str`. Each now raises its `TypeError` as
-  it is. A lifetime that is a number but not above 0 still fails as an unreadable token response, as an empty token
-  does, since it is what the endpoint sent.
-- A `credential_identity()` that returned the key as text, or `None`, failed only once the client had a cache, at its
-  first call, inside the cache's hash (`TypeError: Strings must be encoded before hashing`). It now raises `TypeError`
-  where it is read, as a client with a cache is built, naming the class's `credential_identity` and the type it
-  returned, never the value, and saying to return bytes, such as `key.encode()`. A client without a cache never reads
-  it.
+- A `credential_identity()`, an auth's or a middleware's, that returned the key as text, or `None`, failed only once
+  the client had a cache, at its first call, inside the cache's hash (`TypeError: Strings must be encoded before
+  hashing`). It now raises `TypeError` where the cache reads it, as a client with a cache is built, naming the class's
+  `credential_identity` and the type it returned, never the value, and saying to return bytes, such as
+  `key.encode()`. Another buffer, a `bytearray` or a `memoryview`, is taken as a copy of the bytes it holds. A client
+  without a cache never reads it.
 - A pager of your own whose `first` returned no `PageRequest`, `None` from a forgotten `return` above all, failed
   `paginate()` with `AttributeError: 'NoneType' object has no attribute 'payload'`, and one whose `next_page` returned
   neither a `PageRequest` nor `None`, the next page's `httpx2.URL` say, failed the walk with `AttributeError: 'URL'

@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import annotationlib
 import asyncio
+import functools
 import inspect
 import sys
-from typing import TYPE_CHECKING, Any, ClassVar, cast, override
+from typing import TYPE_CHECKING, Any, ClassVar, cast, final, override
 
 import httpx2
 import pytest
@@ -34,7 +35,7 @@ from headgate.security import CredentialStamper
 from headgate.testing import FakeTransport, Respond
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator, Iterator
+    from collections.abc import AsyncGenerator, Callable, Generator, Iterator
     from pathlib import Path
 
 
@@ -144,14 +145,25 @@ def _sync_generator(_self: object, request: httpx2.Request) -> Iterator[httpx2.R
     yield request
 
 
+def _passes_through[**P, R](flow: Callable[P, R]) -> Callable[P, R]:
+    """Wrap *flow* in a plain function returning what it returns, as a tracing decorator does: ``functools.wraps``."""
+
+    @functools.wraps(flow)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        return flow(*args, **kwargs)
+
+    return wrapper
+
+
 @pytest.mark.parametrize(
     ("flow", "kind"),
     [
         (_never_yields, "coroutine function"),
         (_sync_generator, "generator function"),
         (_returns_the_request, "plain function"),
+        (_passes_through(_returns_the_request), "plain function"),
     ],
-    ids=["no-yield", "sync-generator", "plain"],
+    ids=["no-yield", "sync-generator", "plain", "decorated-plain"],
 )
 def test_a_flow_that_is_not_an_async_generator_is_refused_when_defined(flow: object, kind: str) -> None:
     """Refuse an ``async_auth_flow`` httpx2 cannot drive, showing the spelling to write (E4).
@@ -165,6 +177,41 @@ def test_a_flow_that_is_not_an_async_generator_is_refused_when_defined(flow: obj
     )
     with pytest.raises(TypeError, match=refusal):
         type("_Wrong", (_KeyAuth,), {"async_auth_flow": flow})
+
+
+class _DecoratedKeyAuth(_KeyAuth):
+    """A key auth whose async flow is behind a plain decorator, which returns the async generator the flow makes."""
+
+    @override
+    @_passes_through
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["X-Api-Key"] = "decorated"
+        yield request
+
+
+async def test_a_flow_behind_a_plain_decorator_is_judged_by_what_it_wraps() -> None:
+    """Accept a flow a decorator wraps with ``functools.wraps``, and send what it stamps: it ran in 0.13.4 (R2)."""
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_DecoratedKeyAuth(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("x-api-key") for call in fake.calls] == ["decorated"]
+
+
+class _FinalFlowKeyAuth(_KeyAuth):
+    """A key auth of your own that keeps its flow final, as headgate's ``SigningAuth`` does."""
+
+    @final
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["X-Api-Key"] = "final"
+        yield request
+
+
+def test_a_flow_below_a_final_flow_of_your_own_is_checked() -> None:
+    """Refuse a plain-function flow below your own ``@final`` one: only headgate's refuse it themselves (R5)."""
+    with pytest.raises(TypeError, match=r"^_Wrong\.async_auth_flow is a plain function: write async def"):
+        type("_Wrong", (_FinalFlowKeyAuth,), {"async_auth_flow": _returns_the_request})
 
 
 class _SyncFlowKeyAuth(headgate.Auth):

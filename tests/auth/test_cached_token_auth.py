@@ -23,7 +23,7 @@ import pytest
 
 from headgate import AuthError, Client, HttpOptions, TransportError, _auth
 from headgate._auth import AUTH_HOP, FRESH_TOKEN_S, CachedTokenAuth, Minted, failed_on_auth_hop
-from headgate.errors import ClientConfigurationError
+from headgate.errors import ClientConfigurationError, ResponseParseError
 from headgate.testing import FakeTransport, Respond, TestClock, fake_network, instant_waits
 from tests.support.responses import RESPONSE
 from tests.support.tokens import TEST_BEARER, premint
@@ -215,8 +215,63 @@ class _FailsEveryTime(_CountingAuth):
         yield  # unreachable: the yield makes this the async generator a mint is
 
 
+class _ReadsTheHostsLifetime(_CountingAuth):
+    """Mint over a hop, handing ``Minted`` the ``expires_in`` the token host sent: ``None`` where it sent ``null``."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        with _COUNT:
+            self.mints += 1
+        response = yield httpx2.Request("POST", "https://login.example.test/token")
+        await asyncio.sleep(self._delay)
+        body = response.json()
+        yield Minted(body["access_token"], body.get("expires_in"))
+
+
+def _token_host(*lifetimes: object) -> Callable[[httpx2.Request], httpx2.Response]:
+    """Answer the token hop with *lifetimes* in turn as its ``expires_in``, the last for good; any other call, 200."""
+    queued = list(lifetimes)
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path != "/token":
+            return _ok(request)
+        expires_in = queued.pop(0) if len(queued) > 1 else queued[0]
+        return httpx2.Response(httpx2.codes.OK, json={"access_token": "tok-1", "expires_in": expires_in})
+
+    return handle
+
+
 class TestAFailedMint:
     """A failed mint is shared by the calls that waited for it, and a token still valid outlives a failed refresh."""
+
+    async def test_a_lifetime_the_token_host_sent_as_null_fails_the_waiters_with_one_mint(
+        self, client_factory: _Factory
+    ) -> None:
+        """Share an unreadable lifetime with the calls that waited, as any failed mint: ``null`` is the host's (R1).
+
+        Raised as the mint's own ``TypeError``, it was no failure to share, so each waiter minted again in turn.
+        """
+        auth = _ReadsTheHostsLifetime(delay=0.01)
+        client = client_factory(auth, _token_host(None))
+
+        results = await asyncio.gather(*(client.get("/x") for _ in range(4)), return_exceptions=True)
+
+        assert auth.mints == 1
+        assert all(isinstance(result, ResponseParseError) for result in results), results
+
+    async def test_a_refresh_that_reads_no_lifetime_inside_the_margin_keeps_the_valid_token(
+        self, client_factory: _Factory, clock: TestClock
+    ) -> None:
+        """Send the held token when its early refresh reads no lifetime, as when any refresh fails (R1)."""
+        auth = _ReadsTheHostsLifetime()
+        client = client_factory(auth, _token_host(_LIFETIME_S, None))
+        await client.get("/x")
+
+        clock.advance(_LIFETIME_S - 1)
+        resp = await client.get("/x")
+
+        assert resp.json() == {"seen": "Bearer tok-1"}
+        assert auth.mints == _MINT_AND_RE_MINT, "the refresh was tried"
 
     async def test_a_failed_refresh_inside_the_margin_keeps_using_the_valid_token(
         self, client_factory: _Factory, clock: TestClock
@@ -914,16 +969,20 @@ def test_an_infinite_refresh_margin_is_refused() -> None:
         type("_Bad", (_CountingAuth,), {"refresh_margin": math.inf})
 
 
-async def test_an_instance_margin_does_not_skip_the_check(client_factory: _Factory, clock: TestClock) -> None:
-    """Read the class's ``refresh_margin``, which was checked, not one an instance assigned itself (R9)."""
+#: What the refusal of an instance's own ``refresh_margin`` says after its class's name.
+_INSTANCE_MARGIN = (
+    r"\.refresh_margin is read from the class, so a margin an instance sets would never be read: set it on the class, "
+    r"as refresh_margin: ClassVar = 30\.0, or refresh_margin = 30\.0 in the class body$"
+)
+
+
+async def test_an_instance_margin_does_not_skip_the_check(client_factory: _Factory) -> None:
+    """Refuse a margin written into the instance, which the cache would never read, as the call caches a token (R9)."""
     auth = _CountingAuth()
     vars(auth)["refresh_margin"] = -100.0
-    client = client_factory(auth, _ok)
-    await client.get("/x")
-    clock.advance(_LIFETIME_S - _MARGIN_S)
-    await client.get("/x")
 
-    assert auth.mints == _MINT_AND_RE_MINT
+    with pytest.raises(TypeError, match=rf"^_CountingAuth{_INSTANCE_MARGIN}"):
+        await client_factory(auth, _ok).get("/x")
 
 
 class _MarginPerInstance(_CountingAuth):
@@ -935,16 +994,28 @@ class _MarginPerInstance(_CountingAuth):
         cast("Any", self).refresh_margin = margin
 
 
-def test_a_refresh_margin_set_on_an_instance_is_refused() -> None:
-    """Refuse a margin an instance sets, saying to set it on the class: the cache reads the class's, as before (E11)."""
-    message = (
-        r"^_MarginPerInstance\.refresh_margin is read from the class, so a margin an instance sets would never be "
-        r"read: set it on the class, as refresh_margin: ClassVar = 30\.0, or refresh_margin = 30\.0 in the class body$"
-    )
-    with pytest.raises(AttributeError, match=message):
-        _MarginPerInstance(10.0)
+def test_a_refresh_margin_set_on_an_instance_is_refused_where_it_is_read() -> None:
+    """Refuse a margin an instance sets, as a token is cached, saying to set it on the class, which the cache reads.
 
-    assert _MarginPerInstance.refresh_margin == _CountingAuth().refresh_margin == _MARGIN_S
+    It was taken, and ignored.
+    """
+    auth = _MarginPerInstance(10.0)
+
+    with pytest.raises(TypeError, match=rf"^_MarginPerInstance{_INSTANCE_MARGIN}"):
+        auth.seed(Minted("seeded", _LIFETIME_S))
+
+
+def test_a_refresh_margin_given_to_the_class_later_is_checked_where_it_is_read() -> None:
+    """Check the class's margin as a token is cached, as when it was defined, so a margin assigned later is (R6)."""
+
+    class _Reassigned(_CountingAuth):
+        """A token auth whose margin is assigned after its class was defined."""
+
+    _Reassigned.refresh_margin = -5.0
+
+    refusal = r"^_Reassigned\.refresh_margin takes the seconds before expiry .*\(got -5\.0\)$"
+    with pytest.raises(ValueError, match=refusal):
+        _Reassigned().seed(Minted("seeded", _LIFETIME_S))
 
 
 def _client_for(auth: CachedTokenAuth) -> Client:

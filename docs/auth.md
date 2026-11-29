@@ -56,9 +56,11 @@ withholds from every origin you do not trust whatever an auth declares (httpx2's
 whose names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
 class is defined (or, for a property, when the client is built). An `async_auth_flow` is an async generator, an
 `async def` that yields, since httpx2 drives it: a plain `def` that returns the request, or an `async def` that never
-yields it, raises `TypeError` when the class is defined. `credential_identity()` returns `bytes`, the credential's
-secret material (`key.encode()` for a key held as text), which a client's cache hashes: anything else raises
-`TypeError` where it is read, as a client with a cache is built. A base class of your own whose `__init_subclass__`
+yields it, raises `TypeError` when the class is defined, and a decorator's wrapper (`functools.wraps`) is judged by the
+function it wraps. `credential_identity()` returns `bytes`, the credential's secret material (`key.encode()` for a key
+held as text), which a client's cache hashes, as it does a middleware's; another buffer, a `bytearray` say, is taken as
+the bytes it holds. Anything else raises `TypeError` naming the class where the cache reads it, as a client with a
+cache is built. A base class of your own whose `__init_subclass__`
 skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A declaration
 of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way, since each names the client, the
 body or the format it wants, never a credential; so does one that frames the request (`Host`, `Connection`,
@@ -242,9 +244,10 @@ it:
   turn; a request that starts later mints afresh;
 - **refresh before expiry**, `refresh_margin` (120 s, a class attribute a subclass may set, `refresh_margin = 30.0`)
   before the token expires, or at half its life when that is shorter, because a token expiring mid-flight fails a
-  request that may be a write. An instance cannot set its own: the cache reads the class's, so
-  `self.refresh_margin = 30.0` raises `AttributeError`. A refresh that fails while the held token has not expired yet
-  sends that token instead of failing the call;
+  request that may be a write. The cache reads the class's, so one set on an instance (`self.refresh_margin = 30.0`)
+  raises `TypeError` when a token is cached, as a mint ends or at `seed()`, and a margin given to the class after it
+  is defined is checked there too. A refresh that fails while the held token has not expired yet sends that token
+  instead of failing the call;
 - **one re-mint on a 401**, for a token revoked early, and never a loop. A token minted in the last 60 seconds is not
   re-minted: a 401 on it is a permissions problem, which reaches the caller as the `AuthError` it is. Nor is a token
   re-minted for a 401 to a request sent without it, such as a call to an origin you do not trust, where the credential
@@ -325,9 +328,9 @@ is its `retry_after`, as no other status gives that header a meaning. A call tha
 afresh, so a retry around the call mints again. An unreadable response names the hop it came back to and
 the key it lacked: `unreadable token response for POST https://login.partner.example/token: missing key 'access_token'`.
 `Minted` refuses an empty or blank token, so an endpoint that answers an empty `access_token` fails the mint the same
-way, and no call goes out with `Bearer ` alone; so does a lifetime that is not above 0. A lifetime that is no number at
-all (an `expires_in` read as text, or `None`) is the mint's to convert: `Minted` raises its `TypeError` as it is, not as
-an unreadable response, as `reject_credential_rotation` does for a credential that is no `str`.
+way, and no call goes out with `Bearer ` alone. So does a lifetime that is no number above 0, an `expires_in` the
+endpoint sent as `null` or as text included, and a credential `reject_credential_rotation` refuses as no `str`: the
+calls waiting on that mint share its error, and a refresh inside the margin sends the held token instead.
 
 ### Other credential shapes
 
