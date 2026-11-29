@@ -62,7 +62,6 @@ from headgate._core import CacheChecked, CacheOutcome, CallContext, Slot, keep_d
 from headgate.cache._credentials import CredentialScope
 from headgate.cache._policy import Partition, caches_request, stores_status
 from headgate.retry._policy import NETWORK_ERRORS, RETRY_POLICY
-from headgate.security._credentials import sends_body
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Generator
@@ -376,6 +375,20 @@ UNCACHED = Slot[bool]("uncached")
 
 #: The safe methods (RFC 9110 section 9.2.1, and QUERY): a call of any other is unsafe, so no hop of it is cached.
 _SAFE_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS", "QUERY", "TRACE"})
+
+
+def _carries_body(request: httpx2.Request) -> bool:
+    """Return whether *request* carries a body, which its URL does not key.
+
+    It does when its body is in memory and not empty, or when it is framed as carrying one: a ``Content-Length`` above
+    0, or a ``Transfer-Encoding``. A stream wrapped around an empty body (a middleware's that counts what it sends)
+    frames none, so it is none.
+    """
+    stream, headers = request.stream, request.headers
+    # A length of nothing but zeros is none; any other, a number or not, frames a body.
+    framed = "transfer-encoding" in headers or bool(headers.get("content-length", "").strip(" \t0"))
+    return framed or (isinstance(stream, httpx2.ByteStream) and any(stream))
+
 
 #: The request extension naming the headers a tracer stamps on each attempt (OpenTelemetry's ``traceparent``, say),
 #: which differ on every call and so are left out of what identical GETs must agree on to share a download.
@@ -705,8 +718,9 @@ class ResilientCacheTransport(AsyncCacheTransport):
     method a middleware sends it with. **Nor is any hop of an unsafe call** (a POST, PUT, PATCH or DELETE, with a body
     or without): the GET a 303 makes of it reads what the write changed, which a cache invalidates (RFC 9111 section
     4.4), so it is fetched fresh, never looked up or stored. **Nor is any request that reaches this layer with a body**
-    (:func:`~headgate.security._credentials.sends_body`), whoever wrote it: one a middleware added to a GET the call
-    sent without one is part of what the request asks, which its URL does not say.
+    (:func:`_carries_body`), whoever wrote it: one a middleware added to a GET the call sent without one is part of what
+    the request asks, which its URL does not say. A stream a middleware wraps around a GET's empty body, to count what
+    it sends, is no body by itself, so that GET is cached as any is.
     """
 
     def __init__(
@@ -741,7 +755,7 @@ class ResilientCacheTransport(AsyncCacheTransport):
         uncached = (
             context is not None
             and bool(context.get(UNCACHED) or context.get(HAS_BODY) or context.info.method.upper() not in _SAFE_METHODS)
-        ) or sends_body(request)
+        ) or _carries_body(request)
         # A Range asks for part of a body, which no stored whole one answers and whose 206 is never stored.
         if (
             uncached

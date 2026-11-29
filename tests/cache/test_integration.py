@@ -29,7 +29,7 @@ from tests.cache._helpers import CloseCountingStorage, series_rules, stamped_ttl
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from hishel import AsyncSqliteStorage
 
@@ -174,6 +174,93 @@ async def test_a_query_a_middleware_sends_as_a_get_is_not_cached_by_its_url(stor
     hits = [await client.query("/series/search", expect=as_bytes, body=Json({"q": q})) for q in ("apples", "oranges")]
 
     assert hits == [b'{"q":"apples"}', b'{"q":"oranges"}']
+
+
+class _Passed(httpx2.AsyncByteStream):
+    """A request body passed through as it is read, as a middleware counting what it sends wraps one, then *extra*."""
+
+    def __init__(self, inner: httpx2.SyncByteStream | httpx2.AsyncByteStream, extra: bytes) -> None:
+        """Pass *inner* through, then *extra*."""
+        assert isinstance(inner, httpx2.AsyncByteStream)
+        self._inner, self._extra = inner, extra
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._inner:
+            yield chunk
+        if self._extra:
+            yield self._extra
+
+
+def _wrapped(extra: bytes = b"", headers: dict[str, str] | None = None) -> Callable[[httpx2.Request], None]:
+    """Return a rewrite that wraps a request's body stream, adding *extra* bytes framed by *headers*."""
+
+    def rewrite(request: httpx2.Request) -> None:
+        request.headers.update(headers or {})
+        request.stream = _Passed(request.stream, extra)
+
+    return rewrite
+
+
+def _in_memory(body: bytes) -> Callable[[httpx2.Request], None]:
+    """Return a rewrite that gives a request *body* in memory, framed by no header."""
+
+    def rewrite(request: httpx2.Request) -> None:
+        request.stream = httpx2.ByteStream(body)
+
+    return rewrite
+
+
+class _Rewrites:
+    """A middleware that rewrites every request it sends with *rewrite*."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self, rewrite: Callable[[httpx2.Request], None]) -> None:
+        """Rewrite each request with *rewrite*."""
+        self._rewrite = rewrite
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Send *request* rewritten."""
+        self._rewrite(request)
+        return await call_next(request)
+
+
+@pytest.mark.parametrize(
+    ("rewrite", "sends"),
+    [
+        pytest.param(_wrapped(), 1, id="empty-body-wrapped"),
+        pytest.param(_wrapped(b"q=1", {"Transfer-Encoding": "chunked"}), 3, id="chunked-body"),
+        pytest.param(_wrapped(b"q=1", {"Content-Length": "3"}), 3, id="sized-body"),
+        pytest.param(_in_memory(b"q=1"), 3, id="unframed-body-in-memory"),
+    ],
+)
+async def test_a_get_a_middleware_rewrites_is_cached_unless_it_carries_a_body(
+    rewrite: Callable[[httpx2.Request], None], sends: int, storage: AsyncSqliteStorage
+) -> None:
+    """Cache a GET whose empty body a middleware wrapped, and keep one out that carries a body.
+
+    A wrapped stream is no body by itself: a body is one in memory that is not empty, or one a ``Content-Length`` above
+    0 or a ``Transfer-Encoding`` frames.
+    """
+    calls: list[str] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request.url.path)
+        return httpx2.Response(200, json={"n": len(calls)})
+
+    client = Client(
+        base_url="https://x",
+        policy=CallPolicy(cache=HttpCache(storage=storage, ttl=None), rate=Rate.per_second(1000)),
+        http=HttpOptions(transport=httpx2.MockTransport(answer)),
+        middleware=(_Rewrites(rewrite),),
+    )
+
+    answers = [await client.get("/series", expect=as_json) for _ in range(3)]
+
+    assert len(calls) == sends
+    assert answers == [{"n": 1}] * 3 if sends == 1 else [{"n": n} for n in (1, 2, 3)]
 
 
 class _QueryIntoBody:

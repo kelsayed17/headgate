@@ -134,7 +134,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - A body a middleware added to a GET the call sent without one (moving the query into a JSON body, for a search API that
   takes a GET with a body) was cached by the URL alone, as in 0.14.0, so a search for oranges was answered from the
   entry the search for apples had stored. A request that reaches the cache with a body is now neither looked up nor
-  stored, whoever wrote the body.
+  stored, whoever wrote the body: one in memory that is not empty, or one the request is framed as carrying, by a
+  `Content-Length` above 0 or a `Transfer-Encoding`. A stream a middleware wraps around a GET's empty body, to count
+  what it sends, frames none, so that GET is cached as before.
 
 ## [0.14.0] - 2026-11-29
 
