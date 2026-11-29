@@ -6,6 +6,17 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-11-29
+
+The rest of a fresh review of 0.14.0, on top of 0.15.0. A mistake in code you hand headgate is named where it is made,
+never reported as the server's unreadable body: a reader or a codec of your own, a resolver, a sleep or a check, a
+pager's hook, and a custom transport at its first send. The testing kit behaves as the network it stands in for:
+`Respond` replies are streamed, so a stream holds its rate-budget slot and a body read twice fails, a reply's
+`ConnectError` counts as before the write, and the new `DropMidResponse` drops a body partway. `Offset` and
+`PageNumber` start where their URL says, and `put=` is handed a copy, so a walk never changes the caller's payload.
+One-time codes are redacted. Some code that ran is now refused: an async check, a reader or `refuse=` of the wrong
+arity, a type named by a string, and `Respond`'s fields after the status given by position.
+
 ### Security
 
 - A one-time code, the second factor a verification endpoint takes in its query, was not a secret name: an error
@@ -2934,7 +2945,8 @@ Python 3.14.
 - The `headgate.msgspec` and `headgate.pydantic` codec flavors, the optional `AsyncCurlTransport` (`headgate[curl]`),
   `headgate.health` snapshots and `headgate.policy.policy_disabled()`.
 
-[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/kelsayed17/headgate/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/kelsayed17/headgate/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/kelsayed17/headgate/compare/v0.13.4...v0.14.0
 [0.13.4]: https://github.com/kelsayed17/headgate/compare/v0.13.3...v0.13.4
