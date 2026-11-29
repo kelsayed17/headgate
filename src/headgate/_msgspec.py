@@ -17,9 +17,9 @@ from collections.abc import Callable, Mapping
 
 from typing_extensions import TypeForm
 
-from headgate._codec import decode_with, reader_for, writer_for
+from headgate._codec import decode_with, reader_for, refuse_type_name, writer_for
 from headgate._codec import drop_none as _drop_none
-from headgate._core import check_kind
+from headgate._core import check_kind, type_text
 from headgate._request_body import Writer
 from headgate._responses import Reader
 from headgate.errors import RefusedError
@@ -35,6 +35,20 @@ _JSON_ENCODER: Final = msgspec.json.Encoder()
 _QUOTED_INPUT = re.compile(
     r"(Invalid (?:enum )?value|Object contains unknown field) .*?(?=(?: - at `[^`]*`(?: in `[^`]*`)?)?\Z)", re.DOTALL
 )
+
+#: What msgspec says of a value of a class it cannot encode or convert, naming the class.
+_UNENCODABLE: Final = re.compile(r"Encoding objects of type (\S+) is unsupported")
+
+
+def _unencodable(exc: TypeError) -> str:
+    """Return the name of the class msgspec says, in *exc*, it cannot encode; raise *exc* as it is if it names none.
+
+    A refusal that names no class (a dict key that is neither a string nor a number) is msgspec's to word.
+    """
+    found = _UNENCODABLE.fullmatch(str(exc))
+    if found is None:
+        raise exc
+    return str(found[1]).rpartition(".")[2]
 
 
 class MsgspecCodec:
@@ -77,14 +91,25 @@ class MsgspecCodec:
     def encoder[T](self, type_: TypeForm[T], /) -> Callable[[T], bytes]:
         """Return the function that encodes a value of *type_*: msgspec encodes by the value's own type.
 
+        The function raises ``TypeError`` naming the writer and the class for a value holding a class msgspec does not
+        know, as the pydantic flavor's writer does, with msgspec's own error chained.
+
         :raises TypeError: for a type that holds, anywhere, a class msgspec does not know, which no value of could be
             encoded: here, naming the class, as :meth:`decoder` refuses it.
         """
         _refuse_unknown_classes(type_, "encode")
         drop_none = self._drop_none
+        writer = f"headgate.msgspec.writer({type_text(type_)})"
 
         def encode(value: T) -> bytes:
-            return _JSON_ENCODER.encode(_drop_none(msgspec.to_builtins(value)) if drop_none else value)
+            try:
+                return _JSON_ENCODER.encode(_drop_none(msgspec.to_builtins(value)) if drop_none else value)
+            except TypeError as exc:
+                msg = (
+                    f"{writer} cannot encode {_unencodable(exc)}, a class msgspec does not know: declare it as a "
+                    "msgspec.Struct, a dataclass or a TypedDict, and use headgate.pydantic.writer for a pydantic model"
+                )
+                raise TypeError(msg) from exc
 
         return encode
 
@@ -99,8 +124,10 @@ def _refuse_unknown_classes(type_: object, verb: Literal["decode", "encode"]) ->
     ``object`` is a custom type to :func:`msgspec.inspect.type_info` too, but msgspec decodes it as any value. The
     walk keeps the nodes it has seen, so a recursive struct ends.
 
-    :raises TypeError: naming the class: a pydantic model is pointed to the pydantic flavor.
+    :raises TypeError: naming the class: a pydantic model is pointed to the pydantic flavor; and for a type's name, a
+        ``str``, as the pydantic flavor refuses one.
     """
+    refuse_type_name("msgspec", verb, type_)
     pending: list[object] = [msgspec.inspect.type_info(type_)]
     seen: set[int] = set()
     while pending:
@@ -203,7 +230,18 @@ def to_builtins(value: object, *, drop_none: bool = False) -> object:
 
     ``drop_none=True`` also removes ``None``-valued fields recursively, for a body whose unset optionals must be
     omitted rather than sent as ``null``. It keeps ``False`` and ``0``, unlike ``omit_defaults``.
+
+    :raises TypeError: for a value holding a class msgspec cannot convert, naming the class, as the pydantic flavor
+        raises it; msgspec's error is chained.
     """
     check_kind("drop_none", drop_none, bool, "a bool")
-    out = msgspec.to_builtins(value)
+    try:
+        out = msgspec.to_builtins(value)
+    except TypeError as exc:
+        msg = (
+            f"headgate.msgspec cannot convert {_unencodable(exc)} to builtins, a class msgspec does not know: declare "
+            "it as a msgspec.Struct, a dataclass or a TypedDict, and use headgate.pydantic.to_builtins for a pydantic "
+            "model"
+        )
+        raise TypeError(msg) from exc
     return _drop_none(out) if drop_none else out

@@ -31,6 +31,32 @@ change the public API; such changes are listed under **Changed** and **Removed**
   first call with `TypeError: 'Response' object can't be awaited`. It now raises `TypeError` where `HttpOptions` is
   built, naming the transport and saying to write `async def handle_async_request(self, request)`. An async one behind
   a plain decorator, whose `functools.wraps` wrapper names it, is taken.
+- A reader whose function is a plain `def` that returns a coroutine, what an `async def` it calls returns
+  (`Reader(lambda r: decode(r.content))` with an async `decode`, or a `body_reader` or a codec decoder that does the
+  same), handed the call the coroutine in place of its value, and Python warned that it was never awaited. The call
+  now raises `TypeError` saying the reader is async, as it is, never as `ResponseParseError`, and closes the coroutine
+  unrun. Read the body with `def` functions only.
+- `Reader` and `body_reader` refuse an async generator function, an `async def` that yields, and an object whose
+  `__call__` is one, with `TypeError` where they are given, as they refuse an `async def` that does not: the call
+  returned an async generator in place of its value. Write the reader with `def`, returning what it would yield as a
+  list.
+- `Reader(fn)` raises `TypeError` where it is built for a function its signature says cannot be called with the
+  response alone, naming the function and why: `Reader(lambda: 1)`, or a function that requires a second argument,
+  failed every call as `ResponseParseError: unreadable 200 body ... takes 0 positional arguments but 1 was given`,
+  blaming the server's body. Write a function of the response alone, `Reader(lambda response: ...)`, and pass any other
+  argument with `functools.partial`. A function Python reads no signature of, as some builtins, is taken.
+  `body_reader()` refuses a `Reader`, such as `body_reader(as_json)`, with `TypeError` saying to pass it as `expect=`
+  itself: it read the body's bytes as a response, and every call raised `AttributeError: 'bytes' object has no
+  attribute 'content'`.
+- `EncodedBody(content_type="")`, or a blank one, raises `ValueError` where it is built, as `Expect(accept="")` does:
+  the call sent `Content-Type` with no value. Leave `content_type` out for `application/json`, or name the media type.
+  `writer_for` refuses a codec whose `media_type` is empty or blank the same way, naming `Codec.media_type`.
+- A type's name, a string such as `reader("Order")`, is refused with `TypeError` by both flavors' `reader`, `writer`
+  and `decode`, and any reader or writer built on their codecs, saying to write the type itself:
+  `headgate.pydantic cannot decode 'Order', a string: write the type itself, reader(Order), not its name`. pydantic
+  resolved the name in headgate's own module, so a model's name was taken and every call failed with
+  `PydanticUserError`, outside the `ClientError` tree, while a builtin's name such as `"int"` read; msgspec refused
+  every name in its own words, `Type ''Order'' is not supported`. Write `reader(Order)`, `reader(int)`.
 
 ### Fixed
 
@@ -53,6 +79,36 @@ change the public API; such changes are listed under **Changed** and **Removed**
   error (aiodns's `DNSError`, dnspython's `NXDOMAIN`) fails it as it is. `Sleep` and `Resolver` are an `async def`,
   though their types take any function returning an awaitable. A token mint's failure is `retryable` as the token
   endpoint's `x-should-retry` says, before the default policy's statuses, as `ErrorDetails` now says too.
+- An `async def` `refuse=` (to `body_reader`, `reader_for` or a flavor's `reader`), or an object whose `__call__` is
+  one, was taken, and the first body the reader read failed as `refuse= returns a RefusedError, or None to accept the
+  value (got coroutine)`, with Python's warning that it was never awaited. It now raises `TypeError` where the reader
+  is built, as an async reader does, and so does an async generator function.
+- A codec whose `decoder()` is an `async def`, returns an async function, or forgot its `return` was taken by
+  `reader_for` and `decode_with`, and every body failed as the server's unreadable one (`'coroutine' object is not
+  callable`) or read as a coroutine; an `encoder()` with the same mistake failed its writer, and
+  `reader_for(allow_empty_body=True)`, with a `TypeError` naming `content=` or `empty=`, options the caller never
+  wrote. Each now raises `TypeError` where the reader or the writer is built, naming the member as it was called,
+  `Codec.decoder(list[Order])`, and closes a coroutine it returned unrun. A `describe()` that raised, or returned
+  anything but a `str` (`None`, from a forgotten `return`), failed the call as `unreadable 200 body ...: object of type
+  'NoneType' has no len()`, or as what it raised; it now raises `TypeError` naming `Codec.describe()` at the first
+  error it describes, which a call raises as it is, chaining what `describe` raised but not the codec's error, which
+  may quote the body. `check_codec` reports each the same way, where it said such a codec built a decoder for a class
+  it cannot decode, read back a coroutine, or raised an error not among its `errors`; it now checks the round trip
+  before the refusal of an unknown class, so a member that breaks the protocol is named for a type the codec reads.
+- A codec whose encoder writes a `str` failed its writer's call as `content= takes the encoded body, bytes (got str)`,
+  and `reader_for(allow_empty_body=True)` as `empty= takes the bytes an empty body is read as`, each naming an option
+  the caller never wrote, and `check_codec` passed it, since a decode reads text as its UTF-8 bytes. Each now raises
+  `TypeError` naming the member: `Codec.encoder(Order) returned a function that encodes to str, not bytes`.
+- `EncodedBody(content_type=)` and a codec's `media_type` took a line break, a NUL or a character outside ASCII, which
+  the send then failed on as `the request could not be encoded` over HTTP/1.1. `EncodedBody` now raises `ValueError`
+  where it is built, and `writer_for` for a codec's `media_type`, naming `Codec.media_type`, with the check a call's
+  `headers=` gets.
+- A flavor's writer given a value of a class its library cannot encode raised msgspec's own `TypeError` (`Encoding
+  objects of type Model is unsupported`) or pydantic's `PydanticSerializationError`. Both now raise `TypeError` naming
+  the writer and the class, `headgate.msgspec.writer(Order) cannot encode Model, a class msgspec does not know: ...`,
+  with the library's error chained, and `headgate.msgspec.to_builtins` names such a class as the pydantic flavor's
+  does. A failure that names no class, such as a dict key msgspec cannot write or a pydantic serializer of your own
+  that raises, is raised as the library raised it, as before.
 
 ## [0.14.0] - 2026-11-29
 

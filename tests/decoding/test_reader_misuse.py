@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import enum
 import functools
+import gc
 import io
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, Self, TypedDict, cast, override
 
@@ -20,16 +21,17 @@ import msgspec
 import pydantic
 import pytest
 
+import headgate
 import headgate.msgspec
 import headgate.pydantic
-from headgate import Client, HttpOptions, Reader, UpstreamStatusError, body_reader
-from headgate._failures import mint_error, reader_misuse
+from headgate import Client, HttpOptions, Reader, UpstreamStatusError, body_reader, reader_for
+from headgate._failures import is_reader_misuse, mint_error, reader_misuse
 from headgate.errors import RefusedError, ResponseParseError
 from headgate.msgspec import MsgspecCodec
 from headgate.testing import FakeTransport, check_codec
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable, Coroutine
 
     from typing_extensions import TypeForm
 
@@ -237,6 +239,40 @@ class _AwaitedRows:
         return response.status_code
 
 
+async def _yield_later(response: httpx2.Response, /) -> AsyncIterator[int]:
+    """Yield *response*'s status, written as an async generator function, which a reader's caller never iterates."""
+    yield response.status_code
+
+
+class _IteratedRows:
+    """An object whose call is an async generator function, which a reader's caller never iterates."""
+
+    async def __call__(self, response: httpx2.Response, /) -> AsyncIterator[int]:
+        """Yield *response*'s status."""
+        yield response.status_code
+
+
+#: What a reader's caller calls and never awaits, written async, each with how a refusal names it.
+_ASYNC_READS: Final = pytest.mark.parametrize(
+    ("read", "got"),
+    [
+        (_read_later, "the coroutine function _read_later"),
+        (functools.partial(_read_later), "the coroutine function _read_later"),
+        (_AwaitedRows(), "_AwaitedRows, whose __call__ is a coroutine function"),
+        (_yield_later, "the async generator function _yield_later"),
+        (functools.partial(_yield_later), "the async generator function _yield_later"),
+        (_IteratedRows(), "_IteratedRows, whose __call__ is an async generator function"),
+    ],
+    ids=["function", "partial", "callable-object", "generator", "generator-partial", "generator-object"],
+)
+
+#: Why a reader of any kind is refused for being async.
+_SYNCHRONOUS: Final = (
+    "readers are synchronous functions of the response, called once its body has arrived and never awaited: "
+    "write def, not async def"
+)
+
+
 @pytest.mark.parametrize(
     ("build", "takes"),
     [
@@ -245,24 +281,142 @@ class _AwaitedRows:
     ],
     ids=["reader", "body-reader"],
 )
+@_ASYNC_READS
+def test_a_reader_refuses_an_async_function(build: Callable[[Any], object], takes: str, read: object, got: str) -> None:
+    """Refuse an ``async def`` reader where it is given: called and never awaited, it returned a coroutine.
+
+    One that yields, an async generator function, returned an async generator, which nothing iterated.
+    """
+    with pytest.raises(TypeError) as caught:
+        build(read)
+    assert str(caught.value) == f"{takes} (got {got}): {_SYNCHRONOUS}"
+
+
 @pytest.mark.parametrize(
-    ("read", "got"),
+    "build",
     [
-        (_read_later, "the coroutine function _read_later"),
-        (functools.partial(_read_later), "the coroutine function _read_later"),
-        (_AwaitedRows(), "_AwaitedRows, whose __call__ is a coroutine function"),
+        lambda refuse: body_reader(lambda content: content, refuse=refuse),
+        lambda refuse: reader_for(headgate.msgspec.CODEC, dict[str, int], refuse=refuse),
+        lambda refuse: headgate.msgspec.reader(dict[str, int], refuse=refuse),
+        lambda refuse: headgate.pydantic.reader(dict[str, int], refuse=refuse),
     ],
-    ids=["function", "partial", "callable-object"],
+    ids=["body-reader", "reader-for", "msgspec", "pydantic"],
 )
-def test_a_reader_refuses_a_coroutine_function(
-    build: Callable[[Any], object], takes: str, read: object, got: str
-) -> None:
-    """Refuse an ``async def`` reader where it is given: called and never awaited, it returned a coroutine."""
+@_ASYNC_READS
+def test_a_reader_refuses_an_async_refuse(build: Callable[[Any], object], read: object, got: str) -> None:
+    """Refuse an ``async def`` ``refuse=`` where the reader is built, as its function is: it was never awaited.
+
+    Its coroutine, which is no ``RefusedError``, failed the first call that read a body.
+    """
     with pytest.raises(TypeError) as caught:
         build(read)
     assert str(caught.value) == (
-        f"{takes} (got {got}): readers are synchronous functions of the response, called once its body has arrived "
-        "and never awaited: write def, not async def"
+        f"refuse= takes a function of the decoded value, returning a RefusedError or None to accept it (got {got}): "
+        f"{_SYNCHRONOUS}"
+    )
+
+
+async def _decode_later(content: bytes, /) -> bytes:
+    """Return *content*, written as a coroutine function, which a reader's caller never awaits."""
+    return content
+
+
+def _reads_on(response: httpx2.Response, /) -> Coroutine[object, object, int]:
+    """Return what :func:`_read_later` returns for *response*: a ``def`` that hands on an ``async def``'s coroutine."""
+    return _read_later(response)
+
+
+def _decodes_on(content: bytes, /) -> Coroutine[object, object, bytes]:
+    """Return what :func:`_decode_later` returns for *content*, unawaited, as :func:`_reads_on` does."""
+    return _decode_later(content)
+
+
+class _DecodesLater(MsgspecCodec):
+    """A codec whose decoder is a plain function that returns a coroutine: it hands each body to an ``async def``."""
+
+    @override
+    def decoder[T](self, type_: TypeForm[T], /) -> Callable[[bytes], T]:
+        return lambda content: cast("T", _decode_later(content))
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    "read",
+    [Reader(_reads_on), body_reader(_decodes_on), reader_for(_DecodesLater(), int)],
+    ids=["reader", "body-reader", "codec"],
+)
+async def test_a_reader_that_returns_a_coroutine_is_refused_at_the_call(read: Reader[object]) -> None:
+    """Refuse a reader whose function returns a coroutine, closing it unrun, as the caller's bug, not the body's.
+
+    A ``def`` that returns what an ``async def`` it calls returns handed the call a coroutine in place of its value,
+    and Python warned that it was never awaited.
+    """
+    async with _client(httpx2.Response(200, content=b"1")) as client:
+        with pytest.raises(TypeError) as raised:
+            await client.get("x", expect=read)
+    assert str(raised.value) == f"{read!r} is async (it returned a coroutine): {_SYNCHRONOUS}"
+    assert is_reader_misuse(raised.value), "raised as it is, never as the server's unreadable body"
+    gc.collect()
+
+
+def _with_a_table(response: httpx2.Response, table: str) -> str:
+    """Return *table*: a function of the response and of a table, which a reader cannot call."""
+    del response
+    return table
+
+
+def _with_a_keyword(response: httpx2.Response, *, table: str) -> str:
+    """Return *table*: a function of the response and of a keyword it requires, which a reader cannot call."""
+    del response
+    return table
+
+
+@pytest.mark.parametrize(
+    ("read", "got"),
+    [
+        (lambda: 1, "<lambda>: too many positional arguments"),
+        (_with_a_table, "_with_a_table: missing a required argument: 'table'"),
+        (_with_a_keyword, "_with_a_keyword: missing a required keyword-only argument: 'table'"),
+    ],
+    ids=["no-argument", "two-arguments", "required-keyword"],
+)
+def test_a_reader_refuses_a_function_the_response_alone_cannot_call(read: object, got: str) -> None:
+    """Refuse a function that cannot be called with the response alone: every body failed as the server's."""
+    with pytest.raises(TypeError) as caught:
+        Reader(cast("Callable[[httpx2.Response], object]", read))
+    assert str(caught.value) == f"Reader takes a function of the response, called with the response alone (got {got})"
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda *args: args,
+        lambda response, extra=None: (response, extra),
+        functools.partial(_with_a_table, table="t"),
+        vars,
+    ],
+    ids=["any-arguments", "optional-argument", "partial", "no-signature"],
+)
+def test_a_reader_takes_a_function_the_response_alone_can_call(read: Callable[[httpx2.Response], object]) -> None:
+    """Accept any function the response alone can be passed to, and one whose signature Python cannot read.
+
+    ``vars`` is a builtin with no signature to read: calling it checks its arguments, and the response is one.
+    """
+    response = httpx2.Response(200)
+
+    assert Reader(read)(response) == read(response)
+
+
+@pytest.mark.parametrize(
+    "read", [headgate.as_json, headgate.msgspec.reader(dict[str, int])], ids=["as-json", "codec-reader"]
+)
+def test_a_body_reader_refuses_a_reader(read: Reader[object]) -> None:
+    """Refuse a ``Reader`` where a function of the body's bytes goes: it read the bytes as a response, and failed."""
+    with pytest.raises(TypeError) as caught:
+        body_reader(cast("Callable[[bytes], object]", read))
+    assert str(caught.value) == (
+        f"body_reader(decode) takes a function of the body's bytes (got {read!r}, a reader of the whole response): "
+        "pass it as expect= itself"
     )
 
 

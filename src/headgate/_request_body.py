@@ -30,7 +30,7 @@ from uuid import UUID
 
 import httpx2
 
-from headgate._core import check_kind, is_model_class, named, refuse_subclass, sealed
+from headgate._core import check_header_value, check_kind, is_model_class, named, option_text, refuse_subclass, sealed
 
 __all__ = [
     "Body",
@@ -46,6 +46,7 @@ __all__ = [
     "UploadFiles",
     "WireValue",
     "Writer",
+    "check_content_type",
     "encoded_json",
     "files_replayable",
     "lowered",
@@ -126,15 +127,31 @@ class EncodedBody:
     retryable.
 
     :raises TypeError: for *content* that is not ``bytes``, and a *content_type* that is not a ``str``.
+    :raises ValueError: for a *content_type* that is empty or blank, or that no header can carry: one holding a line
+        break, which would end the header there and send the rest as another, a NUL, or a character outside ASCII.
     """
 
     content: bytes
     content_type: str = "application/json"
 
     def __post_init__(self) -> None:
-        """Refuse content that is not bytes, and a content type that is not a str."""
+        """Refuse content that is not bytes, and a content type that is no media type a header can carry."""
         check_kind("content", self.content, bytes, "the encoded body, bytes")
-        check_kind("content_type", self.content_type, str, "a media type, such as 'application/json'")
+        check_content_type("content_type", self.content_type)
+
+
+def check_content_type(option: str, value: str) -> None:
+    """Refuse *value*, the ``Content-Type`` *option* sends, unless it is a media type, as text a header can carry.
+
+    :raises TypeError: for a *value* that is not a ``str``.
+    :raises ValueError: for an empty or blank one, which names no media type (an empty ``Expect(accept=)`` is refused
+        the same way), and for one no header can carry, as :func:`~headgate._core.check_header_value` refuses it.
+    """
+    check_kind(option, value, str, "a media type, such as 'application/json'")
+    if not value.strip():
+        msg = f"{option_text(option)} takes a media type, such as 'application/json' (got {value!r})"
+        raise ValueError(msg)
+    check_header_value(option, value, "Content-Type")
 
 
 type Writer[T] = Callable[[T], EncodedBody]

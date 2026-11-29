@@ -20,7 +20,7 @@ from pydantic_core import ErrorDetails
 from pydantic_core.core_schema import ErrorType
 from typing_extensions import TypeForm
 
-from headgate._codec import decode_with, reader_for, writer_for
+from headgate._codec import decode_with, reader_for, refuse_type_name, writer_for
 from headgate._codec import drop_none as _drop_none
 from headgate._core import check_kind, type_text
 from headgate._failures import NESTED_TOO_DEEPLY
@@ -87,8 +87,10 @@ def _adapter[T](type_: TypeForm[T], verb: Literal["decode", "encode"]) -> TypeAd
     """Return the cached ``TypeAdapter`` for the type expression *type_*, typed by it, to *verb* its values with.
 
     :raises TypeError: for a type that holds a class pydantic has no schema for (a plain class, a msgspec struct),
-        naming the class, as the msgspec flavor refuses a class it does not know.
+        naming the class, as the msgspec flavor refuses a class it does not know; and for a type's name, a ``str``,
+        which pydantic would resolve in this module rather than the caller's, as the msgspec flavor refuses one.
     """
+    refuse_type_name("pydantic", verb, type_)
     try:
         # The cache key is the type expression itself, so the entry it returns was built from exactly ``TypeForm[T]``.
         return cast("TypeAdapter[T]", _cached_adapter(type_))
@@ -112,6 +114,17 @@ def _schemaless_name(type_: object, error: Exception) -> str:
         return type_.__name__
     found = _SCHEMALESS.search(str(error))
     return type_text(type_) if found is None else str(found[1]).rpartition(".")[2]
+
+
+def _unserializable(exc: PydanticSerializationError) -> str:
+    """Return the class pydantic says, in *exc*, it has no serializer for; raise *exc* as it is if it names none.
+
+    A serializer's own failure is pydantic's to word: no class of the value is at fault.
+    """
+    found = _UNSERIALIZABLE.match(str(exc))
+    if found is None:
+        raise exc
+    return str(found[1]).rpartition(".")[2]
 
 
 class PydanticCodec:
@@ -153,13 +166,26 @@ class PydanticCodec:
 
         With *drop_none*, ``None`` goes from nested dicts too, as :func:`to_builtins` drops it (``exclude_none`` would
         keep a ``dict[str, int | None]``'s), so the bytes match the msgspec flavor's.
+
+        The function raises ``TypeError`` naming the writer and the class for a value holding a class pydantic has no
+        serializer for, as the msgspec flavor's writer does, with pydantic's own error chained; a serializer's own
+        failure is raised as pydantic raised it.
         """
         adapter = _adapter(type_, "encode")
-        if not self._drop_none:
-            return functools.partial(adapter.dump_json, by_alias=True)
+        drop_none = self._drop_none
+        writer = f"headgate.pydantic.writer({type_text(type_)})"
 
         def encode(value: T) -> bytes:
-            return to_json(_drop_none(adapter.dump_python(value, mode="json", by_alias=True)))
+            try:
+                if drop_none:
+                    return to_json(_drop_none(adapter.dump_python(value, mode="json", by_alias=True)))
+                return adapter.dump_json(value, by_alias=True)
+            except PydanticSerializationError as exc:
+                msg = (
+                    f"{writer} cannot encode {_unserializable(exc)}, a class pydantic has no serializer for: declare "
+                    "it as a pydantic model or a dataclass, and use headgate.msgspec.writer for a msgspec.Struct"
+                )
+                raise TypeError(msg) from exc
 
         return encode
 
@@ -270,12 +296,10 @@ def to_builtins(value: object, *, drop_none: bool = False) -> object:
     try:
         out = to_jsonable_python(value, by_alias=True)
     except PydanticSerializationError as exc:
-        if (unknown := _UNSERIALIZABLE.match(str(exc))) is None:
-            raise
-        name = str(unknown[1]).rpartition(".")[2]
         msg = (
-            f"headgate.pydantic cannot convert {name} to builtins, a class pydantic has no serializer for: declare it "
-            "as a pydantic model or a dataclass, and use headgate.msgspec.to_builtins for a msgspec.Struct"
+            f"headgate.pydantic cannot convert {_unserializable(exc)} to builtins, a class pydantic has no serializer "
+            "for: declare it as a pydantic model or a dataclass, and use headgate.msgspec.to_builtins for a "
+            "msgspec.Struct"
         )
         raise TypeError(msg) from exc
     return _drop_none(out) if drop_none else out
