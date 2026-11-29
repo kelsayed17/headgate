@@ -26,6 +26,18 @@ change the public API; such changes are listed under **Changed** and **Removed**
   carried, and a `Cursor`, `Offset` or `PageNumber` walk of a URL with a query lost it once the walk added its
   parameter. httpx2 replaces a URL's query with `params=`; the client now merges `params=` into it as httpx2's
   `URL.copy_merge_params` does: the URL's parameters first, and a name `params=` gives too takes its values there.
+- A `Sunset` or `Deprecation` header naming a date on the last day `datetime` holds, in a zone west of UTC
+  (`Fri, 31 Dec 9999 23:59:59 -2359`), made a call on a client with observers raise a bare `OverflowError`: the date
+  runs past `datetime`'s range once converted to UTC, and that conversion was left out of the check that catches a
+  malformed date. Such a date is now treated as unreadable, as a malformed one is: the header is ignored and the call
+  succeeds.
+- A surviving 503 (or another status the retry policy re-sends) on a POST without an idempotency key read
+  `transient 503 for POST orders`, though the policy did not re-send it and the error is not `retryable`. The message
+  now says why, and so what would make it safe to re-send: `transient 503 for POST orders, not re-sent: a POST without
+  an idempotency key is not safe to send again`. A status the server marked `x-should-retry: false` keeps its
+  message, since no key would have had it re-sent.
+- `Form({})` was sent with no `Content-Type`, as no body at all, where a form with fields is sent as
+  `application/x-www-form-urlencoded`. It is now sent as an empty form: an empty body of that type.
 
 ## [0.13.3] - 2026-11-29
 

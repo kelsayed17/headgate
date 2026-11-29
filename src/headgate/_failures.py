@@ -414,20 +414,24 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
     summary, as it does for :func:`status_error`. The message calls the status ``transient`` when the retry policy
     counts it as a failure to re-send (:meth:`CallSite.retries_status`), and ``upstream`` otherwise (a 501, a 505). The
     error is retryable when the retry policy would re-send after *resp* (see :meth:`CallSite.details`): a 5xx outside
-    its ``statuses`` is not, nor is a 503 on a POST without an idempotency key. A 429's or 503's ``retry-after-ms`` or
-    ``Retry-After`` is its ``retry_after``.
+    its ``statuses`` is not, nor is a 503 on a POST without an idempotency key. When the call's method kept a transient
+    status from being re-sent, the message says so and names the remedy: ``transient 503 for POST orders, not re-sent:
+    a POST without an idempotency key is not safe to send again``; not when the server marked it ``x-should-retry:
+    false``, which no key would have re-sent. A 429's or 503's ``retry-after-ms`` or ``Retry-After`` is its
+    ``retry_after``.
     """
     code = resp.status_code
     kind = RateLimitError if code == httpx2.codes.TOO_MANY_REQUESTS else UpstreamStatusError
     problem = problem_of(resp)
-    wording = "transient" if site.retries_status(resp) else "upstream"
-    return kind(
-        f"{wording} {code} for {site.method} {site.url}",
-        status_code=code,
-        body=_summary(resp, problem),
-        problem=problem,
-        **site.details(resp, retry_after=retry_after_of(resp, now=site.wall_clock())),
-    )
+    details = site.details(resp, retry_after=retry_after_of(resp, now=site.wall_clock()))
+    failure = site.retries_status(resp)
+    message = f"{'transient' if failure else 'upstream'} {code} for {site.method} {site.url}"
+    # shortcut: "false" is read as the server's word, which no key overrides, even under a policy that ignores the
+    # header (CallSite does not carry respect_should_retry); carry it if such a policy's POSTs need the clause.
+    said_no = resp.headers.get("x-should-retry", "").strip().lower() == "false"
+    if failure and not details["retryable"] and not said_no:
+        message += f", not re-sent: a {site.method} without an idempotency key is not safe to send again"
+    return kind(message, status_code=code, body=_summary(resp, problem), problem=problem, **details)
 
 
 def mint_error(exc: Exception, *, source: str) -> Exception:

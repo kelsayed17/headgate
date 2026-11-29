@@ -185,7 +185,7 @@ async def _surviving_500() -> None:
 
 
 async def _surviving_503_on_a_post() -> None:
-    """Answer 503 to a POST without an idempotency key: transient, but not retryable."""
+    """Answer 503 to a POST without an idempotency key: transient, but not retryable, and the message says why."""
     async with _client(503) as client:
         await client.post("orders", expect=nothing, body=Json({"sku": "a"}))
 

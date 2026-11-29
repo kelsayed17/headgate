@@ -48,6 +48,7 @@ from headgate import (
     nothing,
 )
 from headgate._request_body import lowered
+from headgate.testing import FakeTransport
 from tests.support.wire import Script
 
 if TYPE_CHECKING:
@@ -95,6 +96,20 @@ async def test_each_body_is_sent_as_it_says(body: Body, content: bytes, content_
 
     sent = script.sent[0]
     assert (sent.content, sent.headers.get("content-type")) == (content, content_type)
+
+
+async def test_a_form_of_no_fields_is_sent_as_an_empty_form() -> None:
+    """Send ``Form({})`` as a form with nothing in it, under the form's ``Content-Type``, not as no body at all."""
+    fake = FakeTransport().reply("POST", "/orders", 204)
+    async with Client(base_url="https://api.example.test", http=HttpOptions(transport=fake)) as client:
+        await client.post("orders", expect=nothing, body=Form({}))
+
+    (sent,) = fake.calls
+    assert (sent.content, sent.headers.get("content-type"), sent.headers.get("content-length")) == (
+        b"",
+        "application/x-www-form-urlencoded",
+        "0",
+    )
 
 
 async def test_a_multipart_body_sends_its_files_and_fields() -> None:

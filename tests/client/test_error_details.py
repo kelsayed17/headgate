@@ -38,6 +38,7 @@ from headgate import (
 from headgate._core import CallContext
 from headgate.breaker import BreakerRegistry
 from headgate.errors import CircuitOpenError, Problem, RefusedError, ResponseParseError, ResponseTooLargeError
+from headgate.testing import FakeTransport
 from tests.support.breakers import failures
 from tests.support.wire import Script
 
@@ -199,11 +200,38 @@ async def test_a_post_without_a_key_that_survived_a_503_is_not_retryable() -> No
     assert raised.value.retryable is False
 
 
+async def test_a_post_without_a_key_that_survived_a_503_says_why_it_was_not_re_sent() -> None:
+    """Say the POST was not re-sent, though the policy re-sends a 503, and why: it carries no idempotency key."""
+    fake = FakeTransport().reply("POST", "/orders", 503)
+    client = Client(base_url=_BASE, policy=CallPolicy(rate=Rate.per_second(1000)), http=HttpOptions(transport=fake))
+    with pytest.raises(UpstreamStatusError) as raised:
+        await client.post("orders", expect=nothing, body=Json({"sku": "a"}))
+
+    assert str(raised.value) == (
+        "[api.example.test] transient 503 for POST orders, not re-sent: a POST without an idempotency key is not safe "
+        "to send again (status=503)"
+    )
+    assert len(fake.calls) == 1
+
+
 async def test_a_503_the_server_says_not_to_retry_is_not_retryable() -> None:
-    """Follow the server's ``x-should-retry: false``, as the retry policy does."""
+    """Follow the server's ``x-should-retry: false``, as the retry policy does, and blame no method in the message."""
     error = await _raised(_client(Script(httpx2.Response(503, headers={"x-should-retry": "false"}))))
 
     assert error.retryable is False
+    assert str(error) == "[api.example.test] transient 503 for GET orders (status=503)"
+
+
+async def test_a_post_the_server_says_not_to_retry_is_held_back_by_its_word_not_its_method() -> None:
+    """Word a POST's 503 marked ``x-should-retry: false`` as transient alone, reading the header as the policy does.
+
+    No idempotency key would have had it re-sent.
+    """
+    client = _client(Script(httpx2.Response(503, headers={"x-should-retry": " False "})))
+    with pytest.raises(UpstreamStatusError) as raised:
+        await client.post("orders", expect=nothing, body=Json({"sku": "a"}))
+
+    assert str(raised.value) == "[api.example.test] transient 503 for POST orders (status=503)"
 
 
 class _BrokenBody(httpx2.AsyncByteStream):
