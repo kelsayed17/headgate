@@ -6,6 +6,15 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-11-29
+
+Fixes found reviewing 0.13.0, most of them in how a request's body travels the stack, and one security fix. A body
+whose `Content-Length` misstates it is refused as it is sent, over every transport, where curl sent it as given. A
+body an auth's hook rewrites is what every copy of the request sends, framed by the client, and a credential carried
+in the body is sent again after a 401, as one in a header is. One behavior changes: a 307 or 308 that leads a signed
+request to an origin the client does not trust is followed, unsigned, with the call's own request, since nothing
+`sign` wrote is ever sent there.
+
 ### Security
 
 - A request whose `Content-Length` was not its body's length went out over curl as given, with the whole body after
@@ -2233,7 +2242,8 @@ Python 3.14.
 - The `headgate.msgspec` and `headgate.pydantic` codec flavors, the optional `AsyncCurlTransport` (`headgate[curl]`),
   `headgate.health` snapshots and `headgate.policy.policy_disabled()`.
 
-[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/kelsayed17/headgate/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/kelsayed17/headgate/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/kelsayed17/headgate/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/kelsayed17/headgate/compare/v0.11.0...v0.12.0

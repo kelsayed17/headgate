@@ -286,7 +286,7 @@ wheels = [
 
 [[package]]
 name = "headgate"
-version = "0.13.0"
+version = "0.13.1"
 source = { editable = "." }
 dependencies = [
     { name = "hishel" },
