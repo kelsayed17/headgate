@@ -192,6 +192,17 @@ _PAGERS: Final[list[tuple[str, Callable[[], object], str]]] = [
         "offset",
     ),
     ("cursor-write", lambda: Cursor(_PAGE, items=_items, next=str, param="c", write=cast("Any", "json")), "write"),
+    # A required hook given None, which only total= and write= take.
+    ("cursor-items-none", lambda: Cursor(_PAGE, items=cast("Any", None), next=str, param="c"), "items"),
+    ("cursor-next-none", lambda: Cursor(_PAGE, items=_items, next=cast("Any", None), param="c"), "next"),
+    ("next-next-none", lambda: NextUrl(_PAGE, items=_items, next=cast("Any", None)), "next"),
+    ("number-more-none", lambda: PageNumber(_PAGE, items=_items, more=cast("Any", None)), "more"),
+    ("body-cursor-put-none", lambda: BodyCursor(_PAGE, items=_items, next=str, put=cast("Any", None)), "put"),
+    (
+        "body-offset-offset-none",
+        lambda: BodyOffset(_PAGE, items=_items, page_size=5, offset=cast("Any", None), put=max),
+        "offset",
+    ),
 ]
 
 

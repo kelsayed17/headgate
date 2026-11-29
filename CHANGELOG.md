@@ -96,6 +96,27 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - `FakeTransport.closed` is a read-only property, as `calls` is: an assignment (`fake.closed = "yes"`) stuck, so a test
   could read back what it wrote rather than what the client did. It now raises `AttributeError`. Read it as before,
   and build a new `FakeTransport` where a test reset it.
+- `Offset` and `PageNumber` read where a walk starts from its `params=` alone: `paginate("items?page=3",
+  pager=PageNumber(...))` walked from page 1, sending `?page=1`, `?page=2`, the URL's own `page=3` dropped as a name
+  the params then gave, and `"rows?offset=4&limit=2"` under `Offset(page_size=3, size_param="limit")` sent
+  `offset=0&limit=3`, losing both the start and the page size. When `params=` do not give it, the walk now starts at
+  the URL's own value, as a verb would send it, and keeps a page size the URL gives under `size_param`; a value there
+  that is no number raises `ValueError` from `paginate`, as one in `params=` does. To start elsewhere than the URL
+  says, give the start in `params=`, which a name both give takes.
+- A pager of your own whose `page_items` returns text, a `str` or `bytes`, walked its characters as items (`"abc"` as
+  `"a"`, `"b"`, `"c"`, and `b"ab"` as `97`, `98`), where a strategy's `items=` refuses the same. It now raises
+  `TypeError` from the walk, naming it as `Class.page_items()`, as a mapping does: return a list of the items,
+  `[text]` where the text is the one item.
+- `params=` that give a name an empty list or tuple kept the URL's own pairs of that name: `get("items?tag=x&n=1",
+  params={"tag": []})` sent `/items?tag=x&n=1`, though a name both give takes the params' values. The URL's pairs of
+  every name `params=` give are now dropped, with values or without, so that call sends `/items?n=1`, as does a walk's
+  page. To keep the URL's `tag=x`, leave `tag` out of `params=`.
+- A `BodyCursor` or `BodyOffset` `put=` that returned the body it was given was taken. One that sets the key and hands
+  the dict back (`body["cursor"] = cursor; return body`) changed the caller's `payload=` in place, so iterating the
+  same walk again started at the later cursor: against a real server its first pages were skipped silently, and on a
+  fake it ended as a pagination loop naming no cause. Such a `put` now raises `TypeError` at the first page it
+  rewrites, saying to return a new body: write `{**body, "cursor": cursor}`, or `msgspec.structs.replace(body,
+  cursor=cursor)` for a struct.
 
 ### Fixed
 
@@ -166,6 +187,33 @@ change the public API; such changes are listed under **Changed** and **Removed**
   say why a call the event loop's timer cuts off under a `TestClock` reports `deadline exceeded after 0s`: its error
   reports the time on the clock, as its events and history do, and the clock did not move while the timer ran the
   deadline's seconds in real time. It now says both.
+- A walk's pagination-loop error and its `PageLimitError` named the pager's URL as written, without its params:
+  `pagination loop: the page after page 2 repeats an earlier page's request (v1/items)` left out the very cursor that
+  repeats. Both now name the request as a verb sends it, its params merged into the URL's own query
+  (`v1/items?kind=a&after=same`), in the message and in `url`, as the repeated-body error names the URL it sent. A
+  next-page URL that cannot be fetched is named by the request of the page whose response named it, where a pager's
+  `str` next URL that httpx2 could not parse was named by itself.
+- A required pager hook given `None` was taken where the pager was built, and the walk failed at its first page with
+  Python's `TypeError: 'NoneType' object is not callable`: `Cursor(items=None)`, `next=None` on a `Cursor`, `NextUrl`
+  or `BodyCursor`, `PageNumber(more=None)`, and `put=None` or `offset=None` on a `BodyCursor` or `BodyOffset`. Each
+  now raises `TypeError` where the pager is built, naming the hook, as one that is no function does:
+  `items= takes a function returning a page's items (got NoneType)`. `total=` and `write=` still take `None`.
+- A next URL from the wire whose scheme has no host (`file:`, `mailto:`, `data:`, `javascript:`, `urn:`), under
+  `NextUrl`, `LinkHeader` or a pager of your own, raised `TypeError: a relative httpx2.URL skips escaping: write a
+  t-string...`, outside the `ClientError` tree and blaming the caller for data the server sent. Such a URL now raises
+  `ClientError` before anything is sent to it, as a next URL that does not parse does, naming the page whose response
+  named it and the scheme: `invalid next-page URL after page 1: 'file:/etc/passwd' has the scheme 'file' and no host,
+  where a walk fetches only http and https URLs with a host`. So does one with a host and a scheme other than http and
+  https, which reached the transport: `ftp://files.example/x` failed as `TransportError`.
+- A pager of your own whose `counts_pages` is no `bool` (`counts_pages = 1`) was walked as one that does not count its
+  pages, since the walk read `counts_pages is True`: the repeated-body loop guard was off, and a server that ignores
+  the paging ran the walk to `max_pages=`. It now raises `TypeError` from `paginate`, naming `Class.counts_pages` and
+  the type it got: write `counts_pages: ClassVar[bool] = True`.
+- The pagination guide said to leave the writer out of a `Cursor` or `Offset` walk of POSTs whose body is builtins,
+  sent as JSON, which runs but does not type-check: `Cursor(reader(Page), ...)` is a `Cursor[Item, Page, None]`, a
+  pager of GETs, so ty refuses it beside `payload={"q": "a"}`. The guide and the `Cursor` and `Offset` docstrings now
+  say to name the body's type in the pager's, building a `Cursor[Item, Page, dict[str, object]]`, and to pass a body
+  of that type.
 
 ## [0.14.0] - 2026-11-29
 

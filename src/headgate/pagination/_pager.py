@@ -21,7 +21,8 @@ lambda is a type error. The client does the fetching (:meth:`Client.paginate
 A pager returns a next-page URL from the wire as an ``httpx2.URL``, absolute or relative, and the walk resolves it
 against the URL that answered and sends it as an absolute URL, which the client treats like any other: credentials go
 only to the origins the client trusts. A next page that would take an ``https`` walk down to plain ``http`` is refused,
-as a redirect would be. Both are the walk's, so they hold for every pager.
+as a redirect would be, and one that is no http or https URL with a host (``file:``, ``mailto:``) raises
+``ClientError``, as the server's bad data. Both are the walk's, so they hold for every pager.
 """
 
 from abc import ABC, abstractmethod
@@ -29,14 +30,14 @@ from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Ite
 from dataclasses import KW_ONLY, dataclass, replace
 from string.templatelib import Template
 from types import MappingProxyType
-from typing import ClassVar, Final, Protocol, cast, final, override
+from typing import ClassVar, Final, Protocol, final, override
 
 import httpx2
 
 from headgate._core import check_callable, check_int, check_kind, named, sealed
 from headgate._request_body import EncodedBody, Writer, query_values
 from headgate._responses import Expect, Reader
-from headgate._url import CallUrl
+from headgate._url import CallUrl, render_path
 from headgate.pagination._link import next_link
 
 __all__ = [
@@ -126,7 +127,7 @@ class Pager[I, P, B = None](Protocol):
         ...
 
     def page_items(self, page: P) -> Iterable[I]:
-        """Return the items on *page*: any iterable but a mapping, whose keys the walk would yield as items.
+        """Return the items on *page*: any iterable but text or a mapping, whose characters or keys would be walked.
 
         Anything else raises ``TypeError`` from the walk, naming it.
         """
@@ -167,7 +168,8 @@ class WritingPager[I, P, B](ABC):
     #: never repeat, so the walk refuses a page with items whose body repeats an earlier page's. A pager that reads its
     #: next request (a cursor, a link) keeps the default ``False``: an identical body gives it an identical next
     #: request, which the walk's repeated-request check refuses, and two pages of identical data are walked. The walk
-    #: reads it from any pager, by its shape too, defaulting to ``False``.
+    #: reads it from any pager, by its shape too, defaulting to ``False``, and ``paginate`` refuses one that is no
+    #: ``bool`` with ``TypeError``.
     counts_pages: ClassVar[bool] = False
 
     @abstractmethod
@@ -194,18 +196,23 @@ _HOOKS: Final = {
     "write": "a writer, such as a flavor's writer(Query), or None to send builtins as JSON",
 }
 
+#: The hooks a strategy may be given ``None`` for; every other hook it has is required.
+_OPTIONAL_HOOKS: Final = frozenset({"total", "write"})
+
 
 def _check_pager(pager: object) -> None:
     """Refuse a built-in *pager* whose reader, hooks, numbers or names are of the wrong kind, naming the field.
 
-    A pager is a value built at import, so a page reader passed in the wrong place, or a hook that is not a function,
-    fails there rather than at the first page of the first walk. A class as ``write`` is refused too, as ``Reader``
-    refuses one: calling it builds an instance of it, never the ``EncodedBody`` a writer returns.
+    A pager is a value built at import, so a page reader passed in the wrong place, or a hook that is not a function
+    (``None`` for a required one included), fails there rather than at the first page of the first walk. A class as
+    ``write`` is refused too, as ``Reader`` refuses one: calling it builds an instance of it, never the
+    ``EncodedBody`` a writer returns.
     """
     read: object = getattr(pager, "read", None)
     check_kind("read", read, (Reader, Expect), "the page reader, a Reader or an Expect, such as reader(Page)")
     for name, wanted in _HOOKS.items():
-        if (hook := getattr(pager, name, None)) is not None:
+        hook = getattr(pager, name, None)
+        if hook is not None or (hasattr(pager, name) and name not in _OPTIONAL_HOOKS):
             check_callable(name, hook, wanted)
     if isinstance(write := getattr(pager, "write", None), type):
         msg = (
@@ -279,6 +286,18 @@ def refuse_mapping(hook: str, items: object, wanted: str) -> None:
         raise TypeError(msg)
 
 
+def refuse_text(hook: str, items: object, wanted: str) -> None:
+    """Refuse *items*, what *hook* returned as a page's items, when it is text, whose characters the walk would yield.
+
+    Text is a ``str`` or ``bytes``, which iterate as one-character strings and as ints.
+
+    :raises TypeError: naming *hook*, what it returns (*wanted*) and what it returned.
+    """
+    if isinstance(items, str | bytes):
+        msg = f"{hook} returns {wanted}, not text, whose characters would be walked as items (got {named(items)})"
+        raise TypeError(msg)
+
+
 def _items_of[I, P](items: Callable[[P], Sequence[I]], page: P) -> Sequence[I]:
     """Return the items a built-in strategy's *items* reads from *page*, refusing what it cannot count them in.
 
@@ -288,12 +307,10 @@ def _items_of[I, P](items: Callable[[P], Sequence[I]], page: P) -> Sequence[I]:
     :raises TypeError: naming ``items=``, for anything that is not a collection of items.
     """
     found = items(page)
-    if isinstance(found, str | bytes):
-        msg = f"items= returns {_SEQUENCE}, not text, whose characters would be walked as items (got {named(found)})"
-        raise TypeError(msg)
+    refuse_text("items=", found, _SEQUENCE)
     refuse_mapping("items=", found, _SEQUENCE)
     returned("items=", found, Collection, _SEQUENCE, optional=False)
-    return cast("Sequence[I]", found)
+    return found
 
 
 def written[B](write: Writer[B], payload: B) -> EncodedBody:
@@ -330,10 +347,13 @@ def _last[P](page: P, count: int, page_size: int, total: Callable[[P], int | Non
 def _position[B](request: PageRequest[B], param: str, default: int, what: str, *, minimum: int = 0) -> int:
     """Return the number *request* carries under *param* (an int, or a string of digits), else *default*.
 
+    It is read where a verb would send it from: the params, when they name *param*, else the URL's own query.
+
     :raises ValueError: for a value that is neither, or is below *minimum*, naming it *what* (``"a page number"``,
         ``"an offset"``, ``"a page size"``).
     """
-    value = (request.params or {}).get(param)
+    params = request.params or {}
+    value = params[param] if param in params else _own_query(request.url).get(param)
     if value is None:
         return default
     if isinstance(value, str) and value.isascii() and value.isdecimal() and int(value) >= minimum:
@@ -342,6 +362,17 @@ def _position[B](request: PageRequest[B], param: str, default: int, what: str, *
         return value
     msg = f"{param} must be {what}, an int >= {minimum} or a string of its digits (got {value!r})"
     raise ValueError(msg)
+
+
+def _own_query(url: CallUrl) -> httpx2.QueryParams:
+    """Return the query *url* carries as written, a template's as it renders; none for a URL httpx2 cannot parse.
+
+    The client refuses such a URL where the walk sends it, as it refuses a verb's.
+    """
+    try:
+        return httpx2.URL(render_path(url) if isinstance(url, Template) else url).params
+    except httpx2.InvalidURL:
+        return httpx2.QueryParams()
 
 
 def _wire_url(target: str) -> PageRequest:
@@ -364,6 +395,25 @@ def _posted[B](request: PageRequest[B], pager: str) -> B:
     return request.payload
 
 
+def _new_body[B](body: B, following: B, name: str) -> B:
+    """Return *following*, what ``put=`` returned for the page after *body*'s, refusing a coroutine or *body* itself.
+
+    Each iteration of the walk starts from the caller's ``payload=``, so a ``put`` that hands back the body it was
+    given, changed in place, starts the next one at a later page; one that changed nothing asks for the same page.
+
+    :raises TypeError: naming ``put=``: for an ``async def`` one, as :func:`_synchronous` does, and for *body* itself,
+        saying to return a new body with its *name* (``cursor``, ``offset``) set.
+    """
+    if _synchronous("put=", following) is body:
+        msg = (
+            "put= returns a new body for the next page, leaving the one it was given alone, since each iteration of "
+            f'the walk starts from payload= (got the body it was given): return a new one, such as {{**body, "{name}": '
+            f"{name}}}"
+        )
+        raise TypeError(msg)
+    return following
+
+
 @dataclass(frozen=True, slots=True)
 class Cursor[I, P, B = None](WritingPager[I, P, B]):
     """Pages linked by an opaque cursor: ``next`` reads it from a page, and it is sent back as the query ``param``.
@@ -372,7 +422,9 @@ class Cursor[I, P, B = None](WritingPager[I, P, B]):
     while returning nothing makes no progress. Set ``stop_on_empty=False`` for an endpoint that sends empty pages
     mid-walk. ``B`` is the type of the request body for a walk of POSTs (``Cursor[Item, Page, Query]``), and
     ``None`` for a walk of GETs. ``write`` encodes the walk's ``payload=`` on each page (a flavor's ``writer``); a walk
-    of POSTs without one sends it as JSON, and a walk of GETs leaves it unused.
+    of POSTs without one sends it as JSON, and a walk of GETs leaves it unused. Without a writer, nothing names ``B``
+    to a type checker, so a walk of POSTs of builtins names it in the pager's type:
+    ``Cursor[Item, Page, dict[str, object]](reader(Page), ...)``.
     """
 
     read: Reader[P] | Expect[P]
@@ -420,19 +472,20 @@ class Offset[I, P, B = None](WritingPager[I, P, B]):
     """Pages of at most ``page_size`` items, addressed by the offset of their first item, sent as the query ``param``.
 
     ``start`` is the offset of the collection's first item (0, or 1 for a 1-based API). The walk starts at the offset
-    the caller's own ``params=`` give under ``param`` (an int, or a string of digits), or at ``start`` when they give
-    none, and advances by the number of items each page held. A page holding fewer than ``page_size`` items (or none)
-    is the last. With ``total``, the number of items the whole collection holds, read from a page, the walk instead
-    ends once it has passed that many items from ``start``, or at an empty page: a walk whose items fill its last page
-    ends there instead of fetching an empty page past it, and one whose server caps pages below ``page_size`` is
-    walked to the end. ``total`` returns ``None`` for a page that states no exact total (one reported as "at least"),
-    which leaves the walk to end at a short page. ``B`` is the type of the request body for a walk of POSTs, and
-    ``write`` its writer, as on :class:`Cursor`.
+    the caller gives under ``param`` (an int, or a string of digits), in ``params=`` or else in the URL's own query, as
+    a verb would send it, or at ``start`` when neither gives one, and advances by the number of items each page held.
+    A page holding fewer than ``page_size`` items (or none) is the last. With ``total``, the number of items the whole
+    collection holds, read from a page, the walk instead ends once it has passed that many items from ``start``, or at
+    an empty page: a walk whose items fill its last page ends there instead of fetching an empty page past it, and one
+    whose server caps pages below ``page_size`` is walked to the end. ``total`` returns ``None`` for a page that states
+    no exact total (one reported as "at least"), which leaves the walk to end at a short page. ``B`` is the type of the
+    request body for a walk of POSTs, and ``write`` its writer, as on :class:`Cursor`: a walk of POSTs of builtins,
+    with no writer, names ``B`` in the pager's type, ``Offset[Item, Page, dict[str, object]](reader(Page), ...)``.
 
     The page size goes out under ``size_param``, whatever name the endpoint uses (``limit``, ``per_page``, SODA's
-    ``$limit``). The caller's own size there, an int of at least 1 or a string of digits, is sent and stepped by;
-    without one, ``page_size`` is sent. Without ``size_param``, the page size is the caller's to send in ``params=``,
-    and the walk steps by ``page_size``.
+    ``$limit``). The caller's own size there, an int of at least 1 or a string of digits, in ``params=`` or else in the
+    URL's own query, is sent and stepped by; without one, ``page_size`` is sent. Without ``size_param``, the page size
+    is the caller's to send, and the walk steps by ``page_size``.
     """
 
     counts_pages: ClassVar[bool] = True
@@ -509,13 +562,14 @@ class Offset[I, P, B = None](WritingPager[I, P, B]):
 class PageNumber[I, P, B = None](WritingPager[I, P, B]):
     """Pages addressed by number, sent as the query ``param``: page *n* + 1 follows page *n* while ``more`` says so.
 
-    The walk starts at the page number the caller's own ``params=`` give under ``param`` (an int, or a string of
-    digits), or at ``start`` (1) when they give none, which is then sent. ``more`` reads from a page whether another
-    follows it: a ``next`` link read as a yes or no, a page count, a ``has_more`` flag. Because the next request is
-    the caller's own with the number advanced, every page keeps the caller's URL and query, even where the page links
-    to its successor, and a host or path in such a link is never fetched. The last page is the one for which ``more``
-    returns ``False``, or one with no items (``stop_on_empty=False`` asks for the page after an empty one). ``B`` is
-    the type of the request body for a walk of POSTs, and ``write`` its writer, as on :class:`Cursor`.
+    The walk starts at the page number the caller gives under ``param`` (an int, or a string of digits), in
+    ``params=`` or else in the URL's own query, or at ``start`` (1) when neither gives one, which is then sent.
+    ``more`` reads from a page whether another follows it: a ``next`` link read as a yes or no, a page count, a
+    ``has_more`` flag. Because the next request is the caller's own with the number advanced, every page keeps the
+    caller's URL and query, even where the page links to its successor, and a host or path in such a link is never
+    fetched. The last page is the one for which ``more`` returns ``False``, or one with no items
+    (``stop_on_empty=False`` asks for the page after an empty one). ``B`` is the type of the request body for a walk of
+    POSTs, and ``write`` its writer, as on :class:`Cursor`.
     """
 
     counts_pages: ClassVar[bool] = True
@@ -655,8 +709,10 @@ class BodyCursor[I, P, B](WritingPager[I, P, B]):
 
     For an endpoint that takes its search as a request body (a search API, a JSON-RPC call): the walk POSTs the
     ``payload=`` the caller passed ``paginate``, and each next page POSTs ``put(body, cursor)``, the same body carrying
-    the cursor ``next`` read from the page. ``put`` returns a new body, leaving the one it was given as it was.
-    ``write`` encodes each page's body (a flavor's ``writer``); without it the body is sent as JSON, so it is builtins.
+    the cursor ``next`` read from the page. ``put`` returns a new body, leaving the one it was given as it was, since
+    each iteration of the walk starts from the caller's ``payload=``: one that returns the body it was given raises
+    ``TypeError`` at the first page it rewrites. ``write`` encodes each page's body (a flavor's ``writer``); without it
+    the body is sent as JSON, so it is builtins.
     The last page is the one whose ``next`` returns ``None`` or ``""``, or one with no items (``stop_on_empty=False``
     follows the cursor past an empty page).
     """
@@ -700,19 +756,20 @@ class BodyCursor[I, P, B](WritingPager[I, P, B]):
         returned("next=", cursor, str, _CURSOR)
         if cursor is None or not cursor:
             return None
-        return request.with_payload(_synchronous("put=", self.put(_posted(request, "BodyCursor"), cursor)))
+        body = _posted(request, "BodyCursor")
+        return request.with_payload(_new_body(body, self.put(body, cursor), "cursor"))
 
 
 @dataclass(frozen=True, slots=True)
 class BodyOffset[I, P, B](WritingPager[I, P, B]):
     """Pages of at most ``page_size`` items, addressed by the offset of their first item, carried in the POSTed body.
 
-    ``offset`` reads the offset from a body and ``put`` returns a new body at another one. The walk starts at the
-    offset the first request's body carries, and advances by the number of items each page held. A page holding fewer
-    than ``page_size`` items (or none) is the last; with ``total``, the walk ends as on :class:`Offset`, counting from
-    offset 0. The
-    page size itself is the caller's to put in the body, as it is the caller's to put in :class:`Offset`'s query.
-    ``write`` encodes each page's body, as for :class:`BodyCursor`.
+    ``offset`` reads the offset from a body and ``put`` returns a new body at another one, never the body it was given,
+    as on :class:`BodyCursor`. The walk starts at the offset the first request's body carries, and advances by the
+    number of items each page held. A page holding fewer than ``page_size`` items (or none) is the last; with
+    ``total``, the walk ends as on :class:`Offset`, counting from offset 0. The page size itself is the caller's to put
+    in the body, as it is the caller's to put in :class:`Offset`'s query. ``write`` encodes each page's body, as for
+    :class:`BodyCursor`.
     """
 
     counts_pages: ClassVar[bool] = True
@@ -762,7 +819,7 @@ class BodyOffset[I, P, B](WritingPager[I, P, B]):
         following = self._offset_of(body) + count
         if _last(page, count, self.page_size, self.total, following):
             return None
-        return request.with_payload(_synchronous("put=", self.put(body, following)))
+        return request.with_payload(_new_body(body, self.put(body, following), "offset"))
 
     def _offset_of(self, body: B) -> int:
         """Return the offset ``offset`` reads from *body*, refusing what is not an ``int``, naming ``offset=``."""

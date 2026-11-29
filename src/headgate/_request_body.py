@@ -52,6 +52,7 @@ __all__ = [
     "lowered",
     "query_values",
     "wire_fields",
+    "wire_pairs",
     "wire_value",
 ]
 
@@ -99,6 +100,19 @@ def query_values(params: Mapping[str, object]) -> Mapping[str, object]:
     if not isinstance(params, httpx2.QueryParams):
         return params
     return {key: values if len(values := params.get_list(key)) > 1 else values[0] for key in params}
+
+
+def wire_pairs(params: Mapping[str, object]) -> list[tuple[str, WireValue]]:
+    """Flatten *params* into the ``(key, value)`` pairs httpx2 encodes: a list or tuple repeats its key.
+
+    :raises TypeError: for a value with no wire meaning (see :func:`wire_value`), a list or tuple inside another among
+        them, before anything is sent.
+    """
+    pairs: list[tuple[str, WireValue]] = []
+    for key, value in query_values(params).items():
+        items = value if isinstance(value, list | tuple) else (value,)
+        pairs.extend((key, wire_value("params=", key, item)) for item in items)
+    return pairs
 
 
 def wire_fields(option: str, fields: Mapping[str, object], *, raw: bool = False) -> dict[str, object]:

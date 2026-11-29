@@ -389,6 +389,16 @@ async def test_params_replace_the_urls_own_parameters_of_their_names_compared_de
     assert wire.last.url.raw_path == b"/items?%FA=x&n=1;m=2&limit=10&a+b=2"
 
 
+@pytest.mark.parametrize("values", [[], ()], ids=["list", "tuple"])
+async def test_params_that_give_a_name_no_values_drop_the_urls_own(values: object) -> None:
+    """Drop the URL's own pairs of a name ``params=`` give with no values: a name both give takes the params' values."""
+    wire = _Wire()
+    async with _client(wire) as c:
+        await c.get("items?tag=x&n=1&tag=y", expect=nothing, params={"tag": values})
+
+    assert wire.last.url.raw_path == b"/items?n=1"
+
+
 @pytest.mark.parametrize("url", ["items?ids=a,b", "items?"], ids=["a-query", "an-empty-query"])
 async def test_params_that_add_nothing_leave_the_urls_own_query_as_written(url: LiteralString) -> None:
     """Send the URL's own query byte for byte when ``params=`` adds no parameter, as a call without them does."""

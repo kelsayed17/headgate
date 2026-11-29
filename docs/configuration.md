@@ -340,10 +340,11 @@ text first, with `json.dumps` or the API's own format.
 
 A URL with a query of its own keeps it as written, less each parameter whose name `params=` gives too, and `params=`
 follow it, encoded as httpx2 encodes them: `get("items?limit=5&status=open", expect=..., params={"limit": 10})` sends
-`items?status=open&limit=10`. A name is compared decoded (`li%6Dit` is `limit`, and a `+` a space), and nothing else in
-the URL's query is decoded or encoded again, so a percent-escape that is not UTF-8 (`q=r%E9sum%E9`), a name with no
-value (`?uploads`) and a `;` go out as the URL has them. Without `params=`, or with `params=` that add no parameter,
-the URL goes out as written. A `QueryParamAuth` adds its parameters after the query the same way, and the credential
+`items?status=open&limit=10`. A name `params=` give with no values, `params={"tag": []}`, drops the URL's own `tag`
+and sends none; to keep the URL's, leave the name out of `params=`. A name is compared decoded (`li%6Dit` is `limit`,
+and a `+` a space), and nothing else in the URL's query is decoded or encoded again, so a percent-escape that is not
+UTF-8 (`q=r%E9sum%E9`), a name with no value (`?uploads`) and a `;` go out as the URL has them. Without `params=`, or
+with `params={}`, the URL goes out as written. A `QueryParamAuth` adds its parameters after the query the same way, and the credential
 guard takes a declared one off a request to another origin the same way, so neither changes the rest of the query.
 The guard compares a name exactly, case included, after decoding it: `api%5Fkey` is `api_key`, but `APIKEY` is not
 `apiKey`, so a link to another origin that echoes the key under another case carries it there, and that origin's own

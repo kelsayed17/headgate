@@ -122,12 +122,10 @@ from headgate._request_body import (
     Body,
     EncodedBody,
     Lowered,
-    WireValue,
     Writer,
     encoded_json,
     lowered,
-    query_values,
-    wire_value,
+    wire_pairs,
 )
 from headgate._responses import Expect, Reader, ResponseCheck, accepts, reader_hint, with_answers
 from headgate._stack import (
@@ -961,7 +959,7 @@ class Client:
             msg = f"the client of {self._source} has a response_check=, so no call may follow redirects"
             raise ValueError(msg)
         body = lowered(options.get("body"))
-        pairs = _query_pairs(options.get("params") or {})
+        pairs = wire_pairs(options.get("params") or {})
         try:
             request = self._http_client.build_request(
                 call.method,
@@ -973,7 +971,7 @@ class Client:
                 timeout=httpx_timeout(self._timeout, options.get("timeout")),
             )
             # httpx2 would replace the URL's query with params=: it is kept as written, less the names they give.
-            request.url = with_query_pairs(without_query_names(request.url, {name for name, _ in pairs}), pairs)
+            request.url = with_query_pairs(without_query_names(request.url, options.get("params") or {}), pairs)
         except httpx2.InvalidURL as exc:
             raise _invalid_url(exc, CallSite(self._source, call.method, log_url)) from exc
         content_type = body.content_type if body.content_type is not None else _encoded_type(request, body)
@@ -1490,19 +1488,6 @@ def _registry_of(policy: CallPolicy, timing: Timing) -> BreakerRegistry | None:
     # A registry reads the current timing when it is built: this one is built on the client's.
     with timing_override(timing):
         return BreakerRegistry(breaker)
-
-
-def _query_pairs(params: Mapping[str, object]) -> list[tuple[str, WireValue]]:
-    """Flatten *params* into the ``(key, value)`` pairs httpx2 encodes: a list or tuple repeats its key.
-
-    :raises TypeError: for a value with no wire meaning (see :func:`~headgate._request_body.wire_value`), a list or
-        tuple inside another among them, before anything is sent.
-    """
-    pairs: list[tuple[str, WireValue]] = []
-    for key, value in query_values(params).items():
-        items = value if isinstance(value, list | tuple) else (value,)
-        pairs.extend((key, wire_value("params=", key, item)) for item in items)
-    return pairs
 
 
 def _encoded_type(request: httpx2.Request, body: Lowered) -> str | None:

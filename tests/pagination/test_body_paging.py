@@ -236,6 +236,62 @@ async def test_a_body_without_a_writer_is_sent_as_json() -> None:
     assert call == {"method": "tools/call", "params": {"name": "orders", "arguments": {"state": "open"}}}
 
 
+def _cursor_in_place(body: dict[str, object], cursor: str) -> dict[str, object]:
+    """Set *cursor* in *body* itself and hand it back, as the obvious spelling for a dict does."""
+    body["cursor"] = cursor
+    return body
+
+
+def _offset_in_place(body: dict[str, object], offset: int) -> dict[str, object]:
+    """Set *offset* in *body* itself and hand it back."""
+    body["offset"] = offset
+    return body
+
+
+def _offset_in(body: dict[str, object]) -> int:
+    """Return the offset *body* carries."""
+    return cast("int", body["offset"])
+
+
+@pytest.mark.parametrize(
+    ("pager", "name"),
+    [
+        (
+            BodyCursor[Item, Page, dict[str, object]](
+                reader(Page), items=items_of, next=cursor_of, put=_cursor_in_place
+            ),
+            "cursor",
+        ),
+        (
+            BodyOffset[Item, Page, dict[str, object]](
+                reader(Page), items=items_of, page_size=2, offset=_offset_in, put=_offset_in_place
+            ),
+            "offset",
+        ),
+    ],
+    ids=["body-cursor", "body-offset"],
+)
+async def test_a_put_that_returns_the_body_it_was_given_is_refused(
+    pager: Pager[Item, Page, dict[str, object]], name: str
+) -> None:
+    """Refuse a ``put=`` that hands back the body it was given, at the first page it rewrites.
+
+    Changed in place, the body is the caller's ``payload=``, so iterating the walk again would start from the page it
+    reached; unchanged, it would ask for the same page again.
+    """
+    api = _Api(lambda request: _page(request, [1, 2], "b"))
+    query: dict[str, object] = {"kind": "a", "offset": 0}
+    refusal = (
+        r"^put= returns a new body for the next page, leaving the one it was given alone, since each iteration of the "
+        rf"walk starts from payload= \(got the body it was given\): return a new one, such as \{{\*\*body, "
+        rf'"{name}": {name}\}}$'
+    )
+
+    with pytest.raises(TypeError, match=refusal):
+        await api.client().paginate("search", payload=query, pager=pager).collect()
+    assert len(api.sent) == 1, "no page past the first is fetched"
+
+
 async def test_a_query_cursor_walk_can_post_a_body() -> None:
     """Page a POST by a query-parameter cursor, sending the same body with every page."""
 
