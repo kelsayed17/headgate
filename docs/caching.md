@@ -87,15 +87,18 @@ process, of the auth's class and `credential_identity()`, of any other credentia
 view (`with_options(headers=...)`), whatever it is, since a static key, or one tenant's, is often configured there. A call that sends the auth's own header or parameter itself
 (`headers={"Authorization": ...}` beside a `BearerAuth`), which the auth then leaves alone, is partitioned by the value
 it sent too. A key a call sends in a header nothing declares and neither the client nor its view sets (one call's `X-Api-Key`) is
-not part of the partition: declare it in an auth, or have the response name it in `Vary`. A middleware whose
-credential changes on every request implements `credential_identity()` too, and is then partitioned by that, as an
-auth is. Labels can be neither reversed nor compared across processes, and every header a stored request keeps is a
-digest under the same per-process key, `Accept` included, which every lookup compares, so no entry in a persistent
-storage is found again after a restart: each expires by its TTL. Processes forked from one that had imported headgate
-share its key, though, so they find each other's entries: of a credential told by its value (a static key) whenever
-their clients were built, unguarded or with the default guard; and of an auth that is its own identity (a
-`CachedTokenAuth` or a `SigningAuth`, by default) only when that identity was drawn before the fork, which a client with
-a cache built on it does (and, for a `CachedTokenAuth`, any use of it, `seed()` included).
+not part of the partition: declare it in an auth, or have the response name it in `Vary`. A middleware that stamps
+one credential on every request in a form that changes each time (a signature under one key) implements
+`credential_identity()` too, returning that credential's secret material, and is then partitioned by it, as an auth
+is. The client reads it once, as it is built, so it names that one credential: a middleware whose credential differs
+by caller (each tenant's key, read from a `ContextVar`) leaves `credential_identity()` out, and is partitioned by the
+value it stamps on each request. Labels can be neither reversed nor compared across processes, and every header a
+stored request keeps is a digest under the same per-process key, `Accept` included, which every lookup compares, so
+no entry in a persistent storage is found again after a restart: each expires by its TTL. Processes forked from one
+that had imported headgate share its key, though, so they find each other's entries: of a credential told by its
+value (a static key) whenever their clients were built, unguarded or with the default guard; and of an auth that is
+its own identity (a `CachedTokenAuth` or a `SigningAuth`, by default) only when that identity was drawn before the
+fork, which a client with a cache built on it does (and, for a `CachedTokenAuth`, any use of it, `seed()` included).
 
 A `CachedTokenAuth` partitions by the long-lived credential, not the short-lived token, so a refresh keeps its entries.
 By default each instance is its own identity; override `credential_identity()` to return the credential's secret

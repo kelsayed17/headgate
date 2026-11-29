@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Protocol, override
 import httpx2
 
 from headgate._auth import SIGNER_EXT, SigningAuth, signed, unsigned
-from headgate._core import CredentialCarrier, callable_name
+from headgate._core import CallContext, CredentialCarrier, callable_name
 from headgate.security._transport import VETTED_ORIGIN
 
 if TYPE_CHECKING:
@@ -55,6 +55,10 @@ class Middleware(CredentialCarrier, Protocol):
     (see the module docstring). ``Client()`` refuses a middleware that does not declare both, or is not async, and one
     that declares ``User-Agent``, ``Content-Type``, an ``Accept`` header or one httpx2 sets itself (``Host``, ...),
     which is never a credential: it may set such a header without declaring it.
+
+    A request it builds in place of the one it was given carries ``extensions=request.extensions``, where the call's
+    state rides: ``call_next`` refuses one without them. It refuses a send begun after the middleware returned too,
+    when its attempt is over.
     """
 
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
@@ -69,26 +73,51 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
     own, returned nothing or raised) is closed, giving back its connection and its ``max_in_flight`` slot: once the
     middleware has returned, or, when it returns a streamed body of its own making, with that one, since such a body
     (one that counts, logs or decompresses another) may read from one it dropped. The one it returns, and one it built
-    around the same body, are left open and unread.
+    around the same body, are left open and unread. One that comes back after the middleware returned (a ``call_next``
+    it left running in a task) is closed as it arrives, since nothing reads it then.
 
     What the middleware returns must be a response: anything else (``None`` from a forgotten ``return``, the unawaited
     ``call_next(request)``, a task running it) is a mistake, refused with ``TypeError`` rather than taken for a network
     failure and sent again. A coroutine it returned is closed first, so Python does not warn that it was never awaited,
     and a task is cancelled, so the response it would get never holds a slot.
+
+    What it passes on must carry the call's state in ``request.extensions`` (its :class:`~headgate._core.CallContext`
+    and the headers the call set), which the cache, the credential guard, the breaker and the call's options read: a
+    request without the call's own context is refused with ``TypeError`` before anything is sent. So is a ``call_next``
+    begun after the middleware returned, with ``RuntimeError``: its attempt is over, and nothing would read its answer.
     """
 
     async def step(request: httpx2.Request) -> httpx2.Response:
+        context = CallContext.find(request)
         answered: list[httpx2.Response] = []
+        returned = False
 
         async def tracked(sent: httpx2.Request) -> httpx2.Response:
+            if returned:
+                msg = (
+                    f"middleware {callable_name(middleware)} called call_next after it returned, when its attempt was "
+                    "over: await every call_next before returning, and send a request of its own through the client"
+                )
+                raise RuntimeError(msg)
+            if CallContext.find(sent) is not context:
+                msg = (
+                    f"middleware {callable_name(middleware)} passed call_next a new request without "
+                    "request.extensions: build it with extensions=request.extensions, or change the request in place"
+                )
+                raise TypeError(msg)
             response = await call_next(sent)
-            answered.append(response)
+            if returned:
+                # Begun before the middleware returned, answered after: nothing reads it, so its slot comes back now.
+                await _close(response)
+            else:
+                answered.append(response)
             return response
 
         result: object = None
         try:
             result = await middleware(request, tracked)
         finally:
+            returned = True
             await _close_dropped(answered, result)
         if not isinstance(result, httpx2.Response):
             if isinstance(result, Coroutine):
@@ -217,8 +246,8 @@ class MiddlewareTransport(httpx2.AsyncBaseTransport):
                     unsigned(request)
             for guard in guards:
                 await guard(sent)
-            # Vetted again unless the guard admitted this very origin: a request a middleware moved, or built afresh
-            # (no mark), or a retry or a hedge of one it moved before the guard had admitted the move.
+            # Vetted again unless the guard admitted this very origin: a request a middleware moved, in place or built
+            # afresh, or a retry or a hedge of one it moved before the guard had admitted the move.
             if vets and sent.extensions.get(VETTED_ORIGIN) != httpx2.Origin(sent.url):
                 for vet in vets:
                     await vet(sent)

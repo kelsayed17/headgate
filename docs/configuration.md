@@ -204,9 +204,12 @@ A response `call_next` returned that the middleware does not return (it asked ag
 nothing or raised) is closed once the middleware has returned, giving back its connection and its
 [`max_in_flight`](rate-budgets.md#rates-and-budgets) slot. When the middleware returns a streamed body of its own
 making (one that counts, logs or decompresses the body it was sent), the responses it dropped are closed with that one
-instead, since it may still read from them. The one it returns is left open and unread. A middleware that asks again
-under a budget with a single slot closes the first response itself (`await response.aclose()`) before it does, or the
-second send waits for that slot until the call's deadline.
+instead, since it may still read from them. The one it returns is left open and unread. One that comes back after the
+middleware returned, to a `call_next` it left running in a task, is closed as it arrives, since nothing reads it then.
+A `call_next` begun after the middleware returned raises `RuntimeError` naming it, before anything is sent, since its
+attempt is over: await every `call_next` before returning. A middleware that asks again under a budget with a single
+slot closes the first response itself (`await response.aclose()`) before it does, or the second send waits for that
+slot until the call's deadline.
 
 A signature that must be fresh on every attempt (a timestamp, a nonce) belongs in a
 [`SigningAuth`](auth.md#signingauth) passed as the client's `auth=`, not in a middleware: it signs each attempt inside
@@ -250,19 +253,25 @@ letters: write `frozenset({"X-Api-Key"})`), and for a class given in place of an
 one that declares `User-Agent`, `Content-Type`, an `Accept` header or one that frames the request (`Host`,
 `Content-Length`). A function is held to the same checks: an `async def` that carries both declarations as attributes
 is a middleware, and a plain `def` is refused, for lacking them or, given them, for not being async.
-`request.content` is available for a buffered body; a streamed body is not readable there. A middleware that replaces the request
-(`call_next(httpx2.Request(...))`) keeps `request.extensions` on the new one, or a `SigningAuth` cannot sign that
-attempt. A `SigningAuth` signs a copy of the request below the last middleware, so no middleware sees the signature,
-and it reads the body to sign it, so a stream a middleware wraps (upload progress) is read whole before it is sent;
-since the attempt it signed is then the replacement, not the request the client made, its one re-send on a 401 is
-lost. A stream's reads after its head go by the call's own timeout on the request the client made, so on a
+`request.content` is available for a buffered body; a streamed body is not readable there. A middleware that replaces
+the request (`call_next(httpx2.Request(...))`) builds the new one with `extensions=request.extensions`, since the call's
+state rides there and the layers below read it: the cache keeps each view's entries apart by its headers and leaves a
+`Route(cache=None)` call uncached, the credential guard keeps a view's and a call's own `headers=` off an origin it
+does not trust, the breaker counts the attempt's failure, a `SigningAuth` signs it, `call_view()` finds its call, and
+the call's timeouts hold. `call_next` refuses a request without them, with `TypeError` naming the middleware, before
+anything is sent. A `SigningAuth` signs a copy of the request below the last middleware, so no middleware sees the
+signature, and it reads the body to sign it, so a stream a middleware wraps (upload progress) is read whole before it
+is sent; since the attempt it signed is then the replacement, not the request the client made, its one re-send on a
+401 is lost. A stream's reads after its head go by the call's own timeout on the request the client made, so on a
 replacement they keep the timeout the call's deadline cut: change the request in place to keep them. A middleware may
 send to another host, and the [SSRF guard](security.md#the-ssrf-guard) vets that host as it vets the hop's own: the
 default and curl transports where they connect, any other transport below the last middleware.
 
 The two declarations are the `headgate.security.CredentialCarrier` protocol, and one that also gives a
-`credential_identity()` (so a cache can partition by it) is a `headgate.security.CredentialStamper`; implement either
-from `headgate.security`, never from a private module. An auth subclasses [`headgate.Auth`](auth.md#your-own-auth).
+`credential_identity()` is a `headgate.security.CredentialStamper`; implement either from `headgate.security`, never
+from a private module. A client with a cache partitions by that identity, read once, as the client is built, so it
+names the one credential the middleware stamps on every request: a middleware whose credential differs by caller
+leaves it out (see [partitions](caching.md#partitions)). An auth subclasses [`headgate.Auth`](auth.md#your-own-auth).
 
 A middleware reads its call through `headgate.call_view(request)`, a `headgate.events.CallView` taken when asked: its
 `call`, the call's `CallInfo` (method, URL, absolute URL and `template`, the same record events carry), its `attempt` (1 on the first send,

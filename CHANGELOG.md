@@ -6,6 +6,41 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Security
+
+- docs/caching.md said that a middleware whose credential changes on every request implements
+  `credential_identity()` and is then partitioned by it. A client reads it once, as it is built, so a middleware that
+  stamped each tenant's key, read from a `ContextVar`, and returned that key from `credential_identity()` put every
+  tenant in one partition, and one tenant was served another's entry. The docs and `CredentialStamper`'s docstring now
+  say that it is read once and names the one credential a middleware stamps on every request (a signature under one
+  key). Take `credential_identity()` off a middleware whose credential differs by caller: the cache then partitions by
+  the value it stamps on each request.
+
+### Changed
+
+- A middleware that passed `call_next` a request it built afresh without `request.extensions`
+  (`call_next(httpx2.Request(request.method, url, headers=request.headers))`) had it sent as one no call had made,
+  since the layers below read the call's state from those extensions: two views with different `X-Tenant-Key` headers
+  shared one cache entry, so one tenant was served the other's response; a view's and a call's own `headers=` reached
+  an untrusted origin the middleware sent the request to, where a request moved in place has them removed; the breaker
+  never counted its failures; `Route(cache=None)` and the call's timeouts were ignored; and `call_view()` was `None` in
+  the middleware after it. `call_next` now refuses such a request with `TypeError` naming the middleware, before
+  anything is sent. Build the new request with `extensions=request.extensions`, or change the request in place
+  (`request.url = request.url.copy_with(host=...)`).
+- A `call_next` that a middleware began after it had returned, in a task it left running, sent the request again
+  outside the attempt it belonged to, where no retry policy decided on it (a POST without an idempotency key included)
+  and no breaker saw it. It now raises `RuntimeError` naming the middleware, before anything is sent. Await every
+  `call_next` before the middleware returns; a request such a task needs is a call of its own, through the client
+  (`await client.get(url, expect=...)`).
+
+### Fixed
+
+- A response that came back after the middleware returned, to a `call_next` it had left running in a task, was not
+  closed unless that task closed it, so it held its connection and its `max_in_flight` slot for good: under a budget
+  with one slot, every later call on it failed with `ClientTimeoutError` before its first attempt was sent. Such a
+  response is now closed as it arrives, giving back its connection and its slot, since its attempt is over. A task
+  that read it gets it closed: such a task sends a request of its own through the client.
+
 ## [0.14.0] - 2026-11-29
 
 Errors where they are made, from the rest of a full review of 0.13.1, and one security fix. A mistake in code you

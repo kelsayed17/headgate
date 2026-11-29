@@ -548,6 +548,47 @@ async def test_an_unawaited_call_next_a_middleware_returns_is_refused_and_closed
     assert fake.calls == ()
 
 
+class _SendsANewRequest:
+    """A middleware that sends a request of its own for the same URL, built afresh without ``request.extensions``."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Start uncalled."""
+        self.calls = 0
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Send a copy of the request's method, URL and headers, without its extensions."""
+        self.calls += 1
+        return await call_next(httpx2.Request(request.method, request.url, headers=request.headers))
+
+
+async def test_a_request_built_without_the_calls_extensions_is_refused_before_it_is_sent() -> None:
+    """Refuse with ``TypeError`` naming it a request a middleware built without ``request.extensions``, sending nothing.
+
+    The call's state rides there: without it the cache would serve one view's entry to another, the credential guard
+    would let a view's headers reach another origin, and the breaker and the call's own options would never see it.
+    """
+    middleware = _SendsANewRequest()
+    fake = FakeTransport().reply("GET", "/x", 200)
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=Rate.per_second(1000), retry=RetryPolicy(attempts=_ATTEMPTS)),
+        http=HttpOptions(transport=fake),
+        middleware=(middleware,),
+    )
+    async with client:
+        with pytest.raises(TypeError) as raised:
+            await client.get("x", expect=nothing)
+
+    assert str(raised.value) == (
+        "middleware _SendsANewRequest passed call_next a new request without request.extensions: build it with "
+        "extensions=request.extensions, or change the request in place"
+    )
+    assert (middleware.calls, fake.calls) == (1, ()), "a mistake, not a network failure: never sent, nor tried again"
+
+
 #: Fast enough never to pace in a test.
 _INSTANT = Rate.per_second(1_000_000)
 
@@ -944,3 +985,94 @@ async def test_a_task_a_middleware_returns_is_refused_and_cancelled() -> None:
 
     assert str(raised.value) == _not_a_response("_ReturnsTask", "Task")
     assert (task.cancelled(), budget.in_flight) == (True, 0)
+
+
+class _SendsAgainBeside:
+    """A middleware that sends the request again in a task of its own, which is answered only after it has returned."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Start with no task."""
+        self.beside: list[asyncio.Task[httpx2.Response]] = []
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Send, then send again in a task, returning the first response once the second one has begun."""
+        response = await call_next(request)
+        begun = asyncio.Event()
+
+        async def again() -> httpx2.Response:
+            begun.set()
+            return await call_next(request)
+
+        self.beside.append(asyncio.create_task(again()))
+        await begun.wait()
+        return response
+
+
+async def test_a_response_call_next_gets_after_the_middleware_returned_is_closed_as_it_arrives() -> None:
+    """Close a response that comes back after the middleware returned, which nothing reads, giving its slot back.
+
+    The second send waits for the one slot, which the first response holds until the call has read it, so it is answered
+    only once the middleware has returned.
+    """
+    middleware = _SendsAgainBeside()
+    budget = RateBudget(_INSTANT, max_in_flight=1)
+    async with _capped(budget, middleware) as client:
+        await client.get("x", expect=nothing, deadline=1.0)
+        (beside,) = middleware.beside
+        async with asyncio.timeout(5.0):
+            late = await beside
+
+    assert (late.is_closed, budget.in_flight) == (True, 0)
+
+
+class _SendsAfterReturning:
+    """A middleware that sends the request again in a task of its own once told to, after it has returned."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Start with no task, not yet told to send again."""
+        self.go = asyncio.Event()
+        self.later: list[asyncio.Task[httpx2.Response]] = []
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Start a task that sends the request again once told to, then send."""
+
+        async def later() -> httpx2.Response:
+            await self.go.wait()
+            return await call_next(request)
+
+        self.later.append(asyncio.create_task(later()))
+        return await call_next(request)
+
+
+async def test_a_call_next_begun_after_the_middleware_returned_is_refused_before_it_is_sent() -> None:
+    """Refuse with ``RuntimeError`` naming it a ``call_next`` begun once the middleware returned, sending nothing.
+
+    The attempt it belongs to is over, so nothing would read its response, and no retry policy or breaker would see it.
+    """
+    middleware = _SendsAfterReturning()
+    budget = RateBudget(_INSTANT, max_in_flight=1)
+    fake = FakeTransport().reply("GET", "/x", 200)
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=budget, retry=None),
+        http=HttpOptions(transport=fake),
+        middleware=(middleware,),
+    )
+    async with client:
+        await client.get("x", expect=nothing)
+        middleware.go.set()
+        (later,) = middleware.later
+        with pytest.raises(RuntimeError) as raised:
+            await later
+
+    assert str(raised.value) == (
+        "middleware _SendsAfterReturning called call_next after it returned, when its attempt was over: await every "
+        "call_next before returning, and send a request of its own through the client"
+    )
+    assert (len(fake.calls), budget.in_flight) == (1, 0)

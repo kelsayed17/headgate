@@ -612,14 +612,14 @@ class _NewPath:
 
 
 class _Rebuilt:
-    """A middleware that sends a request of its own, built afresh without the attempt's extensions, to the same URL."""
+    """A middleware that sends a request of its own, built afresh with the attempt's extensions, to the same URL."""
 
     credential_headers = frozenset[str]()
     credential_params = frozenset[str]()
 
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
-        """Send a new request for the same URL."""
-        return await call_next(httpx2.Request(request.method, request.url))
+        """Send a new request for the same URL, carrying the call's extensions."""
+        return await call_next(httpx2.Request(request.method, request.url, extensions=request.extensions))
 
 
 @pytest.mark.parametrize(
@@ -627,7 +627,7 @@ class _Rebuilt:
     [
         (_NewPath(), [("api.example", 443)]),
         (_Failover("replica.example"), [("api.example", 443), ("replica.example", 443)]),
-        (_Rebuilt(), [("api.example", 443), ("api.example", 443)]),
+        (_Rebuilt(), [("api.example", 443)]),
     ],
     ids=["same-origin", "moved", "rebuilt"],
 )
