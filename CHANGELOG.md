@@ -92,11 +92,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
   body.
 - `Respond` held the `headers=` it was given, the caller's own dict or `httpx2.Headers`, so an edit to it after the
   step was built, the caller's or one through `step.headers`, changed what the step answered, past the checks made when
-  it was built. It now holds a read-only copy, as `HttpOptions(headers=)` and `Expect(headers=)` hold theirs, read as
-  an `httpx2.Headers` reads and sent with each line it repeats; an edit through `step.headers` raises `TypeError`.
-  Build another step for other headers: `dataclasses.replace(step, headers={...})`. Like an `HttpOptions`, a step
-  given headers as a mapping can no longer be pickled or deep-copied (`copy.deepcopy`, `dataclasses.asdict`): build
-  it afresh, or copy it with `copy.copy` or `dataclasses.replace`.
+  it was built. It now holds their lines, each repeated line kept, and `step.headers` hands out a new `httpx2.Headers`
+  of them at each read, whatever mapping it was given, so an edit to either changes nothing the step answers. A step
+  still pickles and deep-copies, and two steps are equal when their headers are, as `httpx2.Headers` compares them:
+  names in any case, each line counted. Read `step.headers` as an `httpx2.Headers`: a name is looked up in any case
+  and iterates in lower case (`list(step.headers)` is `["x-id"]` for `headers={"X-Id": "7"}`), and `get_list()`
+  gives each line of a repeated one. Build another step for other headers: `dataclasses.replace(step, headers={...})`.
 - `FaultCall` takes its fields by keyword, where it took all nine by position, and its `url` is the `httpx2.URL` sent,
   as a `FakeTransport.calls` request's is, where it was the URL's text: `call.url.params["page"]` reads a query
   parameter from either log. A comparison with a `str` holds as before; write `str(call.url)` where a test needs the
@@ -191,6 +192,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
   say why a call the event loop's timer cuts off under a `TestClock` reports `deadline exceeded after 0s`: its error
   reports the time on the clock, as its events and history do, and the clock did not move while the timer ran the
   deadline's seconds in real time. It now says both.
+- The testing and caching guides did not say that whether a GET whose body drops while it arrives is sent again
+  depends on a cache, which a test with `DropMidResponse` shows: without one the call raises `TransportError`
+  (`retryable`, but sent once), since a verb reads its body once the retry layer has handed it the response, and under
+  an `HttpCache` whose rules name the GET it is sent again, since the cache reads the body below the retry layer. A
+  stream fails as without a cache. They now say so; the behavior is unchanged.
 - A walk's pagination-loop error and its `PageLimitError` named the pager's URL as written, without its params:
   `pagination loop: the page after page 2 repeats an earlier page's request (v1/items)` left out the very cursor that
   repeats. Both now name the request as a verb sends it, its params merged into the URL's own query

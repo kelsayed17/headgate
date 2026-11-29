@@ -290,7 +290,7 @@ headers, whether it connected, `bytes_sent`, the response, whether that response
 | --- | --- |
 | `ConnectFail(timeout=False)` | raises `ConnectError` (`ConnectTimeout` with `timeout=True`); nothing sent |
 | `PoolFull()` | raises `PoolTimeout`; nothing sent |
-| `Respond(status_code=200, *, headers=..., json=..., content=..., retry_after=None)` | answers with `json`, encoded at each send and sent as `application/json` unless `headers` sets a `Content-Type` (`json=None` is JSON's `null`), or with `content` as given (both raises `ValueError`); `retry_after` adds `Retry-After` in plain digits (whole seconds as delta-seconds, a fraction as a decimal headgate also reads), and a negative or non-finite one, or one beside a `Retry-After` in `headers`, raises `ValueError`. Every field but `status_code` is given by keyword, and `headers` is held as a read-only copy, an `httpx2.Headers` with each line it repeats |
+| `Respond(status_code=200, *, headers=..., json=..., content=..., retry_after=None)` | answers with `json`, encoded at each send and sent as `application/json` unless `headers` sets a `Content-Type` (`json=None` is JSON's `null`), or with `content` as given (both raises `ValueError`); `retry_after` adds `Retry-After` in plain digits (whole seconds as delta-seconds, a fraction as a decimal headgate also reads), and a negative or non-finite one, or one beside a `Retry-After` in `headers`, raises `ValueError`. Every field but `status_code` is given by keyword, and `headers` is held as the lines it was given, each repeated line kept, and read as a new `httpx2.Headers` of them each time, so an edit to it, or to what was given, changes nothing the step answers |
 | `DropMidBody(after_bytes)` | writes that many request bytes, then loses the connection; `0` writes nothing, and any more counts the whole head as written, as httpx2's trace does |
 | `DropMidResponse(respond=Respond())` | writes the request, answers with `respond`'s status, headers and body, then loses the connection: a read past that body raises `ReadError`, which the call's `FaultCall` records as its error |
 | `Slow(seconds, then=Respond())` | waits (honoring the read timeout), then takes `then`; `math.inf` never answers: past a read timeout it times out, and without one it waits until the call is cancelled, on a test clock and under `instant_waits()` too |
@@ -331,6 +331,14 @@ async def test_an_export_cut_off_keeps_what_arrived() -> None:
                 arrived += chunk
     assert arrived == b"id,price\n1,"
 ```
+
+Whether a call whose body drops is sent again depends on where its body is read, as on the network: a cache moves that
+read below the retry layer. A verb reads its body once the retry layer has handed it the response, so without a cache
+a GET whose body drops raises `TransportError` (`retryable`, but sent once). Under an `HttpCache` whose rules name the
+GET, the cache reads the body itself, below the retry layer, so the drop is a failed attempt like any network failure:
+the GET is sent again, and answered by the next step. A stream's body, and a GET's the rules do not name, go up as they
+arrive, so they fail as without a cache. A test of what a caller sees when a body drops builds its client as
+production does, with its cache or without.
 
 ## Recorded cassettes
 

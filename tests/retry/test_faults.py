@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
+import inspect
 import json
 import math
+import pickle
 from typing import TYPE_CHECKING, Any, cast, override
 
 import httpx2
@@ -533,31 +536,63 @@ def test_respond_sends_none_as_a_json_null() -> None:
         Respond(json=None, content=b"x")
 
 
-def test_respond_holds_its_headers_read_only() -> None:
-    """Hold a copy of the headers a ``Respond`` is given, read-only, as a frozen value holds what it is given.
+def test_respond_hands_out_its_headers_as_an_httpx2_headers_of_their_lines() -> None:
+    """Hold a step's headers as the lines given, and hand out a new ``httpx2.Headers`` of them at each read.
 
-    The step kept the dict or ``httpx2.Headers`` it was given, so an edit to it, the caller's or one through the step,
-    changed what the step answered, past the checks made when it was built. A copy of the step keeps each line.
+    An edit to what the step was given, or to what a read handed out, changes nothing it answers. It handed out a
+    private read-only mapping instead: no ``get_list`` or ``raw``, ``httpx2.Headers(step.headers)`` joined two
+    ``Set-Cookie`` lines into one, and so did a comparison, which held them equal to one joined line.
     """
-    given = {"X-Id": "7"}
-    lines = httpx2.Headers([("set-cookie", "a=1"), ("set-cookie", "b=2")])
-    step, cookies = Respond(headers=given), Respond(headers=lines)
-    given["X-Id"] = "8"
-    lines["set-cookie"] = "c=3"
+    both = [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]
+    given, plain = httpx2.Headers(both), {"X-Id": "7"}
+    cookies, step = Respond(headers=given), Respond(headers=plain)
+    given["Set-Cookie"] = "c=3"
+    plain["X-Id"] = "8"
+    read = cast("httpx2.Headers", cookies.headers)
+    read["Set-Cookie"] = "d=4"
 
-    for held in (step.headers, cookies.headers):
-        with pytest.raises(TypeError):
-            cast("Any", held)["X-Id"] = "9"
-    both = [("set-cookie", "a=1"), ("set-cookie", "b=2")]
-    assert response_parts(step)[0] == [("X-Id", "7")]
+    assert (type(cookies.headers), cookies.headers is cookies.headers) == (httpx2.Headers, False)
+    assert read.get_list("set-cookie") == ["d=4"]
+    assert httpx2.Headers(cookies.headers).get_list("set-cookie") == ["a=1", "b=2"]
+    assert httpx2.Headers(cookies.headers).raw == [(b"Set-Cookie", b"a=1"), (b"Set-Cookie", b"b=2")]
+    assert (step.headers["x-id"], response_parts(step)[0]) == ("7", [("X-Id", "7")])
     assert response_parts(dataclasses.replace(cookies, status_code=201))[0] == both
-    read, original = cookies.headers, httpx2.Headers(both)
-    assert (read["Set-Cookie"], list(read), len(read), repr(read)) == (
-        original["Set-Cookie"],
-        list(original),
-        len(original),
-        repr(original),
-    ), "read as the httpx2.Headers it was given"
+    assert cookies == Respond(headers=httpx2.Headers(both))
+    assert cookies != Respond(headers=httpx2.Headers([("Set-Cookie", "a=1, b=2")]))
+
+
+def test_respond_is_read_off_its_class_as_its_own_attribute() -> None:
+    """Read ``headers`` off the class, as ``inspect.getmembers`` and documentation tools do, as the class's attribute.
+
+    No step's lines are there to build headers from, so the read gives what the class holds, not an ``httpx2.Headers``.
+    """
+    assert dict(inspect.getmembers(Respond))["headers"] is vars(Respond)["headers"]
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        Respond(),
+        Respond(503, retry_after=1),
+        Respond(headers={"X-Id": "7"}),
+        Respond(headers=httpx2.Headers([("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])),
+        Slow(1),
+        DropMidResponse(),
+    ],
+    ids=["none", "retry-after", "mapping", "httpx2-headers", "slow", "drop-mid-response"],
+)
+def test_a_step_pickles_and_copies_whatever_headers_it_was_given(step: Step) -> None:
+    """Pickle, deep-copy and turn into a dict every step, whatever headers it holds, none at all included.
+
+    A step held its headers as a ``mappingproxy``, even the empty one it held when given none, and that neither
+    pickles nor deep-copies, so ``Respond()``, ``Slow(1)`` and ``DropMidResponse()`` failed all three.
+    ``copy.deepcopy`` replays the reduce protocol as ``pickle.loads`` would.
+    """
+    copied = copy.deepcopy(step)
+
+    assert b"Respond" in pickle.dumps(step)
+    assert (copied, copy.copy(step)) == (step, step)
+    assert dataclasses.asdict(copied) == dataclasses.asdict(step)
 
 
 def test_a_fault_call_takes_its_fields_by_keyword() -> None:

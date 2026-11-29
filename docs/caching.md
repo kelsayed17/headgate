@@ -178,6 +178,10 @@ The storage is never closed by a client: one storage may serve many clients, so 
 - Every request the cache answers emits `CacheChecked` with outcome `hit`, `miss`, `coalesced` (it waited on an
   identical request's download) or `degraded`, and a call whose accepted answer could not be stored emits a second
   one, `unstored`.
+- The cache reads the body of a GET its rules name itself, below the retry layer, so a body that drops while it
+  arrives is a failed attempt, and the retry layer sends the GET again. Without a cache the body is read once the
+  retry layer has handed up the response, so the same drop fails the call with `TransportError` (`retryable`, but sent
+  once). A stream's body, and one the rules do not name, go up as they arrive, and fail as without a cache.
 
 ## Conditional reads
 

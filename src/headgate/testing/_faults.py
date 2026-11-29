@@ -21,11 +21,11 @@ wrote, and the response it returned, if any, with whether that was closed.
 import asyncio
 import enum
 import math
-from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from decimal import Decimal
-from types import MappingProxyType
-from typing import Final, final, override
+from types import MemberDescriptorType
+from typing import Final, cast, final, override
 
 import h2.errors
 import h2.events
@@ -100,43 +100,30 @@ _NO_JSON: Final = _NoJson.NO_JSON
 
 
 @final
-class _Lines(Mapping[str, str]):
-    """The ``httpx2.Headers`` a :class:`Respond` is given, held as a copy, read-only, each repeated line kept."""
+class _HeaderLines:
+    """How a :class:`Respond` holds its ``headers``: the field's slot keeps their raw lines, a read builds them anew.
 
-    __slots__ = ("_headers",)
+    The lines are the name and value pairs as given, each repeated line kept, in a tuple, so a step pickles and
+    deep-copies whatever it was given. A read hands out an ``httpx2.Headers`` of them, its own, so an edit to it
+    changes nothing the step answers, and two steps compare as those do: names in any case, each line counted.
+    """
 
-    def __init__(self, headers: httpx2.Headers) -> None:
-        """Hold a copy of *headers*, which an edit to them leaves as it was."""
-        self._headers = headers.copy()
+    __slots__ = ("_slot",)
 
-    @override
-    def __getitem__(self, name: str) -> str:
-        return self._headers[name]
+    def __init__(self, slot: MemberDescriptorType) -> None:
+        """Keep the lines in *slot*, the one the dataclass made for the field."""
+        self._slot = slot
 
-    @override
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._headers)
+    def __get__(self, step: object, owner: type | None = None) -> object:
+        """Return a new ``httpx2.Headers`` of *step*'s lines, or this when read off the class."""
+        if step is None:
+            return self
+        return httpx2.Headers(list(self._slot.__get__(step, owner)))
 
-    @override
-    def __len__(self) -> int:
-        return len(self._headers)
-
-    @override
-    def __repr__(self) -> str:
-        return repr(self._headers)
-
-    def multi_items(self) -> list[tuple[str, str]]:
-        """Return every line, a repeated one as often as it was given, as ``httpx2.Headers`` does."""
-        return self._headers.multi_items()
-
-
-def _held(headers: Mapping[str, str]) -> Mapping[str, str]:
-    """Return *headers* as a :class:`Respond` holds them: a read-only copy, an ``httpx2.Headers``'s with every line."""
-    if isinstance(headers, _Lines):
-        return headers
-    if isinstance(headers, httpx2.Headers):
-        return _Lines(headers)
-    return MappingProxyType(dict(headers))
+    def __set__(self, step: object, headers: Mapping[str, str]) -> None:
+        """Refuse *headers* a response cannot carry, and keep their lines in *step*'s slot."""
+        check_headers("headers", headers)
+        self._slot.__set__(step, tuple(httpx2.Headers(headers).raw))
 
 
 @final
@@ -145,7 +132,8 @@ class Respond:
     """Answer with ``status_code``, ``headers``, and a body: ``json``, sent as ``application/json``, or ``content``.
 
     Every field but ``status_code`` is given by keyword. ``status_code`` is an HTTP status, 100 to 599: any other
-    raises ``ValueError``. ``headers`` is held as a read-only copy, an ``httpx2.Headers`` with each line it repeats.
+    raises ``ValueError``. ``headers`` is held as the lines it was given, each repeated line kept, and read as a new
+    ``httpx2.Headers`` of them each time, so an edit to it, or to what was given, changes nothing the step answers.
     ``retry_after`` adds a ``Retry-After`` header with that many seconds, in plain digits: whole seconds as RFC 9110's
     delta-seconds, and a fraction as a decimal, which headgate reads too. A negative or non-finite one raises
     ``ValueError``, and so does one beside a ``Retry-After`` in ``headers``. ``json`` must be builtins JSON can carry,
@@ -164,10 +152,8 @@ class Respond:
     retry_after: float | None = None
 
     def __post_init__(self) -> None:
-        """Refuse a field of the wrong kind, and a ``retry_after`` no ``Retry-After`` can say; hold the headers."""
+        """Refuse a field of the wrong kind, and a ``retry_after`` no ``Retry-After`` can say: negative or infinite."""
         check_status("status_code", self.status_code, "a status, an int")
-        check_headers("headers", self.headers)
-        object.__setattr__(self, "headers", _held(self.headers))
         check_kind("content", self.content, bytes, "the body's bytes")
         if self.json is not _NO_JSON:
             if self.content:
@@ -198,6 +184,10 @@ class Respond:
             "set status_code, headers, json, content and retry_after instead, or answer with a function in a "
             "FakeTransport route",
         )
+
+
+# Set past the type checker, which sees the slot there: __init__, replace() and an unpickling all write through it.
+type.__setattr__(Respond, "headers", _HeaderLines(vars(Respond)["headers"]))
 
 
 @final
@@ -511,10 +501,11 @@ async def _write(request: httpx2.Request, call: _Send, *, limit: int | None = No
 def response_parts(step: Respond) -> tuple[list[tuple[str, str]], bytes]:
     """Return the headers and the body *step* answers with, in :class:`FaultyTransport` and ``FakeTransport`` alike.
 
-    Headers given as an ``httpx2.Headers`` keep each line, as a response may repeat one (``Set-Cookie``).
+    Each line of the step's headers is kept, a repeated one (``Set-Cookie``) as often as it was given, under its name
+    as it was written.
     """
-    given = step.headers
-    headers = list(given.multi_items() if isinstance(given, _Lines) else given.items())
+    given = cast("httpx2.Headers", step.headers)
+    headers = [(name.decode(given.encoding), value.decode(given.encoding)) for name, value in given.raw]
     if step.retry_after is not None:
         headers.append(("Retry-After", _seconds(step.retry_after)))
     if step.json is _NO_JSON:
