@@ -36,7 +36,11 @@ a plain `httpx2.Auth` is refused when the client is built. A request hook runs b
 first request, each redirect, and each request an auth flow sends. On any hop addressed to an origin that is neither
 `base_url`'s nor in `HttpOptions(security=SecurityOptions(trusted_origins=...))`, it removes:
 
-- every header and query parameter the auth declares;
+- every header and query parameter the auth declares. A header's name is compared ignoring case, as HTTP compares it;
+  a query parameter's exactly, case included, after decoding it: `api%5Fkey` is `api_key`, but `APIKEY` is not
+  `apiKey`, so a link to another origin that echoes the key under another case carries it there. Taking every case
+  would strip that origin's own parameter (a CDN's `Signature`, under an auth that declares `signature`) and break its
+  signed link. [Redaction](#redaction), which changes no request, ignores case;
 - `Authorization` and `Proxy-Authorization`, whatever set them, so a caller's own header does not travel either;
 - `Cookie`. A client that keeps a cookie jar (`cookies=True`) then sends the cookies its jar holds for that origin,
   since the jar scopes them to their domains; a `Cookie` header you set yourself, client-wide or on a call, is not the
@@ -147,20 +151,27 @@ name, so TLS still sends it as SNI and verifies the certificate against it, and 
   inside a test's `fake_network`, through the fake network's names. One left where the guard vetted it is not looked
   up a second time.
 - The guard cannot be combined with `proxy=`, since a proxy resolves the target itself.
-- `HttpOptions(security=SecurityOptions(resolver=...))` replaces the event loop's `getaddrinfo` (an async function of
+- `HttpOptions(security=SecurityOptions(resolver=...))` replaces the event loop's `getaddrinfo` (an `async def` of
   host and port returning addresses as text), and is accepted only with the guard on. One that is not async raises
   `TypeError` where `SecurityOptions` is built; an object whose `__call__` is async, and a `functools.partial` of an
-  async function, are taken. An answer that is not IP addresses as text, such as `getaddrinfo`'s own entries or a
-  name, raises `TypeError` naming the resolver at the lookup, before anything is judged or sent. Inside a test's
-  `fake_network`, the fake network resolves every name in its place (see
+  async function, are taken. One behind `functools.cache` or `lru_cache` is refused too, since the cache hands a
+  second lookup of a name the coroutine the first one awaited: keep the answers inside the async function, or use an
+  async cache, whose `__call__` is async. An answer that is not IP addresses as text, such as `getaddrinfo`'s own
+  entries or a name, raises `TypeError` naming the resolver at the lookup, before anything is judged or sent. A name
+  it cannot resolve raises `OSError`, such as `socket.gaierror`, which fails the call as `TransportError`, as an
+  unknown name does unguarded; anything else it raises fails the call as it is, so a resolver over a DNS library whose
+  errors are not `OSError` (aiodns's `DNSError`, dnspython's `NXDOMAIN`) catches them and raises `socket.gaierror`.
+  Inside a test's `fake_network`, the fake network resolves every name in its place (see
   [testing](testing.md#names-inside-the-fake-network)), so a guarded SDK's tests make no DNS query.
-- `SecurityOptions(check=...)` replaces the judgment of each address, a function of the address as text returning why
-  it is refused, or `None` to admit it; one of your own is accepted only with the guard on. Every hop, over every
-  transport, is judged by it. The default is `headgate.security.forbidden_reason` itself, which says why an address is
-  refused (`"loopback"`, `"site-local"`, ...), so a check can decide a few addresses and defer to it for the rest, such
-  as a test that reaches a loopback server (below). Any other answer, such as a `bool`, raises `TypeError` naming the
-  check at the first address it judges, and nothing is sent. An exception the check raises fails the call as it is,
-  never as a name that did not resolve; an `OSError` is a network failure, as any raised below the client is.
+- `SecurityOptions(check=...)` replaces the judgment of each address, a plain function of the address as text
+  returning why it is refused, or `None` to admit it; one of your own is accepted only with the guard on, and an async
+  one raises `TypeError` where `SecurityOptions` is built, since the guard calls it without awaiting. Every hop, over
+  every transport, is judged by it. The default is `headgate.security.forbidden_reason` itself, which says why an
+  address is refused (`"loopback"`, `"site-local"`, ...), so a check can decide a few addresses and defer to it for the
+  rest, such as a test that reaches a loopback server (below). Any other answer, such as a `bool`, an empty or blank
+  reason, or a coroutine (which is closed unrun), raises `TypeError` naming the check at the first address it judges,
+  and nothing is sent. An exception the check raises fails the call as it is, never as a name that did not resolve; an
+  `OSError` is a network failure, as any raised below the client is.
 
 `Resolver` and `AddressCheck`, in `headgate.security`, are the types of the two functions. A check that admits the one
 loopback address a test server listens on, and defers to the default for every other:
@@ -208,8 +219,8 @@ sent as its text.
 Nothing headgate raises or reports carries a credential in clear:
 
 - every URL in an error message or event has its userinfo and secret query values replaced with `***`. Secret names
-  are the well-known ones (`api_key`, `token`, `access_token`, `signature`, `X-Amz-Signature`, `session`, and more,
-  compared ignoring case, `_` and `-`) plus every query parameter a client's auth or middleware declares in
+  are the well-known ones (`api_key`, `token`, `access_token`, `otp`, `signature`, `X-Amz-Signature`, `session`, and
+  more, compared ignoring case, `_` and `-`) plus every query parameter a client's auth or middleware declares in
   `credential_params` (a `QueryParamAuth`'s names among them), registered when the client is built;
 - a header value the HTTP library refuses to encode is reported by the header's name, never its value;
 - events carry no headers and no bodies; error messages carry a bounded snippet of an error response's body, which is

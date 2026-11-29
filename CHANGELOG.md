@@ -6,6 +6,54 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Security
+
+- `otp`, the one-time password a verification endpoint takes in its query, was not a secret name: an error message,
+  an event and httpx2's `HTTP Request:` log line showed `verify?otp=123456` as it was sent. It is now redacted as
+  `otp=***`, as `token` is, whatever its case or separator.
+
+### Changed
+
+- `Timing(sleep=)` and `SecurityOptions(resolver=)` took an async function behind `functools.cache` or
+  `functools.lru_cache`, judged by the function it wraps. The cache hands every equal call the coroutine the first one
+  made, so a resolver's first lookup of a name answered and the second raised `RuntimeError: cannot reuse already
+  awaited coroutine`, as did a second wait of the same seconds. Each now raises `TypeError` where it is built, saying
+  that `functools.cache` caches the coroutine a call makes, which can be awaited once: keep the answers inside the
+  async function, or use an async cache whose `__call__` is async (`async_lru.alru_cache`), which is taken. An object
+  whose `__call__` is a sync generator wrapping an async function, which made a generator the client failed to await,
+  is refused too: each layer of an object's `__call__` is judged as a function's is, a generator function as not async.
+- `SecurityOptions(check=)` took an async check, which failed only at the first lookup, as a `TypeError` saying it
+  returned a `coroutine`, with Python's warning that the coroutine was never awaited. It now raises `TypeError` where
+  `SecurityOptions` is built, saying the guard calls it without awaiting: write `def check(address)`. A plain wrapper
+  of an async check is taken, as a plain wrapper of an observer's async `notify` is, since it may run what it wraps
+  another way.
+- `HttpOptions(transport=)` took a transport whose `handle_async_request` is written with `def`, which failed at the
+  first call with `TypeError: 'Response' object can't be awaited`. It now raises `TypeError` where `HttpOptions` is
+  built, naming the transport and saying to write `async def handle_async_request(self, request)`. An async one behind
+  a plain decorator, whose `functools.wraps` wrapper names it, is taken.
+
+### Fixed
+
+- A `SecurityOptions(check=)` that returned an empty or blank reason refused the address as `it resolves to
+  93.184.216.34, which is a  address`. Such an answer now raises the `TypeError` an answer that is neither a reason nor
+  `None` raises, naming the check and showing the reason it got, so the call still fails before anything is sent. A
+  coroutine a check returns, a plain wrapper of an async check's, is closed unrun, where Python warned that it was
+  never awaited.
+- A message headgate redacts, such as the note on a token mint's failure naming what the mint raised, showed a pair
+  that holds nothing but the `)` closing its parentheses, `BearerAuth(token=) takes the token alone`, as
+  `BearerAuth(token=*** takes the token alone`, the `)` masked as a credential. Such a pair is now kept as written; a
+  `)` that ends a longer value is still masked with it, since a credential may end in one.
+- The docs say what was left unsaid. The credential guard compares a declared query parameter's name exactly, case
+  included, after decoding it, so `APIKEY` in a link to another origin is not `apiKey`'s and goes there: taking every
+  case would strip that origin's own `Signature` under an auth that declares `signature`. A custom transport's
+  `handle_async_request` answers with a response whose stream is an `httpx2.AsyncByteStream`, since httpx2 fails a
+  sync stream with a bare `AssertionError`, and raises httpx2's exceptions or an `OSError` for a network failure:
+  another library's error (aiohttp's `ServerDisconnectedError`) fails the call as it is. A resolver raises `OSError`
+  (`socket.gaierror`) for a name it cannot resolve, which fails the call as `TransportError`; a DNS library's own
+  error (aiodns's `DNSError`, dnspython's `NXDOMAIN`) fails it as it is. `Sleep` and `Resolver` are an `async def`,
+  though their types take any function returning an awaitable. A token mint's failure is `retryable` as the token
+  endpoint's `x-should-retry` says, before the default policy's statuses, as `ErrorDetails` now says too.
+
 ## [0.14.0] - 2026-11-29
 
 Errors where they are made, from the rest of a full review of 0.13.1, and one security fix. A mistake in code you

@@ -473,6 +473,15 @@ def _yielding[**P, R](function: Callable[P, R]) -> Callable[P, Iterator[R]]:
     return yielding
 
 
+class _YieldingSleep:
+    """A sleep object whose async ``__call__`` is behind a sync generator: calling it makes a generator."""
+
+    @_yielding
+    async def __call__(self, seconds: float, /) -> None:
+        """Wait no time, were it ever awaited."""
+        await asyncio.sleep(0 * seconds)
+
+
 @pytest.mark.parametrize(
     ("sleep", "name"),
     [
@@ -482,7 +491,9 @@ def _yielding[**P, R](function: Callable[P, R]) -> Callable[P, Iterator[R]]:
         (_logged(time.sleep), "sleep"),
         (_blocking_looped, "_blocking_looped"),
         (_yielding(asyncio.sleep), "sleep"),
+        (_YieldingSleep(), "_YieldingSleep"),
         (mock.call, "_Call"),
+        (functools.cache(time.sleep), "sleep"),
     ],
     ids=[
         "time-sleep",
@@ -491,7 +502,9 @@ def _yielding[**P, R](function: Callable[P, R]) -> Callable[P, Iterator[R]]:
         "decorated-sync-function",
         "wrapper-loop",
         "generator-wrapping-an-async-function",
+        "object-whose-call-is-a-generator-wrapping-an-async-function",
         "attribute-for-anything",
+        "cached-sync-function",
     ],
 )
 def test_a_sleep_that_is_not_async_is_refused_where_the_timing_is_built(sleep: object, name: str) -> None:
@@ -499,6 +512,43 @@ def test_a_sleep_that_is_not_async_is_refused_where_the_timing_is_built(sleep: o
     message = (
         r"^sleep= takes an async function of seconds, such as asyncio\.sleep "
         rf"\(got {re.escape(name)}, which is not async\): a sync sleep would block the event loop at every wait$"
+    )
+    with pytest.raises(TypeError, match=message):
+        Timing(sleep=cast("Any", sleep))
+
+
+async def _waits_no_time(_self: object, seconds: float, /) -> None:
+    """Wait no time, as a method of whatever it is set on."""
+    await asyncio.sleep(0 * seconds)
+
+
+class _CachedWaits:
+    """Sleeps whose async function is behind ``functools.cache``: a method, and the object's own ``__call__``."""
+
+    wait = functools.cache(_waits_no_time)
+    __call__ = functools.cache(_waits_no_time)
+
+
+@pytest.mark.parametrize(
+    ("sleep", "name"),
+    [
+        (functools.cache(asyncio.sleep), "sleep"),
+        (functools.lru_cache(maxsize=8)(asyncio.sleep), "sleep"),
+        (functools.partial(functools.cache(asyncio.sleep)), "partial(sleep)"),
+        (_CachedWaits().wait, "_waits_no_time"),
+        (_CachedWaits(), "_CachedWaits"),
+    ],
+    ids=["cache", "lru-cache", "partial-of-a-cache", "cached-method", "object-whose-call-is-cached"],
+)
+def test_an_async_sleep_behind_functools_cache_is_refused_where_the_timing_is_built(sleep: object, name: str) -> None:
+    """Refuse an async sleep behind ``functools.cache``, saying why: it hands back the coroutine its first call made.
+
+    Each was taken, and a second wait of the same seconds raised ``cannot reuse already awaited coroutine``.
+    """
+    message = (
+        r"^sleep= takes an async function of seconds, such as asyncio\.sleep "
+        rf"\(got {re.escape(name)}, behind functools\.cache\): functools\.cache caches the coroutine a call makes, "
+        r"which can be awaited once$"
     )
     with pytest.raises(TypeError, match=message):
         Timing(sleep=cast("Any", sleep))

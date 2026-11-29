@@ -143,8 +143,11 @@ block.
 `install()` is `headgate.timing.timing_override(clock.timing)`. The seam is public, so a test kit of your own can
 install a clock the same way: a `Timing(clock=..., sleep=..., wall_clock=..., random=...)`, whose four fields satisfy
 the `Clock`, `Sleep` and `RandomSource` protocols, set for a block with `timing_override`, and read back with
-`current_timing()`. Its `sleep` is an async function, or an object whose `__call__` is async; one that is not, such as
-`time.sleep`, which would block the event loop at the first backoff, raises `TypeError` where the `Timing` is built.
+`current_timing()`. Its `sleep` is an `async def`, or an object whose `__call__` is one. One that is not async raises
+`TypeError` where the `Timing` is built: `time.sleep`, which would block the event loop at the first backoff, and a
+plain `def` that returns `asyncio.sleep(seconds)`, though the `Sleep` protocol types it as one, since it takes any
+function that returns an awaitable. So does an async one behind `functools.cache`, which hands a second wait of the
+same seconds the coroutine the first one awaited.
 It is the one way in: no budget, registry, breaker or fake network takes a timing of its own, so
 build a shared one inside the block whose clock it should run on. A client given a shared `RateBudget`,
 `BreakerRegistry` or `RetryBudget` built on another timing raises `TypeError`, as it does for a `CachedTokenAuth` on

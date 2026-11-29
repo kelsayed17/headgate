@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import importlib.metadata
 import math
 import re
@@ -534,6 +535,51 @@ class _CountingNetwork(httpx2.AsyncBaseTransport):
 async def test_a_custom_transport_is_used_as_it_is() -> None:
     """Send through a custom transport, which owns its own pool and TLS."""
     network = _CountingNetwork()
+    await Client(base_url=_BASE, policy=CallPolicy(rate=_RATE), http=HttpOptions(transport=network)).get(
+        "a", expect=nothing
+    )
+    assert network.sends == 1
+
+
+def _answer_at_once(self: object, request: httpx2.Request) -> httpx2.Response:
+    """Answer *request* with a 200 there and then, as a ``handle_async_request`` written with ``def`` does."""
+    del self
+    return httpx2.Response(200, request=request)
+
+
+def test_a_transport_whose_send_is_not_async_is_refused_where_it_is_given() -> None:
+    """Refuse a ``handle_async_request`` written with ``def``: it failed at the first call, its response awaited."""
+    transport = type("_SyncSend", (httpx2.AsyncBaseTransport,), {"handle_async_request": _answer_at_once})()
+    message = (
+        r"^transport= takes an httpx2\.AsyncBaseTransport with an async def handle_async_request\(self, request\) "
+        r"\(got _SyncSend, whose handle_async_request is not async\): the client awaits the response it returns$"
+    )
+    with pytest.raises(TypeError, match=message):
+        HttpOptions(transport=transport)
+
+
+def _traced[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Wrap *function* in a plain one, as a tracing decorator does with ``functools.wraps``, naming what it wraps."""
+
+    @functools.wraps(function)
+    def traced(*args: P.args, **kwargs: P.kwargs) -> R:
+        return function(*args, **kwargs)
+
+    return traced
+
+
+class _TracedNetwork(_CountingNetwork):
+    """A network whose async ``handle_async_request`` is behind a plain decorator, whose wrapper makes its coroutine."""
+
+    @override
+    @_traced
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        return await super().handle_async_request(request)
+
+
+async def test_a_transports_async_send_behind_a_plain_decorator_is_taken() -> None:
+    """Take a ``handle_async_request`` a plain decorator wraps, judged by the async function it wraps, and send."""
+    network = _TracedNetwork()
     await Client(base_url=_BASE, policy=CallPolicy(rate=_RATE), http=HttpOptions(transport=network)).get(
         "a", expect=nothing
     )

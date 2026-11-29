@@ -35,12 +35,21 @@ from tests.support.responses import RESPONSE
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Sequence
 
+    from tests.security._servers import Answer, Seen
+
 #: The address a test's server listens on, standing in for a public address.
 _PUBLIC: Final = "127.0.0.1"
 #: A loopback address standing in for a private one.
 _PRIVATE: Final = "127.0.0.2"
 #: IPv6 loopback: a server listens there only when a test binds it, so it otherwise refuses a connection at once.
 _V6: Final = "::1"
+#: A timeout that ends at once a request curl sends to the wrong endpoint (TLS to a plain server, which waits).
+_SHORT: Final = httpx2.Timeout(2.0)
+
+
+def _strict_transport(_seen: Seen) -> Answer:
+    """Answer with a ``Strict-Transport-Security`` header, which asks a client to reach the name over TLS alone."""
+    return 200, {"Strict-Transport-Security": "max-age=3600"}, b"tls"
 
 
 def _binds_v6() -> bool:
@@ -161,6 +170,46 @@ class TestRealCurl:
 
         assert response.status_code == httpx2.codes.OK
         assert server.server_names == ["api.example"]
+
+    async def test_a_servers_strict_transport_security_is_ignored(self) -> None:
+        """Send a later ``http`` request as it is, though an ``https`` answer for its name asked for HSTS.
+
+        curl keeps no HSTS by default: an upgrade would send the request to an endpoint curl chose itself, which is why
+        the guard refuses ``HSTS_CTRL``.
+        """
+        guard = AddressGuard(_Resolver(_PUBLIC), check=_admitting(_PUBLIC))
+        transport = _pinned(guard, {CurlOpt.CAINFO: str(CERTS / "ca.pem")})
+        async with (
+            serving(_strict_transport, tls=True) as secure,
+            serving() as plain,
+            httpx2.AsyncClient(transport=transport, timeout=_SHORT) as client,
+        ):
+            await client.get(f"https://api.example:{secure.port}/x")
+            response = await client.get(f"http://api.example:{plain.port}/plain")
+
+        assert response.status_code == httpx2.codes.OK
+        assert [seen.path for seen in plain.requests] == ["/plain"]
+
+    async def test_a_servers_alt_svc_is_not_followed(self) -> None:
+        """Send every request to the vetted origin, though it names another endpoint as its alternative.
+
+        curl follows no ``Alt-Svc`` by default: the alternative here is ``localhost``, which curl would resolve itself,
+        unvetted, and that is why the guard refuses ``ALTSVC_CTRL``.
+        """
+        guard = AddressGuard(_Resolver(_PUBLIC), check=_admitting(_PUBLIC))
+        transport = _pinned(guard, {CurlOpt.CAINFO: str(CERTS / "ca.pem")})
+        async with serving(tls=True) as alternative:
+
+            def offer(_seen: Seen) -> Answer:
+                offered = f'h2="localhost:{alternative.port}"; ma=3600, h3=":{alternative.port}"; ma=3600'
+                return 200, {"Alt-Svc": offered}, b"origin"
+
+            async with serving(offer, tls=True) as origin, httpx2.AsyncClient(transport=transport) as client:
+                for n in range(3):
+                    await client.get(f"https://api.example:{origin.port}/{n}")
+
+        assert [seen.path for seen in origin.requests] == ["/0", "/1", "/2"]
+        assert alternative.requests == []
 
     async def test_concurrent_requests_to_one_name_each_reach_a_vetted_address(self) -> None:
         """Pin concurrent requests to one host and port, each through its own vetting."""
