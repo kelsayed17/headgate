@@ -42,6 +42,10 @@ change the public API; such changes are listed under **Changed** and **Removed**
   so a hook need not set one. A `Content-Length` a hook sets on such a body must be that length, whether it rewrote
   the body or not: another raises `TypeError` naming the hook and both lengths, and one on a chunked request raises
   `TypeError` saying to leave it out. A wrong length on a streamed upload fails as it is sent (see **Security**).
+- A multipart upload of a file with a descriptor that is no regular file's (a pipe, a socket) went under a
+  `Content-Length` httpx2 read off that descriptor, which states no such file's length (a pipe's is 0 on Linux and
+  Windows), so its body ran past it: the default transport refused it with h11's own error, and curl sent it as given.
+  Such a file is sent chunked, read once, as it can only be read.
 - A credential carried only in the body was never sent again after a 401: a `CachedTokenAuth` whose `attach` puts the
   token in the form kept the rejected token until it was due for refresh, and a `SigningAuth` that signs in the body
   gave the 401 to the caller. A signer re-sends once after a 401 to a hop it signed itself, wherever the call began

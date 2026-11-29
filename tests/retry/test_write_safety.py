@@ -133,6 +133,26 @@ async def test_an_upload_of_a_file_that_cannot_rewind_is_not_sent_again(pipe: Bi
     assert "the request body is a one-shot stream, so it is not sent again" in raised.value.__notes__
 
 
+@pytest.mark.parametrize("paired", [False, True], ids=["mapping-of-a-named-file", "pairs-of-a-bare-file"])
+async def test_an_upload_of_a_file_no_descriptor_sizes_goes_chunked(pipe: BinaryIO, *, paired: bool) -> None:
+    """Send a pipe's upload chunked, read once, rather than under a length its descriptor made up.
+
+    httpx2 sizes a file by its descriptor's ``st_size``, which is no file's length but a regular one's (a pipe's is 0 on
+    Linux), so the upload went under a ``Content-Length`` its body ran past, and the client refused it. A bare file
+    keeps the name httpx2 gives its part.
+    """
+    fake = FakeTransport().reply("POST", "/v1/upload", 201)
+    files = Multipart([("file", pipe)]) if paired else Multipart({"file": ("data.bin", pipe)})
+
+    await client(fake).post("upload", body=files, expect=nothing)
+
+    [sent] = fake.calls
+    assert (sent.headers.get("Transfer-Encoding"), "Content-Length" in sent.headers) == ("chunked", False)
+    filename = str(pipe.name) if paired else "data.bin"
+    assert _BODY in sent.content
+    assert f'filename="{filename}"'.encode() in sent.content
+
+
 @pytest.fixture(params=["in-memory", "regular-file"])
 def rewindable(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[BinaryIO]:
     """Yield a file holding the body that can be read again from its start: a ``BytesIO``, or a file on disk."""
