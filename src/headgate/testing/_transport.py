@@ -12,7 +12,16 @@ from typing import Final, Self, cast, final, override
 import httpx2
 
 from headgate._client import Client
-from headgate._core import check_kind, check_status, named, origin_text, sealed
+from headgate._core import (
+    CallContext,
+    SendProgress,
+    check_kind,
+    check_status,
+    named,
+    origin_text,
+    progress_of,
+    sealed,
+)
 from headgate._stack import (
     NETWORK_OVERRIDE,
     OFFLINE_TRANSPORTS,
@@ -105,8 +114,17 @@ class _Route:
 
 
 async def _snapshot(request: httpx2.Request) -> httpx2.Request:
-    """Return a copy of *request* as it is sent now: its headers, and its body read from its stream on this send."""
+    """Return a copy of *request* as it is sent now: its headers, and its body read from its stream on this send.
+
+    The read is for the log, so it leaves the attempt's count of bytes written as it was: the fake reports no send
+    progress, and a failure its reply raises is judged by its type, a connect failure as one before the write.
+    """
+    context = CallContext.find(request)
+    # A request sent outside a client has no attempt to leave uncounted.
+    progress = SendProgress() if context is None else progress_of(context)
+    written = progress.bytes_sent
     body = b"".join([chunk async for chunk in cast("httpx2.AsyncByteStream", request.stream)])
+    progress.bytes_sent = written
     sent = httpx2.Request(request.method, request.url, content=body, extensions=dict(request.extensions))
     sent.headers = request.headers.copy()  # as sent: `content=` would add a `Content-Length` a chunked body lacks
     return sent
@@ -136,22 +154,24 @@ class FakeTransport(httpx2.AsyncBaseTransport):
     served many times; a response over a one-shot async stream cannot); a status for an empty response; or a
     function of the request returning a response, possibly awaitable, for a reply that depends on what was sent or
     that raises an ``httpx2`` error to simulate a network failure. A function that returns anything else (``None``, a
-    body, a ``Respond``) fails the call with ``TypeError``, naming its route and what it returned.
+    body, a ``Respond``) fails the call with ``TypeError``, naming its route and what it returned. The body of a
+    ``Respond``, a status or a copied response arrives as the network's does, still to be read: once, before the
+    response is closed, so a stream over it holds its rate budget's ``max_in_flight`` slot until it is.
 
     Every send is logged as a snapshot of the request as it went out: its headers then, and its body read from the
     request's stream on that send, as a network transport reads it. A request changed between attempts therefore
     shows each attempt's own headers, and a one-shot body sent a second time raises ``httpx2.StreamConsumed`` (or the
-    retry layer's refusal) instead of replaying the first read. A reply function is given the snapshot.
+    retry layer's refusal) instead of replaying the first read. A reply function is given the snapshot. The fake
+    reports no progress of a send, as a transport that writes nothing to a network: a failure a reply function raises
+    is judged by its type, so ``httpx2.ConnectError``, ``ConnectTimeout`` and ``PoolTimeout`` came before anything was
+    written, as from :class:`~headgate.testing.ConnectFail`, and any other may have been processed.
     """
-
-    #: Whether a client closed the transport: ``False`` until its ``aclose()``.
-    closed: bool
 
     def __init__(self) -> None:
         """Start with no routes and an empty log."""
         self._routes: dict[tuple[str, str, str], _Route] = {}
         self._calls: list[httpx2.Request] = []
-        self.closed = False
+        self._closed = False
 
     def reply(self, method: str, path: str, *replies: Reply) -> Self:
         """Answer *method* requests to *path*, a path or an absolute URL, with *replies*, replacing any route there.
@@ -181,6 +201,11 @@ class FakeTransport(httpx2.AsyncBaseTransport):
         """Every request the transport was sent, in order, matched or not."""
         return tuple(self._calls)
 
+    @property
+    def closed(self) -> bool:
+        """Whether a client closed the transport: ``False`` until its ``aclose()``."""
+        return self._closed
+
     def calls_to(self, method: str, path: str) -> tuple[httpx2.Request, ...]:
         """Return the requests sent to *method* *path*, in order: a path on any host, or an absolute URL's alone.
 
@@ -209,11 +234,12 @@ class FakeTransport(httpx2.AsyncBaseTransport):
             msg = f"no route for {sent.method} {sanitize_url(str(sent.url))} (routes: {known})"
             raise UnmatchedRequestError(msg)
         reply = route.next_reply()
+        # A body still to arrive, as the network's: read once, closed with its response, which holds its slot till then.
         if isinstance(reply, Respond):
             headers, body = response_parts(reply)
-            return httpx2.Response(reply.status_code, headers=headers, content=body, request=request)
+            return httpx2.Response(reply.status_code, headers=headers, stream=httpx2.ByteStream(body), request=request)
         if isinstance(reply, int):
-            return httpx2.Response(reply, request=request)
+            return httpx2.Response(reply, stream=httpx2.ByteStream(b""), request=request)
         if isinstance(reply, httpx2.Response):
             # A response built with ``content=`` holds an in-memory stream, which can be iterated again and again.
             return httpx2.Response(reply.status_code, headers=reply.headers, stream=reply.stream, request=request)
@@ -231,7 +257,7 @@ class FakeTransport(httpx2.AsyncBaseTransport):
     @override
     async def aclose(self) -> None:
         """Record that the client closed the transport."""
-        self.closed = True
+        self._closed = True
 
 
 # A client built outside every block on one of these reaches no network, so another test's block lets it send.

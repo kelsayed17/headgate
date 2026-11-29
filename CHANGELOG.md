@@ -57,6 +57,36 @@ change the public API; such changes are listed under **Changed** and **Removed**
   resolved the name in headgate's own module, so a model's name was taken and every call failed with
   `PydanticUserError`, outside the `ClientError` tree, while a builtin's name such as `"int"` read; msgspec refused
   every name in its own words, `Type ''Order'' is not supported`. Write `reader(Order)`, `reader(int)`.
+- A `FakeTransport` reply given as a `Respond` or a bare status arrived already read, unlike the network's: a
+  `stream()` or `events()` block over it gave its rate budget's `max_in_flight` slot back as it was entered, so a call
+  the open stream keeps waiting on the network went through in the test, and a body read twice, or after its block,
+  gave its bytes again. Its body now arrives still to be read, as a copied `httpx2.Response`'s and a `FaultyTransport`
+  `Respond`'s already did: a second read raises `httpx2.StreamConsumed`, a read after the block `httpx2.StreamClosed`,
+  and the slot is held until the block ends. A test that read a stream's body twice reads it once and keeps the bytes.
+  A `Respond`'s reply no longer carries the `Content-Length` httpx2 added, as `FaultyTransport`'s carries none: give
+  it in `headers=` where a test reads it.
+- `Respond` takes every field but `status_code` by keyword, as `httpx2.Response` takes its `headers`:
+  `Respond(201, {"id": "r-1"})` took the JSON meant for the body as the headers, and the call then failed as
+  `unreadable 201 body ...: not JSON`, which did not point at the argument. It now raises `TypeError` where the step
+  is built. Write `Respond(201, json={"id": "r-1"})`, and `Respond(200, headers={...})` where the headers came second.
+- `Respond(json=None)` sent no body, so no step could answer JSON's `null`. It now sends `null` as
+  `application/json`, as `Json(None)` sends it, and raises `ValueError` beside `content=`, as any `json=` does; a step
+  given no `json=` sends no JSON body, as before. Leave `json=` out, or write `Respond()`, where `json=None` meant no
+  body.
+- `Respond` held the `headers=` it was given, the caller's own dict or `httpx2.Headers`, so an edit to it after the
+  step was built, the caller's or one through `step.headers`, changed what the step answered, past the checks made when
+  it was built. It now holds a read-only copy, as `HttpOptions(headers=)` and `Expect(headers=)` hold theirs, read as
+  an `httpx2.Headers` reads and sent with each line it repeats; an edit through `step.headers` raises `TypeError`.
+  Build another step for other headers: `dataclasses.replace(step, headers={...})`. Like an `HttpOptions`, a step
+  given headers as a mapping can no longer be pickled or deep-copied (`copy.deepcopy`, `dataclasses.asdict`): build
+  it afresh, or copy it with `copy.copy` or `dataclasses.replace`.
+- `FaultCall` takes its fields by keyword, where it took all nine by position, and its `url` is the `httpx2.URL` sent,
+  as a `FakeTransport.calls` request's is, where it was the URL's text: `call.url.params["page"]` reads a query
+  parameter from either log. A comparison with a `str` holds as before; write `str(call.url)` where a test needs the
+  text (`str(call.url).startswith("https://")`).
+- `FakeTransport.closed` is a read-only property, as `calls` is: an assignment (`fake.closed = "yes"`) stuck, so a test
+  could read back what it wrote rather than what the client did. It now raises `AttributeError`. Read it as before,
+  and build a new `FakeTransport` where a test reset it.
 
 ### Fixed
 
@@ -109,6 +139,24 @@ change the public API; such changes are listed under **Changed** and **Removed**
   with the library's error chained, and `headgate.msgspec.to_builtins` names such a class as the pydantic flavor's
   does. A failure that names no class, such as a dict key msgspec cannot write or a pydantic serializer of your own
   that raises, is raised as the library raised it, as before.
+- A POST with a body whose `FakeTransport` reply function raised `httpx2.ConnectError`, `ConnectTimeout` or
+  `PoolTimeout` was not sent again, where `FaultyTransport`'s `ConnectFail` and the network both re-send it: the fake
+  read the body for its log, before the function ran, through the layer that counts what is written, so the failure
+  read as one after the body was sent. The fake now leaves that read uncounted and reports no progress, as a transport
+  that writes to no network, so a failure a reply function raises is judged by its type: a connect failure as one
+  before the write, and any other as one that may have reached the server, so a POST is not re-sent after it.
+- `Slow(math.inf)`, a server that never answers, raised `ValueError: sleep(seconds) takes a finite number of seconds`
+  from inside the transport under `TestClock.install()`, and answered at once under `instant_waits()`, on a request
+  with no read timeout. It now waits until the call is cancelled, on any timing, as it did on the real clock; past a
+  read timeout it still raises `ReadTimeout` once the timeout has passed.
+- The testing guide did not say that a hedge's timer is one of the waits `instant_waits()` makes instant and a
+  `TestClock` moves past, so a hedged GET over a fake that waits on real time sends every hedge `max_extra` allows,
+  three where production sends one. It now says so, and how a fake that sleeps on the test clock is hedged as
+  production hedges it. The behavior is unchanged: a hedge waits as every wait of the client does.
+- The testing guide did not give `TestClock`'s default `epoch`, `1_800_000_000.0` (2027-01-15 08:00:00 UTC), nor
+  say why a call the event loop's timer cuts off under a `TestClock` reports `deadline exceeded after 0s`: its error
+  reports the time on the clock, as its events and history do, and the clock did not move while the timer ran the
+  deadline's seconds in real time. It now says both.
 
 ## [0.14.0] - 2026-11-29
 

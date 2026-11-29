@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
+import math
 from typing import TYPE_CHECKING, Any, cast, override
 
 import httpx2
@@ -19,18 +21,21 @@ from headgate.retry._tracking import SendTrackingTransport, head_size
 from headgate.testing import (
     ConnectFail,
     DropMidBody,
+    FaultCall,
     FaultyTransport,
     PoolFull,
     RefusedStream,
     Respond,
     Slow,
     TestClock,
+    instant_waits,
 )
 from headgate.testing._faults import response_parts
 from tests.support.timing import built_on
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    import contextlib
+    from collections.abc import AsyncIterator, Callable, Iterator
 
     from headgate.testing import Step
 
@@ -252,6 +257,28 @@ async def test_slow_past_the_read_timeout_times_out_at_the_timeout() -> None:
     assert clock.sleeps == [_READ_TIMEOUT]
 
 
+@pytest.mark.parametrize("waits", [lambda: TestClock().install(), instant_waits], ids=["test-clock", "instant-waits"])
+async def test_slow_forever_without_a_read_timeout_never_answers(
+    waits: Callable[[], contextlib.AbstractContextManager[object]],
+) -> None:
+    """Never answer ``Slow(math.inf)`` without a read timeout, until the send is cancelled, whatever the timing.
+
+    On the test clock it raised the clock's ``ValueError`` for an infinite sleep, and under ``instant_waits()`` it
+    answered at once, where on the real clock it never answers.
+    """
+    with waits():
+        network = FaultyTransport(schedule=[Slow(seconds=math.inf)])
+    request, _ = _request(timeout={"read": None})
+
+    send = asyncio.create_task(network.handle_async_request(request))
+    done, _ = await asyncio.wait({send}, timeout=0.05)
+    send.cancel()
+
+    assert done == set()
+    with pytest.raises(asyncio.CancelledError):
+        await send
+
+
 @pytest.mark.parametrize("timeouts", [None, {"read": None}])
 async def test_slow_without_a_read_timeout_waits_in_full(timeouts: dict[str, float | None] | None) -> None:
     """Wait the whole delay when the request carries no read timeout."""
@@ -425,6 +452,78 @@ def test_respond_sends_each_line_of_a_repeated_header() -> None:
     step = Respond(headers=httpx2.Headers([("set-cookie", "a=1"), ("set-cookie", "b=2")]))
 
     assert response_parts(step)[0] == [("set-cookie", "a=1"), ("set-cookie", "b=2")]
+
+
+def test_respond_takes_every_field_but_its_status_by_keyword() -> None:
+    """Refuse a field after ``status_code`` given by position, as ``httpx2.Response`` refuses its headers so.
+
+    ``Respond(201, {"id": "r-1"})`` took the JSON meant for the body as the headers, and the call then failed on a 201
+    body that is not JSON, which did not point at the argument.
+    """
+    build = cast("Any", Respond)
+
+    with pytest.raises(TypeError, match=r"takes from 1 to 2 positional arguments but 3 were given"):
+        build(201, {"id": "r-1"})
+    assert Respond(201, json={"id": "r-1"}).json == {"id": "r-1"}
+
+
+def test_respond_sends_none_as_a_json_null() -> None:
+    """Send ``json=None`` as JSON's ``null``, as ``Json(None)`` sends it; a step given no ``json=`` sends no JSON.
+
+    ``None`` stood for no body, so no step could answer ``null``.
+    """
+    assert response_parts(Respond(json=None)) == ([("Content-Type", "application/json")], b"null")
+    assert response_parts(Respond()) == ([], b"")
+    with pytest.raises(ValueError, match=r"^Respond takes a body as json= or as content=, not both: "):
+        Respond(json=None, content=b"x")
+
+
+def test_respond_holds_its_headers_read_only() -> None:
+    """Hold a copy of the headers a ``Respond`` is given, read-only, as a frozen value holds what it is given.
+
+    The step kept the dict or ``httpx2.Headers`` it was given, so an edit to it, the caller's or one through the step,
+    changed what the step answered, past the checks made when it was built. A copy of the step keeps each line.
+    """
+    given = {"X-Id": "7"}
+    lines = httpx2.Headers([("set-cookie", "a=1"), ("set-cookie", "b=2")])
+    step, cookies = Respond(headers=given), Respond(headers=lines)
+    given["X-Id"] = "8"
+    lines["set-cookie"] = "c=3"
+
+    for held in (step.headers, cookies.headers):
+        with pytest.raises(TypeError):
+            cast("Any", held)["X-Id"] = "9"
+    both = [("set-cookie", "a=1"), ("set-cookie", "b=2")]
+    assert response_parts(step)[0] == [("X-Id", "7")]
+    assert response_parts(dataclasses.replace(cookies, status_code=201))[0] == both
+    read, original = cookies.headers, httpx2.Headers(both)
+    assert (read["Set-Cookie"], list(read), len(read), repr(read)) == (
+        original["Set-Cookie"],
+        list(original),
+        len(original),
+        repr(original),
+    ), "read as the httpx2.Headers it was given"
+
+
+def test_a_fault_call_takes_its_fields_by_keyword() -> None:
+    """Refuse a ``FaultCall`` given its fields by position: nine, which no reader of the call could tell apart."""
+    build = cast("Any", FaultCall)
+
+    with pytest.raises(TypeError, match=r"takes 1 positional argument but 5 were given"):
+        build(Respond(), "GET", httpx2.URL("https://api.test/x"), httpx2.Headers())
+
+
+async def test_a_fault_calls_url_is_the_url_sent() -> None:
+    """Log the URL sent as an ``httpx2.URL``, as ``FakeTransport.calls`` does, so a test reads both logs one way.
+
+    It was the URL's text, so ``call.url.params`` worked on one fake's log and failed on the other's.
+    """
+    network = FaultyTransport(schedule=[Respond(204)])
+    request = httpx2.Request("GET", "https://api.test/x?page=2")
+
+    await (await network.handle_async_request(request)).aclose()
+
+    assert (network.calls[0].url, network.calls[0].url.params["page"]) == (request.url, "2")
 
 
 def test_respond_sends_its_json_as_json_dumps_spells_it() -> None:
