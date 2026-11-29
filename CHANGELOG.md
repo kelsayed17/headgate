@@ -6,6 +6,17 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-11-29
+
+Security and data-integrity fixes from a fresh review of 0.14.0, each present since 0.13.x. An auth's retry after a
+401 no longer sends a POST a 303 answered again: the call goes on as the redirected GET. `retryable` now judges the
+call as it stands, so rescheduling a call whose write the server may have taken, or whose idempotency key the client
+made for it, no longer repeats the write. A middleware's `call_next` refuses a request built without the call's
+extensions, which could serve one tenant another's cached response and send the call's headers to a moved origin, and
+a late call from a task the middleware left running. A `CassetteFilter` set up through vcrpy's config alone keeps a
+token mint's secrets out of the cassette. Two changes for code that ran: such a middleware call is now refused, and a
+GET cut off by its deadline is now `retryable`.
+
 ### Security
 
 - `otp`, the one-time password a verification endpoint takes in its query, was not a secret name: an error message,
@@ -2887,7 +2898,8 @@ Python 3.14.
 - The `headgate.msgspec` and `headgate.pydantic` codec flavors, the optional `AsyncCurlTransport` (`headgate[curl]`),
   `headgate.health` snapshots and `headgate.policy.policy_disabled()`.
 
-[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/kelsayed17/headgate/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/kelsayed17/headgate/compare/v0.13.4...v0.14.0
 [0.13.4]: https://github.com/kelsayed17/headgate/compare/v0.13.3...v0.13.4
 [0.13.3]: https://github.com/kelsayed17/headgate/compare/v0.13.2...v0.13.3
