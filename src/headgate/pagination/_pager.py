@@ -25,6 +25,7 @@ as a redirect would be, and one that is no http or https URL with a host (``file
 ``ClientError``, as the server's bad data. Both are the walk's, so they hold for every pager.
 """
 
+import copy
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
@@ -350,17 +351,20 @@ def _position[B](request: PageRequest[B], param: str, default: int, what: str, *
     It is read where a verb would send it from: the params, when they name *param*, else the URL's own query.
 
     :raises ValueError: for a value that is neither, or is below *minimum*, naming it *what* (``"a page number"``,
-        ``"an offset"``, ``"a page size"``).
+        ``"an offset"``, ``"a page size"``), and the URL's own query when the value is the URL's.
     """
     params = request.params or {}
-    value = params[param] if param in params else _own_query(request.url).get(param)
+    if param in params:
+        value, where = params[param], ""
+    else:
+        value, where = _own_query(request.url).get(param), " in the URL's own query"
     if value is None:
         return default
     if isinstance(value, str) and value.isascii() and value.isdecimal() and int(value) >= minimum:
         return int(value)
     if isinstance(value, int) and not isinstance(value, bool) and value >= minimum:
         return value
-    msg = f"{param} must be {what}, an int >= {minimum} or a string of its digits (got {value!r})"
+    msg = f"{param} must be {what}, an int >= {minimum} or a string of its digits (got {value!r}{where})"
     raise ValueError(msg)
 
 
@@ -395,23 +399,15 @@ def _posted[B](request: PageRequest[B], pager: str) -> B:
     return request.payload
 
 
-def _new_body[B](body: B, following: B, name: str) -> B:
-    """Return *following*, what ``put=`` returned for the page after *body*'s, refusing a coroutine or *body* itself.
+def _put[B, V](put: Callable[[B, V], B], body: B, value: V) -> B:
+    """Return the next page's body, what *put* builds with *value* from a deep copy of *body*, the page before's.
 
-    Each iteration of the walk starts from the caller's ``payload=``, so a ``put`` that hands back the body it was
-    given, changed in place, starts the next one at a later page; one that changed nothing asks for the same page.
+    Each iteration of the walk starts from the caller's ``payload=``, so *put* may change the copy it is handed, at its
+    top or in what it nests, and return it: neither the caller's body nor an earlier page's is changed under it.
 
-    :raises TypeError: naming ``put=``: for an ``async def`` one, as :func:`_synchronous` does, and for *body* itself,
-        saying to return a new body with its *name* (``cursor``, ``offset``) set.
+    :raises TypeError: for an ``async def`` *put*, as :func:`_synchronous` does.
     """
-    if _synchronous("put=", following) is body:
-        msg = (
-            "put= returns a new body for the next page, leaving the one it was given alone, since each iteration of "
-            f'the walk starts from payload= (got the body it was given): return a new one, such as {{**body, "{name}": '
-            f"{name}}}"
-        )
-        raise TypeError(msg)
-    return following
+    return _synchronous("put=", put(copy.deepcopy(body), value))
 
 
 @dataclass(frozen=True, slots=True)
@@ -709,12 +705,11 @@ class BodyCursor[I, P, B](WritingPager[I, P, B]):
 
     For an endpoint that takes its search as a request body (a search API, a JSON-RPC call): the walk POSTs the
     ``payload=`` the caller passed ``paginate``, and each next page POSTs ``put(body, cursor)``, the same body carrying
-    the cursor ``next`` read from the page. ``put`` returns a new body, leaving the one it was given as it was, since
-    each iteration of the walk starts from the caller's ``payload=``: one that returns the body it was given raises
-    ``TypeError`` at the first page it rewrites. ``write`` encodes each page's body (a flavor's ``writer``); without it
-    the body is sent as JSON, so it is builtins.
-    The last page is the one whose ``next`` returns ``None`` or ``""``, or one with no items (``stop_on_empty=False``
-    follows the cursor past an empty page).
+    the cursor ``next`` read from the page. ``put`` is handed a deep copy of the body it builds on, which it may change
+    in place and return (``body["cursor"] = cursor; return body``) or replace, so the caller's ``payload=``, which each
+    iteration of the walk starts from, is never changed. ``write`` encodes each page's body (a flavor's ``writer``);
+    without it the body is sent as JSON, so it is builtins. The last page is the one whose ``next`` returns ``None`` or
+    ``""``, or one with no items (``stop_on_empty=False`` follows the cursor past an empty page).
     """
 
     read: Reader[P] | Expect[P]
@@ -756,20 +751,19 @@ class BodyCursor[I, P, B](WritingPager[I, P, B]):
         returned("next=", cursor, str, _CURSOR)
         if cursor is None or not cursor:
             return None
-        body = _posted(request, "BodyCursor")
-        return request.with_payload(_new_body(body, self.put(body, cursor), "cursor"))
+        return request.with_payload(_put(self.put, _posted(request, "BodyCursor"), cursor))
 
 
 @dataclass(frozen=True, slots=True)
 class BodyOffset[I, P, B](WritingPager[I, P, B]):
     """Pages of at most ``page_size`` items, addressed by the offset of their first item, carried in the POSTed body.
 
-    ``offset`` reads the offset from a body and ``put`` returns a new body at another one, never the body it was given,
-    as on :class:`BodyCursor`. The walk starts at the offset the first request's body carries, and advances by the
-    number of items each page held. A page holding fewer than ``page_size`` items (or none) is the last; with
-    ``total``, the walk ends as on :class:`Offset`, counting from offset 0. The page size itself is the caller's to put
-    in the body, as it is the caller's to put in :class:`Offset`'s query. ``write`` encodes each page's body, as for
-    :class:`BodyCursor`.
+    ``offset`` reads the offset from a body and ``put`` returns the body at another one, built from a deep copy of the
+    body it is handed, as on :class:`BodyCursor`. The walk starts at the offset the first request's body carries, and
+    advances by the number of items each page held. A page holding fewer than ``page_size`` items (or none) is the
+    last; with ``total``, the walk ends as on :class:`Offset`, counting from offset 0. The page size itself is the
+    caller's to put in the body, as it is the caller's to put in :class:`Offset`'s query. ``write`` encodes each page's
+    body, as for :class:`BodyCursor`.
     """
 
     counts_pages: ClassVar[bool] = True
@@ -819,7 +813,7 @@ class BodyOffset[I, P, B](WritingPager[I, P, B]):
         following = self._offset_of(body) + count
         if _last(page, count, self.page_size, self.total, following):
             return None
-        return request.with_payload(_new_body(body, self.put(body, following), "offset"))
+        return request.with_payload(_put(self.put, body, following))
 
     def _offset_of(self, body: B) -> int:
         """Return the offset ``offset`` reads from *body*, refusing what is not an ``int``, naming ``offset=``."""

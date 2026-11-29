@@ -114,8 +114,7 @@ where the walk takes it. An `items` that returns no sequence (a
 generator included: the strategy counts the items and tests for none; a set or a dict's view is taken), or returns
 text or a mapping, whose characters or keys the walk would yield as items, a pager's own `page_items` that returns no
 iterable, text or a mapping, a `total` that returns neither an `int` nor `None`, a `next` that returns neither a `str`
-(or, for `NextUrl`, an `httpx2.URL`) nor `None`, an `offset` that returns no `int`, a `put` that returns the body it
-was given, and a `write` that returns no
+(or, for `NextUrl`, an `httpx2.URL`) nor `None`, an `offset` that returns no `int`, and a `write` that returns no
 `EncodedBody` raise `TypeError` naming the hook, as a reader's `refuse=` does, rather than fail inside the walk or
 send what the hook returned. A `next` that reads a numeric cursor returns its text, `str(cursor)`. Every hook is a
 synchronous function, which the walk calls without awaiting: one that returns a coroutine, an `async def`, raises
@@ -146,7 +145,8 @@ HIT_PAGES = Offset(reader(SearchPage), items=hits_of, page_size=100, param="from
 
 `PageNumber` asks for page 1, 2, 3 and so on, starting at the page the caller's `params=` name, else the URL's own
 query (`"filings?page=3"`), as an int or a string of digits, or at `start` when neither names one; a value there that
-is no page number raises `ValueError` from `paginate`. `more` reads from a page whether another follows: a page count, a
+is no page number, an empty `"filings?page="` included, raises `ValueError` from `paginate`, which names the URL's
+own query when the value came from it. `more` reads from a page whether another follows: a page count, a
 `has_more` flag, or a `next` link read only as a yes or no:
 
 <!-- docs-test: run -->
@@ -204,8 +204,8 @@ async for item in client.paginate("search", payload=query, pager=SEARCH_PAGES):
     ...
 ```
 
-A body of builtins needs no writer: leave out `write=` and have `put` return a new dict, `{**body, "cursor": cursor}`,
-and each page's body is sent as JSON. `payload=None` is no body, so a method with an optional body makes one call: under a `Cursor` or `Offset` the walk
+A body of builtins needs no writer: leave out `write=` and have `put` set the cursor in the dict it is handed and
+return it, and each page's body is sent as JSON. `payload=None` is no body, so a method with an optional body makes one call: under a `Cursor` or `Offset` the walk
 is then GETs, and the writer goes unused. A body of another type than the pager's, and a body on a GET-only pager
 (`LinkHeader`, `NextUrl`), are type errors. A body pager given no body raises `ValueError` from the `paginate` call
 itself, before anything is fetched, and so does `body=`, which a walk does not take (its body is `payload=`), with a
@@ -235,10 +235,11 @@ def at_offset(query: Query, offset: int) -> Query:
 ROW_PAGES = BodyOffset(reader(list[Row]), items=rows_of, page_size=5000, offset=offset_of, put=at_offset, write=QUERY)
 ```
 
-`put` returns a new body and leaves the one it was given alone, so the caller's body is never changed under it, and
-each iteration of the walk starts from it again. A `put` that returns the body it was given, as
-`body["cursor"] = cursor; return body` does, raises `TypeError` at the first page it rewrites: changed in place, the
-caller's body would start the next iteration at a later page, skipping the first ones.
+`put` is handed a deep copy of the body it builds on, the caller's for the second page and the page before's after
+that, so it may change that copy in place, at its top or in a dict it nests, and return it
+(`body["cursor"] = cursor; return body`), or return another body. The caller's body is never changed under it, so
+each iteration of the walk starts from it as written. A body `copy.deepcopy` cannot copy, such as one holding a lock,
+fails the walk at its second page with the `TypeError` it raises.
 `Cursor` and `Offset` page a POST as well, by query parameter, sending the same body with each page: give them the
 body's writer, as in `Cursor(reader(Page), ..., write=QUERY)`, and pass `payload=`, or leave the writer out
 for builtins sent as JSON. Without a writer, nothing tells the type checker the body's type, so a walk of POSTs of

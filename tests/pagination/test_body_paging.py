@@ -8,6 +8,7 @@ An in-memory API reads each page's JSON body and answers from it, so what a walk
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import io
 import itertools
@@ -237,9 +238,22 @@ async def test_a_body_without_a_writer_is_sent_as_json() -> None:
 
 
 def _cursor_in_place(body: dict[str, object], cursor: str) -> dict[str, object]:
-    """Set *cursor* in *body* itself and hand it back, as the obvious spelling for a dict does."""
+    """Set *cursor* in *body* itself and hand it back, the obvious spelling for a dict."""
     body["cursor"] = cursor
     return body
+
+
+def _nested_cursor_in_place(body: dict[str, object], cursor: str) -> dict[str, object]:
+    """Set *cursor* in the dict *body* nests, and hand *body* itself back."""
+    cast("dict[str, object]", body["filters"])["cursor"] = cursor
+    return body
+
+
+def _nested_cursor_on_a_copy(body: dict[str, object], cursor: str) -> dict[str, object]:
+    """Return a shallow copy of *body*, whose nested dict, the one *body* holds too, is given *cursor*."""
+    following = {**body}
+    cast("dict[str, object]", following["filters"])["cursor"] = cursor
+    return following
 
 
 def _offset_in_place(body: dict[str, object], offset: int) -> dict[str, object]:
@@ -253,43 +267,65 @@ def _offset_in(body: dict[str, object]) -> int:
     return cast("int", body["offset"])
 
 
-@pytest.mark.parametrize(
-    ("pager", "name"),
-    [
-        (
-            BodyCursor[Item, Page, dict[str, object]](
-                reader(Page), items=items_of, next=cursor_of, put=_cursor_in_place
-            ),
-            "cursor",
+def _by_any_cursor(request: httpx2.Request) -> httpx2.Response:
+    """Serve the cursor walk's pages by the cursor a body carries, at its top or in its ``filters``."""
+    body = json.loads(request.content)
+    ids, following = _CURSOR_PAGES[body.get("cursor") or body["filters"].get("cursor")]
+    return _page(request, ids, following)
+
+
+def _cursor_put(put: Callable[[dict[str, object], str], dict[str, object]]) -> Pager[Item, Page, dict[str, object]]:
+    """Return a cursor walk over dict bodies whose ``put=`` is *put*."""
+    return BodyCursor[Item, Page, dict[str, object]](reader(Page), items=items_of, next=cursor_of, put=put)
+
+
+#: Walks whose ``put=`` changes the body it is given, each with the API that answers it, its payload as written, and
+#: the items it walks.
+_CHANGING_PUTS: Final = [
+    pytest.param(_cursor_put(_cursor_in_place), _by_any_cursor, {"filters": {}}, [1, 2, 3, 4], id="in-place"),
+    pytest.param(
+        _cursor_put(_nested_cursor_in_place), _by_any_cursor, {"filters": {"cursor": None}}, [1, 2, 3, 4], id="nested"
+    ),
+    pytest.param(
+        _cursor_put(_nested_cursor_on_a_copy),
+        _by_any_cursor,
+        {"filters": {"cursor": None}},
+        [1, 2, 3, 4],
+        id="nested-on-a-shallow-copy",
+    ),
+    pytest.param(
+        BodyOffset[Item, Page, dict[str, object]](
+            reader(Page), items=items_of, page_size=2, offset=_offset_in, put=_offset_in_place
         ),
-        (
-            BodyOffset[Item, Page, dict[str, object]](
-                reader(Page), items=items_of, page_size=2, offset=_offset_in, put=_offset_in_place
-            ),
-            "offset",
-        ),
-    ],
-    ids=["body-cursor", "body-offset"],
-)
-async def test_a_put_that_returns_the_body_it_was_given_is_refused(
-    pager: Pager[Item, Page, dict[str, object]], name: str
+        _by_body_offset(total=5),
+        {"limit": 2, "offset": 0},
+        [0, 1, 2, 3, 4],
+        id="offset-in-place",
+    ),
+]
+
+
+@pytest.mark.parametrize(("pager", "answer", "written", "walked"), _CHANGING_PUTS)
+async def test_a_put_that_changes_the_body_it_is_given_leaves_the_payload_as_written(
+    pager: Pager[Item, Page, dict[str, object]],
+    answer: Callable[[httpx2.Request], httpx2.Response],
+    written: dict[str, object],
+    walked: list[int],
 ) -> None:
-    """Refuse a ``put=`` that hands back the body it was given, at the first page it rewrites.
+    """Hand ``put=`` a deep copy of the body it builds on, so iterating the walk again starts at its first page.
 
-    Changed in place, the body is the caller's ``payload=``, so iterating the walk again would start from the page it
-    reached; unchanged, it would ask for the same page again.
+    A ``put`` that changes the body it is given, at its top or in a dict it nests, through a shallow copy or not, would
+    otherwise change the caller's ``payload=``, which each iteration starts from, and skip the first pages.
     """
-    api = _Api(lambda request: _page(request, [1, 2], "b"))
-    query: dict[str, object] = {"kind": "a", "offset": 0}
-    refusal = (
-        r"^put= returns a new body for the next page, leaving the one it was given alone, since each iteration of the "
-        rf"walk starts from payload= \(got the body it was given\): return a new one, such as \{{\*\*body, "
-        rf'"{name}": {name}\}}$'
-    )
+    api = _Api(answer)
+    query = copy.deepcopy(written)
+    walk = api.client().paginate("search", payload=query, pager=pager)
 
-    with pytest.raises(TypeError, match=refusal):
-        await api.client().paginate("search", payload=query, pager=pager).collect()
-    assert len(api.sent) == 1, "no page past the first is fetched"
+    assert [item.id async for item in walk] == walked
+    assert [item.id async for item in walk] == walked, "the second iteration starts again at the first page"
+    assert query == written, "the caller's payload is as it was written"
+    bodies = api.bodies(dict[str, object])
+    assert bodies[0] == bodies[len(bodies) // 2] == written, "each iteration posts the payload as written first"
 
 
 async def test_a_query_cursor_walk_can_post_a_body() -> None:

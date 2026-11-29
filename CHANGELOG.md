@@ -100,9 +100,11 @@ change the public API; such changes are listed under **Changed** and **Removed**
   pager=PageNumber(...))` walked from page 1, sending `?page=1`, `?page=2`, the URL's own `page=3` dropped as a name
   the params then gave, and `"rows?offset=4&limit=2"` under `Offset(page_size=3, size_param="limit")` sent
   `offset=0&limit=3`, losing both the start and the page size. When `params=` do not give it, the walk now starts at
-  the URL's own value, as a verb would send it, and keeps a page size the URL gives under `size_param`; a value there
-  that is no number raises `ValueError` from `paginate`, as one in `params=` does. To start elsewhere than the URL
-  says, give the start in `params=`, which a name both give takes.
+  the URL's own value, as a verb would send it, and keeps a page size the URL gives under `size_param`. A URL whose own
+  value there is no number, `"items?page="` or `"items?page=abc"`, which 0.15.0 walked from `start`, is refused:
+  `paginate` raises `ValueError`, as for such a value in `params=`, naming the URL's own query, `page must be a page
+  number, an int >= 0 or a string of its digits (got '' in the URL's own query)`. Drop the pair from the URL, or give
+  the start in `params=`, which a name both give takes, as you do to start elsewhere than the URL says.
 - A pager of your own whose `page_items` returns text, a `str` or `bytes`, walked its characters as items (`"abc"` as
   `"a"`, `"b"`, `"c"`, and `b"ab"` as `97`, `98`), where a strategy's `items=` refuses the same. It now raises
   `TypeError` from the walk, naming it as `Class.page_items()`, as a mapping does: return a list of the items,
@@ -111,12 +113,6 @@ change the public API; such changes are listed under **Changed** and **Removed**
   params={"tag": []})` sent `/items?tag=x&n=1`, though a name both give takes the params' values. The URL's pairs of
   every name `params=` give are now dropped, with values or without, so that call sends `/items?n=1`, as does a walk's
   page. To keep the URL's `tag=x`, leave `tag` out of `params=`.
-- A `BodyCursor` or `BodyOffset` `put=` that returned the body it was given was taken. One that sets the key and hands
-  the dict back (`body["cursor"] = cursor; return body`) changed the caller's `payload=` in place, so iterating the
-  same walk again started at the later cursor: against a real server its first pages were skipped silently, and on a
-  fake it ended as a pagination loop naming no cause. Such a `put` now raises `TypeError` at the first page it
-  rewrites, saying to return a new body: write `{**body, "cursor": cursor}`, or `msgspec.structs.replace(body,
-  cursor=cursor)` for a struct.
 
 ### Fixed
 
@@ -209,6 +205,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
   pages, since the walk read `counts_pages is True`: the repeated-body loop guard was off, and a server that ignores
   the paging ran the walk to `max_pages=`. It now raises `TypeError` from `paginate`, naming `Class.counts_pages` and
   the type it got: write `counts_pages: ClassVar[bool] = True`.
+- A `BodyCursor` or `BodyOffset` `put=` that changed the body it was handed changed the caller's `payload=` under the
+  walk, though the guide said it never is: one that sets the key and hands the dict back (`body["cursor"] = cursor;
+  return body`), and one that edits a dict nested in a shallow copy (`new = {**body}; new["filters"]["cursor"] =
+  cursor`). Each iteration of a walk starts from that payload, so iterating the same walk again started at the later
+  cursor: against a real server its first pages were skipped silently, and on a fake it ended as a pagination loop
+  naming no cause. The walk now hands each `put` a deep copy of the body it builds on, so the caller's `payload=` is
+  never changed, whatever `put` does, and either spelling walks every page. A body `copy.deepcopy` cannot copy, such
+  as one holding a lock, now fails the walk at its second page with the `TypeError` `copy.deepcopy` raises.
 - The pagination guide said to leave the writer out of a `Cursor` or `Offset` walk of POSTs whose body is builtins,
   sent as JSON, which runs but does not type-check: `Cursor(reader(Page), ...)` is a `Cursor[Item, Page, None]`, a
   pager of GETs, so ty refuses it beside `payload={"q": "a"}`. The guide and the `Cursor` and `Offset` docstrings now

@@ -276,12 +276,16 @@ async def test_page_numbers_start_at_the_urls_own_page(url: CallUrl) -> None:
     assert [str(url) for url in api.sent] == [f"{_BASE}/items?q=x&page={n}" for n in (2, 3)]
 
 
-def test_a_page_number_in_the_urls_own_query_that_is_not_one_is_refused() -> None:
-    """Refuse a page the URL's own query names that is no page number, where the walk is built."""
+@pytest.mark.parametrize(("url", "own"), [("items?page=two", "two"), ("items?page=", "")], ids=["word", "empty"])
+def test_a_page_number_in_the_urls_own_query_that_is_not_one_is_refused_naming_it(url: CallUrl, own: str) -> None:
+    """Refuse a page the URL's own query names that is no page number, where the walk is built, saying where it is."""
     client = _Api(_numbered(3)).client()
-    message = r"^page must be a page number, an int >= 0 or a string of its digits \(got 'two'\)$"
+    message = (
+        rf"^page must be a page number, an int >= 0 or a string of its digits \(got '{own}' in the URL's own "
+        r"query\)$"
+    )
     with pytest.raises(ValueError, match=message):
-        client.paginate("items?page=two", pager=PageNumber(reader(Page), items=items_of, more=has_next))
+        client.paginate(url, pager=PageNumber(reader(Page), items=items_of, more=has_next))
 
 
 async def test_page_numbers_take_their_parameter_and_start() -> None:
