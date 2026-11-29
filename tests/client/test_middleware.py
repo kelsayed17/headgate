@@ -32,6 +32,7 @@ from headgate import (
     Rate,
     RateBudget,
     RetryPolicy,
+    TransportError,
     as_bytes,
     call_view,
     nothing,
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
 
     from headgate import Middleware, Next
     from headgate.events import CallView, Event
+    from headgate.testing import Reply
 
 _SECRET = b"shared-secret"
 _ATTEMPTS = 3
@@ -582,12 +584,16 @@ async def _rebuilds(request: httpx2.Request, call_next: Next) -> httpx2.Response
     return httpx2.Response(response.status_code, headers=response.headers, stream=response.stream, request=request)
 
 
-def _capped(budget: RateBudget, *middleware: object) -> Client:
-    """Build a client that spends *budget* and sends once, through *middleware*, to a network that answers ``body``."""
+def _capped(budget: RateBudget, *middleware: object, replies: tuple[Reply, ...] = ()) -> Client:
+    """Build a client that spends *budget* and sends once, through *middleware*, to a network that answers *replies*.
+
+    Without *replies*, it answers ``body``, in memory.
+    """
+    fake = FakeTransport().reply("GET", "/x", *(replies or (httpx2.Response(200, content=b"body"),)))
     return Client(
         base_url=BASE,
         policy=CallPolicy(rate=budget, retry=None),
-        http=HttpOptions(transport=FakeTransport().reply("GET", "/x", httpx2.Response(200, content=b"body"))),
+        http=HttpOptions(transport=fake),
         middleware=cast("tuple[Middleware, ...]", middleware),
     )
 
@@ -626,20 +632,125 @@ async def test_a_middleware_that_asks_again_under_one_slot_frees_it_at_its_deadl
     assert budget.in_flight == 0
 
 
-@pytest.mark.parametrize(
-    "middleware", [pytest.param(_asks_again, id="asks-again"), pytest.param(_rebuilds, id="rebuilds")]
-)
-async def test_the_response_a_middleware_returns_is_left_open_to_stream(middleware: object) -> None:
-    """Leave the response a middleware returns open and unread, one built around a body it was sent too.
+class _Passed(httpx2.AsyncByteStream):
+    """A body passed on chunk by chunk, as a middleware wraps one to count, log or decompress it."""
 
-    It streams, and holds its slot until the caller closes it.
+    def __init__(self, inner: httpx2.AsyncByteStream) -> None:
+        """Pass *inner* on."""
+        self._inner = inner
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._inner:
+            yield chunk
+
+    @override
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+@_declared
+async def _wraps(request: httpx2.Request, call_next: Next) -> httpx2.Response:
+    """Send the request, then return a response of its own around the body it was sent, wrapped."""
+    response = await call_next(request)
+    assert isinstance(response.stream, httpx2.AsyncByteStream)
+    return httpx2.Response(
+        response.status_code, headers=response.headers, stream=_Passed(response.stream), request=request
+    )
+
+
+@pytest.mark.parametrize(
+    ("middleware", "held"),
+    [
+        pytest.param(_asks_again, 2, id="asks-again"),
+        pytest.param(_rebuilds, 1, id="rebuilds"),
+        pytest.param(_wraps, 1, id="wraps"),
+    ],
+)
+async def test_the_response_a_middleware_returns_is_left_open_to_stream(middleware: object, held: int) -> None:
+    """Leave the response a middleware returns open and unread, and each one it dropped open until it is closed.
+
+    It streams, one built around a body it was sent or wrapping it too, and every response holds its slot until the
+    caller closes the one returned: a body the middleware wrapped may read from one it dropped.
     """
     budget = RateBudget(_INSTANT, max_in_flight=2)
     async with _capped(budget, middleware) as client, client.stream("x") as stream:
-        held = budget.in_flight
+        streaming = budget.in_flight
         body = b"".join([chunk async for chunk in stream.aiter_bytes()])
 
-    assert (held, body, budget.in_flight) == (1, b"body", 0)
+    assert (streaming, body, budget.in_flight) == (held, b"body", 0)
+
+
+class _Streamed(httpx2.AsyncByteStream):
+    """A body that arrives in two chunks and, like a connection's, cannot be read once closed."""
+
+    def __init__(self) -> None:
+        """Start open."""
+        self._closed = False
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in (b"stream", b"ed"):
+            if self._closed:
+                msg = "the connection is closed"
+                raise httpx2.ReadError(msg)
+            yield chunk
+
+    @override
+    async def aclose(self) -> None:
+        self._closed = True
+
+
+def _streamed(request: httpx2.Request) -> httpx2.Response:
+    """Answer *request* with a body that is not in memory, unreadable once closed."""
+    return httpx2.Response(200, stream=_Streamed(), request=request)
+
+
+async def test_a_body_a_middleware_wraps_is_read_in_full_before_its_slot_comes_back() -> None:
+    """Read in full a streamed body the middleware wrapped, by a verb or a stream, and free its slot after it."""
+    budget = RateBudget(_INSTANT, max_in_flight=1)
+    async with _capped(budget, _wraps, replies=(_streamed,)) as client:
+        body = await client.get("x", expect=as_bytes)
+        async with client.stream("x") as stream:
+            streaming = budget.in_flight
+            streamed = b"".join([chunk async for chunk in stream.aiter_bytes()])
+
+    assert (body, streaming, streamed, budget.in_flight) == (b"streamed", 1, b"streamed", 0)
+
+
+@_declared
+async def _reads_the_second(request: httpx2.Request, call_next: Next) -> httpx2.Response:
+    """Send the request twice, and read the second response before returning it."""
+    await call_next(request)
+    response = await call_next(request)
+    await response.aread()
+    return response
+
+
+@_declared
+async def _answers_from_memory(request: httpx2.Request, call_next: Next) -> httpx2.Response:
+    """Send the request, then answer with a body of its own held in memory, unread."""
+    await call_next(request)
+    return httpx2.Response(200, stream=httpx2.ByteStream(b"own"), request=request)
+
+
+@pytest.mark.parametrize(
+    "middleware",
+    [
+        pytest.param(_answers_itself, id="answers-itself"),
+        pytest.param(_reads_the_second, id="read"),
+        pytest.param(_answers_from_memory, id="in-memory"),
+    ],
+)
+async def test_a_dropped_response_is_closed_at_once_when_the_body_returned_is_read_or_in_memory(
+    middleware: object,
+) -> None:
+    """Close a response the middleware dropped as it returns one whose body is read or in memory: none reads from it."""
+    budget = RateBudget(_INSTANT, max_in_flight=2)
+    async with _capped(budget, middleware) as client, client.stream("x"):
+        streaming = budget.in_flight
+
+    assert (streaming, budget.in_flight) == (0, 0)
 
 
 class _FailsToClose(httpx2.AsyncByteStream):
@@ -676,6 +787,17 @@ async def test_a_dropped_response_that_fails_to_close_neither_fails_nor_resends_
     assert (body, len(fake.calls), budget.in_flight) == (b"body", 2, 0)
 
 
+async def test_a_returned_body_that_fails_to_close_still_closes_the_responses_dropped() -> None:
+    """Close the response the middleware dropped though closing the body it returned raised, giving its slot back."""
+    budget = RateBudget(_INSTANT, max_in_flight=2)
+    replies = (httpx2.Response(200, content=b"body"), _fails_to_close)
+    async with _capped(budget, _asks_again, replies=replies) as client:
+        with pytest.raises(TransportError):
+            await client.get("x", expect=as_bytes)
+
+    assert budget.in_flight == 0
+
+
 class _SlowToClose(httpx2.AsyncByteStream):
     """A body whose close waits until it is cancelled, as a connection's may, saying when it began."""
 
@@ -693,23 +815,23 @@ class _SlowToClose(httpx2.AsyncByteStream):
         await asyncio.Event().wait()
 
 
+@_declared
+async def _drops_two(request: httpx2.Request, call_next: Next) -> httpx2.Response:
+    """Send the request twice, then answer with a response of its own."""
+    await call_next(request)
+    await call_next(request)
+    return httpx2.Response(204, request=request)
+
+
 async def test_a_call_cancelled_while_a_dropped_response_closes_gives_every_slot_back() -> None:
-    """Close the response the middleware returned too when the call is cancelled while a dropped one is closing."""
+    """Close every response the middleware dropped when the call is cancelled while the first of them closes."""
     closing = asyncio.Event()
     budget = RateBudget(_INSTANT, max_in_flight=2)
-    fake = FakeTransport().reply(
-        "GET",
-        "/x",
+    replies = (
         lambda request: httpx2.Response(200, stream=_SlowToClose(closing), request=request),
         httpx2.Response(200, content=b"body"),
     )
-    client = Client(
-        base_url=BASE,
-        policy=CallPolicy(rate=budget, retry=None),
-        http=HttpOptions(transport=fake),
-        middleware=cast("tuple[Middleware, ...]", (_asks_again,)),
-    )
-    async with client:
+    async with _capped(budget, _drops_two, replies=replies) as client:
         call = asyncio.create_task(client.get("x", expect=nothing))
         # Bounded, so a layer that never closes the dropped response fails here rather than hanging.
         async with asyncio.timeout(5.0):
@@ -719,3 +841,34 @@ async def test_a_call_cancelled_while_a_dropped_response_closes_gives_every_slot
             await call
 
     assert budget.in_flight == 0
+
+
+class _ReturnsTask:
+    """A middleware that returns a task running ``call_next(request)``, keeping the task."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Start with no task."""
+        self.returned: list[asyncio.Future[httpx2.Response]] = []
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> asyncio.Future[httpx2.Response]:
+        """Return a task that sends the request, unawaited."""
+        task = asyncio.ensure_future(call_next(request))
+        self.returned.append(task)
+        return task
+
+
+async def test_a_task_a_middleware_returns_is_refused_and_cancelled() -> None:
+    """Refuse the task a middleware returned, and cancel it, so the response it would get never holds a slot."""
+    middleware = _ReturnsTask()
+    budget = RateBudget(_INSTANT, max_in_flight=1)
+    async with _capped(budget, middleware) as client:
+        with pytest.raises(TypeError) as raised:
+            await client.get("x", expect=nothing)
+        (task,) = middleware.returned
+        await asyncio.wait([task])
+
+    assert str(raised.value) == _not_a_response("_ReturnsTask", "Task")
+    assert (task.cancelled(), budget.in_flight) == (True, 0)

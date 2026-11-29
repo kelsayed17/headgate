@@ -12,14 +12,17 @@ change the public API; such changes are listed under **Changed** and **Removed**
   inside httpx2 or the retry layer, and one that returned `None` (a forgotten `return`) was first taken for a network
   failure and sent again, up to the policy's attempts. Such a call now raises `TypeError`, naming the middleware and
   the type it returned and saying to write `return await call_next(request)`, and nothing is sent again. The
-  unawaited `call_next(request)` a middleware returns is closed, so Python no longer warns that it was never awaited.
+  unawaited `call_next(request)` a middleware returns is closed, so Python no longer warns that it was never awaited,
+  and a task it returns (`asyncio.ensure_future(call_next(request))`) is cancelled, so the response it would get never
+  holds a `max_in_flight` slot.
 - A response `call_next` returned that the middleware did not return held its `max_in_flight` slot for good, so a
   budget whose slots were spent that way sent no call again, from any client. That happened when a middleware asked
   again without closing the first response, answered with another, returned nothing or raised. The middleware layer
-  now closes each such response once the middleware has returned or raised, giving back its connection and its slot;
-  the response the middleware returns is left open and unread, as is one it built around the same body. A middleware
-  that asks again while the first response holds a budget's only slot still waits for that slot until the deadline,
-  which now gives it back.
+  now closes each such response, giving back its connection and its slot: once the middleware has returned or raised,
+  or, when the response it returns streams, as that one is closed, since a body the middleware wrapped (to count, log
+  or decompress it) may still read from it. The response the middleware returns is left open and unread, as is one it
+  built around the same body. A middleware that asks again while the first response holds a budget's only slot still
+  waits for that slot until the deadline, which now gives it back.
 - A URL's own query was dropped when `params=` was given too: `client.get("items?status=open", params={"limit": 10})`
   sent `items?limit=10`, on every verb, `stream()`, `events()` and every page of a walk. A pager that followed a
   page's next URL and kept the caller's filters with `PageRequest(url, request.params)` lost the cursor that URL
