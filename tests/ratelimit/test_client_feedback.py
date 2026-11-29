@@ -9,15 +9,27 @@ The budgets here run on a fake clock and sleep, so a pause of minutes costs noth
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING
 
 import httpx2
 import pytest
 
-from headgate import CallPolicy, Client, HttpCache, HttpOptions, Rate, RateBudget, RateLimitError
+from headgate import (
+    CallPolicy,
+    Client,
+    ClientError,
+    ClientTimeoutError,
+    HttpCache,
+    HttpOptions,
+    Json,
+    Rate,
+    RateBudget,
+    RateLimitError,
+)
 from headgate._core import AttemptFinished, CallFinished, RateLimited, Timing
 from headgate.events import CacheChecked, CacheOutcome
-from headgate.testing import TestClock
+from headgate.testing import FakeTransport, TestClock
 from tests.support.breakers import failures
 from tests.support.events import Recorder
 from tests.support.responses import RESPONSE
@@ -162,3 +174,92 @@ async def test_feedback_from_another_origin_neither_pauses_nor_throttles_the_sha
     with pytest.raises(RateLimitError):
         await own.get("x", expect=RESPONSE)
     assert budget.pause_remaining == _PAUSE
+
+
+#: A response that names the quota spent for two minutes, as a redirect may.
+_SPENT = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "120"}
+
+
+@dataclasses.dataclass(frozen=True)
+class _Redirected:
+    """A call a redirect answers: its *method*, the redirect's *status*, and whether the call is safe to send again."""
+
+    method: str
+    status: int
+    retryable: bool
+
+    async def call(self, client: Client) -> object:
+        """Make the call through *client*."""
+        if self.method == "POST":
+            return await client.post("orders", expect=RESPONSE, body=Json({"qty": 1}))
+        return await client.get("orders", expect=RESPONSE)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Refusal:
+    """How the budget refuses the redirect's hop: the *rate* it paces at, the redirect's *headers*, the error."""
+
+    rate: Rate | None
+    headers: dict[str, str]
+    kind: type[ClientError]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(_Redirected("POST", 303, retryable=False), id="POST-303"),
+        pytest.param(_Redirected("POST", 307, retryable=True), id="POST-307"),
+        pytest.param(_Redirected("GET", 302, retryable=True), id="GET-302"),
+    ],
+)
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param(_Refusal(Rate.per_minute(1), {}, ClientTimeoutError), id="turn-past-the-deadline"),
+        pytest.param(_Refusal(None, _SPENT, RateLimitError), id="paused-past-the-deadline"),
+    ],
+)
+async def test_a_redirect_the_budget_cannot_send_in_time_is_judged_as_the_call(
+    call: _Redirected, refusal: _Refusal
+) -> None:
+    """Judge a redirect's hop the rate budget refused as the call it follows, which was sent and answered.
+
+    A POST a 303 answered may have been processed, so it is not retryable without a key the caller gave it; one a 307
+    asked for elsewhere was taken by no server, so it is; a GET is. Neither error says the call was never sent.
+    """
+    moved = httpx2.Response(call.status, headers={"Location": "/orders/1", **refusal.headers})
+    fake = FakeTransport().reply(call.method, "/orders", moved).reply("GET", "/orders/1", 200)
+    with TestClock().install():
+        client = Client(
+            base_url=f"https://{_HOST}",
+            policy=CallPolicy(rate=refusal.rate, deadline=10.0),
+            http=HttpOptions(transport=fake),
+        )
+
+    with pytest.raises(refusal.kind) as raised:
+        await call.call(client)
+
+    assert (raised.value.sent, raised.value.retryable) == (True, call.retryable)
+    assert "never sent" not in str(raised.value)
+    assert len(fake.calls) == 1
+
+
+async def test_a_redirect_whose_budget_turn_is_past_the_deadline_names_the_attempt_it_did_not_send() -> None:
+    """Say which attempt the budget did not send: the redirect's, after the call's own request was answered."""
+    moved = httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": "/orders/1"})
+    fake = FakeTransport().reply("POST", "/orders", moved)
+    with TestClock().install():
+        client = Client(
+            base_url=f"https://{_HOST}",
+            policy=CallPolicy(rate=Rate.per_minute(1), deadline=10.0),
+            http=HttpOptions(transport=fake),
+        )
+
+    with pytest.raises(ClientTimeoutError) as raised:
+        await client.post("orders", expect=RESPONSE, body=Json({"qty": 1}))
+
+    assert str(raised.value) == (
+        f"[{_HOST}] POST orders: the rate budget's turn in 60s comes after the call's deadline, before attempt 2 was "
+        "sent"
+    )
+    assert raised.value.attempts == 1

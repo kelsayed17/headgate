@@ -37,10 +37,15 @@ if TYPE_CHECKING:
     from headgate._core import SendProgress
     from headgate.retry._policy import RetryPolicy
 
-__all__ = ["Attempted", "Verdict", "classify", "nothing_sent", "refused_stream"]
+__all__ = ["Attempted", "Verdict", "classify", "nothing_sent", "refused_stream", "untaken"]
 
 #: The HTTP/2 error code a server resets a stream with when it did no processing on it (RFC 9113 §7).
 _REFUSED_STREAM: Final = 0x7
+
+#: The answers a server gives without taking the request: a 401, which an auth answers by sending the request again
+#: with a credential (RFC 9110: the request "has not been applied"), and a 307 or 308, which asks for the same request
+#: at another URI. A 301, 302 or 303 may come once the server took it, as a 303 answering a POST does.
+_UNTAKEN: Final = frozenset({401, 307, 308})
 
 #: How far down an exception's cause chain the stream reset is looked for.
 _CAUSE_DEPTH: Final = 4
@@ -102,6 +107,11 @@ def nothing_sent(progress: SendProgress, result: httpx2.Response | Exception | N
     if result is None:
         return not progress.dispatched
     return isinstance(result, NEVER_SENT_ERRORS)
+
+
+def untaken(result: httpx2.Response | Exception) -> bool:
+    """Return whether *result* is an answer a server gives without taking the request: a 401, a 307 or a 308."""
+    return isinstance(result, httpx2.Response) and result.status_code in _UNTAKEN
 
 
 def _should_retry(response: httpx2.Response, policy: RetryPolicy) -> bool | None:

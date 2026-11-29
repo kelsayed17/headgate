@@ -320,6 +320,44 @@ class TestAFailedMint:
             await client.get("/x")
         assert auth.mints == _MINT_AND_RE_MINT, "a call that starts after the failure mints again"
 
+    @pytest.mark.usefixtures("held_tokens")
+    async def test_a_token_a_401_rejected_is_forgotten_when_its_re_mint_fails(self, client_factory: _Factory) -> None:
+        """Mint first on the next call, once the re-mint after a 401 failed, rather than send the refused token again.
+
+        The rejected token stayed held, so during a token endpoint's outage every call spent a request and a 401 on it
+        before its own re-mint failed.
+        """
+        seen: list[str | None] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            seen.append(request.headers.get("Authorization"))
+            return httpx2.Response(httpx2.codes.UNAUTHORIZED)
+
+        auth = _FailsAfterFirst()
+        client = client_factory(auth, handler)
+        for _ in range(2):
+            with pytest.raises(TransportError):
+                await client.get("/x")
+
+        assert seen == ["Bearer tok-1"]
+        assert auth.attempts == _MINT_AND_RE_MINT + 1, "the next call minted first"
+
+    async def test_a_token_a_401_rejected_is_forgotten_when_its_re_mint_is_cut_short(self) -> None:
+        """Mint first on the next call when the re-mint after a 401 was cut short, as by the deadline, not only failed.
+
+        Only a re-mint that raised a ``ClientError`` dropped the token, so one a hanging token host held past the call's
+        deadline, a cancellation, or a hop's network failure left the refused token for the next call to send again.
+        """
+        auth = premint(_ReadsTheHostsLifetime())
+        flow = auth.async_auth_flow(_get())
+        rejected = await anext(flow)
+        hop = await flow.asend(httpx2.Response(httpx2.codes.UNAUTHORIZED, request=rejected))
+        assert hop.url.path == "/token", "the 401 started a re-mint"
+
+        await flow.aclose()  # what httpx2 does when the hop's send is cut off or fails
+
+        assert (await anext(auth.async_auth_flow(_get()))).url.path == "/token", "the next call mints first"
+
 
 @pytest.mark.usefixtures("held_tokens")
 class TestRejection:

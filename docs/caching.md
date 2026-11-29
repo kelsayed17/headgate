@@ -40,7 +40,13 @@ statuses=frozenset({200}))`:
 - **`methods` names `GET` and `HEAD` only.** An entry is keyed by its URL, so two POSTs with different bodies would
   share one; any other method raises `ValueError`. A POST is never cached, and neither is any request with a body:
   `get()`, `head()` and a GET or HEAD `stream()` take no `body=`, and a call given one goes straight to the network,
-  never looked up or stored.
+  never looked up or stored, on every hop and whatever method a middleware sends it with. Nor is any hop of a call
+  whose method is unsafe (a POST, PUT, PATCH or DELETE, with a body or without): the GET a 303 makes of it reads what
+  the write changed, which a cache invalidates (RFC 9111 section 4.4), so it is fetched fresh. Nor is any request that
+  reaches the cache with a body, whoever wrote it: one in memory that is not empty, or one it is framed as carrying (a
+  `Content-Length` above 0, or a `Transfer-Encoding`), such as a body a middleware adds to a GET the call sent without
+  one, is part of what the request asks, which its URL does not say. A stream a middleware wraps around a GET's empty
+  body, to count what it sends, frames none, so that GET is cached as any is.
 - **`statuses` names 2xx statuses other than 206 only.** hishel stores no other response, and a 206 holds part of a
   body; any other status raises `ValueError`, rather than being accepted and never stored.
 - **A request the three do not name is sent straight past hishel**: never looked up, never stored. A cache shows
@@ -87,15 +93,18 @@ process, of the auth's class and `credential_identity()`, of any other credentia
 view (`with_options(headers=...)`), whatever it is, since a static key, or one tenant's, is often configured there. A call that sends the auth's own header or parameter itself
 (`headers={"Authorization": ...}` beside a `BearerAuth`), which the auth then leaves alone, is partitioned by the value
 it sent too. A key a call sends in a header nothing declares and neither the client nor its view sets (one call's `X-Api-Key`) is
-not part of the partition: declare it in an auth, or have the response name it in `Vary`. A middleware whose
-credential changes on every request implements `credential_identity()` too, and is then partitioned by that, as an
-auth is. Labels can be neither reversed nor compared across processes, and every header a stored request keeps is a
-digest under the same per-process key, `Accept` included, which every lookup compares, so no entry in a persistent
-storage is found again after a restart: each expires by its TTL. Processes forked from one that had imported headgate
-share its key, though, so they find each other's entries: of a credential told by its value (a static key) whenever
-their clients were built, unguarded or with the default guard; and of an auth that is its own identity (a
-`CachedTokenAuth` or a `SigningAuth`, by default) only when that identity was drawn before the fork, which a client with
-a cache built on it does (and, for a `CachedTokenAuth`, any use of it, `seed()` included).
+not part of the partition: declare it in an auth, or have the response name it in `Vary`. A middleware that stamps
+one credential on every request in a form that changes each time (a signature under one key) implements
+`credential_identity()` too, returning that credential's secret material, and is then partitioned by it, as an auth
+is. The client reads it once, as it is built, so it names that one credential: a middleware whose credential differs
+by caller (each tenant's key, read from a `ContextVar`) leaves `credential_identity()` out, and is partitioned by the
+value it stamps on each request. Labels can be neither reversed nor compared across processes, and every header a
+stored request keeps is a digest under the same per-process key, `Accept` included, which every lookup compares, so
+no entry in a persistent storage is found again after a restart: each expires by its TTL. Processes forked from one
+that had imported headgate share its key, though, so they find each other's entries: of a credential told by its
+value (a static key) whenever their clients were built, unguarded or with the default guard; and of an auth that is
+its own identity (a `CachedTokenAuth` or a `SigningAuth`, by default) only when that identity was drawn before the
+fork, which a client with a cache built on it does (and, for a `CachedTokenAuth`, any use of it, `seed()` included).
 
 A `CachedTokenAuth` partitions by the long-lived credential, not the short-lived token, so a refresh keeps its entries.
 By default each instance is its own identity; override `credential_identity()` to return the credential's secret

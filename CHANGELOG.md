@@ -11,6 +11,27 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - `otp`, the one-time password a verification endpoint takes in its query, was not a secret name: an error message,
   an event and httpx2's `HTTP Request:` log line showed `verify?otp=123456` as it was sent. It is now redacted as
   `otp=***`, as `token` is, whatever its case or separator.
+- docs/caching.md said that a middleware whose credential changes on every request implements
+  `credential_identity()` and is then partitioned by it. A client reads it once, as it is built, so a middleware that
+  stamped each tenant's key, read from a `ContextVar`, and returned that key from `credential_identity()` put every
+  tenant in one partition, and one tenant was served another's entry. The docs and `CredentialStamper`'s docstring now
+  say that it is read once and names the one credential a middleware stamps on every request (a signature under one
+  key). Take `credential_identity()` off a middleware whose credential differs by caller: the cache then partitions by
+  the value it stamps on each request.
+- A `CassetteFilter` set up through vcrpy's configuration alone (`vcr.VCR(**CASSETTES.vcr_config())`, or
+  pytest-recording's `vcr_config` fixture), not also given to the client as `middleware=`, recorded a
+  `CachedTokenAuth` mint's hops: the cassette held the mint's form, the client secret in it, and the token response.
+  An SDK's tests usually cannot add middleware to the client the SDK builds, so the usual setup wrote a real secret
+  into a committed file, and either set-up recorded a mint that yields only its `Minted` and calls a vendor SDK, the
+  key in the SDK's request. A client now marks what an auth flow sends for as long as it sends it, a mint as a whole,
+  and the filter's vcrpy hooks read that mark, so the configuration alone keeps a mint out of the cassette, whatever
+  sends it, and a filter built with `replaying=True` fails a replay's unseeded mint with an `AssertionError` before
+  vcrpy sends it on to the network. Without `replaying=True`, a replay's unseeded mint now reaches the real token
+  host, as it always did with the filter as middleware, where through the configuration alone it was matched against
+  the cassette that held it: build the replay's filter with `replaying=True`, and seed the auth. As middleware, the
+  filter works as it did. A request an auth of your own sends, its own token exchange included, is recorded as it is
+  sent, as before: record with the auth swapped for one that sends no exchange, or write the exchange as a
+  `CachedTokenAuth`'s `mint`.
 
 ### Added
 
@@ -117,6 +138,39 @@ change the public API; such changes are listed under **Changed** and **Removed**
   fake it ended as a pagination loop naming no cause. Such a `put` now raises `TypeError` at the first page it
   rewrites, saying to return a new body: write `{**body, "cursor": cursor}`, or `msgspec.structs.replace(body,
   cursor=cursor)` for a struct.
+- A middleware that passed `call_next` a request without the call's extensions, one it built afresh without
+  `request.extensions` (`call_next(httpx2.Request(request.method, url, headers=request.headers))`) or its own with
+  `request.extensions` replaced or cleared, had it sent as one no call had made, since the layers below read the
+  call's state from those extensions: two views with different `X-Tenant-Key` headers shared one cache entry, so one
+  tenant was served the other's response; a view's and a call's own `headers=` reached an untrusted origin the
+  middleware sent the request to, where a request moved in place has them removed; the breaker never counted its
+  failures; `Route(cache=None)` and the call's timeouts were ignored; and `call_view()` was `None` in the middleware
+  after it. `call_next` now refuses such a request with `TypeError` naming the middleware and saying which it was,
+  before anything is sent. Build the new request with `extensions=request.extensions`, or change the request in place
+  (`request.url = request.url.copy_with(host=...)`), adding to `request.extensions` rather than replacing it. A request
+  of the middleware's own beside the call's (a token refresh, a JWKS fetch) goes through a client of its own.
+- A `call_next` begun in a task after the middleware had returned, one the middleware left running or one the body it
+  returned started that outlived the read it was started in (a shadow copy of the request sent in the background),
+  went out beside the call, where no retry policy decided on it: a POST without an idempotency key reached the server
+  twice, and no breaker saw the copy. It now raises `RuntimeError` naming the middleware, before anything is sent. The
+  body the middleware returned may still call `call_next` within a read or its close, from the task doing it or from
+  tasks it starts and awaits there (to resume a download whose connection dropped with a `Range` request, to fetch two
+  ranges at once with `asyncio.gather` or a `TaskGroup`, or to release a lease), and a task's `call_next` begun before
+  the middleware returned is sent as before. Await every `call_next` before the middleware returns; a shadow copy, or
+  any request of the middleware's own, goes through a client of its own.
+- The `ClientTimeoutError` a call's deadline raised was judged by the retry policy's verdict on the last attempt it
+  had judged, and was not `retryable` when it had judged none: a GET the deadline cut off on its first attempt, or in
+  its body read, was not retryable, though one cut off after a 503 was; a POST whose one attempt the deadline cut off
+  once it had its connection, before it wrote a byte, was not, though nothing of it had reached the server, nor was
+  one a 307 answered whose deadline passed before the redirect's send left, though no server took it; and a POST whose
+  first attempt never connected stayed retryable after its retry wrote the whole body and the deadline cut it off, so
+  rescheduling it could repeat the write. A deadline is now judged as a timeout of the call as it stands, wherever it
+  cut: `retryable` while no send of the call may have been processed (a `max_in_flight` wait, a token mint, a
+  connection that wrote no byte, a send a 401, a 307 or a 308 answered), whatever its method, and otherwise when its
+  method is idempotent or it carries an idempotency key you gave it. A send the deadline cut off once it was handed to
+  the network, with no connection reported yet, may have been processed, so a POST's stays not retryable. A GET's
+  deadline is now retryable on any attempt: code that reschedules on `retryable` and must not reschedule a call that
+  ran out of time checks `isinstance(exc, ClientTimeoutError)` first.
 
 ### Fixed
 
@@ -214,6 +268,88 @@ change the public API; such changes are listed under **Changed** and **Removed**
   pager of GETs, so ty refuses it beside `payload={"q": "a"}`. The guide and the `Cursor` and `Offset` docstrings now
   say to name the body's type in the pager's, building a `Cursor[Item, Page, dict[str, object]]`, and to pass a body
   of that type.
+- A response that came back after the middleware returned, to a `call_next` it had left running in a task or one the
+  body it returned made as it was read, was closed only if the code that awaited it closed it: one a task dropped held
+  its connection and its `max_in_flight` slot for good, so under a budget with one slot every later call on it failed
+  with `ClientTimeoutError` before its first attempt was sent. Such a response is now closed with the response the
+  middleware returned, which may still read it (a resumed download's `Range` request), or as it arrives once that one
+  is closed, giving back its connection and its slot.
+- An auth's flow re-sent the call's own request after a redirect that had changed its method: a POST answered 303 to
+  a GET that answered 401 (or a 403, to a flow that refreshes on one) was sent again, so the server processed it
+  twice (an order placed twice) and the call then succeeded, with `retry=None` too, and under `IdempotencyKeys()`
+  with one key on both POSTs. A `SigningAuth`, a `CachedTokenAuth` and an auth of your own that answers a refusal by
+  sending the call again (the auth guide's `Digest`, httpx2's `DigestAuth`, a refresh) all did. Once a 301, 302 or
+  303 that made the POST a GET has carried it to an answer, of any status, the call now goes on as that GET: an auth
+  of your own that yields the call's own request again (the request it was given, or one built with its extensions,
+  with its method and URL) has the last request of the call's the server answered sent in its place, a new copy of
+  the GET as its redirect gave it, carrying the headers and query parameters the auth declares as the yielded request
+  carries them, but for a declared parameter the redirect's URL already holds, which keeps the server's value (a
+  presigned `Location`'s own `token`); nothing the flow holds is edited, and the POST is never sent again. Whatever
+  else the flow yields goes as it is: a token exchange, the refused GET (`response.request`), a copy of it, another
+  GET. A credential that names the POST's method and path, as a digest does, is refused on the GET, and that 401 is
+  the call's `AuthError`, with one POST. A `SigningAuth` and a `CachedTokenAuth` send nothing again after such a
+  redirect's 401, which is the call's `AuthError` with its body; a `CachedTokenAuth` drops the rejected token, unless
+  it is less than 60 seconds old, so the next call mints, as after a one-shot upload's 401. A refusal after a
+  redirect that keeps the method and the body (a 307, a 308, any redirect of a GET) is re-sent as before.
+- A `CachedTokenAuth` mint's hops went out with no `User-Agent` over the default transport, while the API call
+  carried the client's (`shop-sync/1.4 headgate/...`), so a provider that refuses a request without one (GitHub's
+  API) refused the mint. Every hop now carries the call's `User-Agent`, the client's, unless the mint set one itself.
+- A `CachedTokenAuth` mint's hop built with the call's extensions (`mint` is handed the call's request for a hop that
+  wants one of them) took the call's context with them: its sends counted as the call's, so a token endpoint's 200
+  marked the call as processed, and a POST that then could not connect, nothing of it written, raised an error that
+  was not `retryable`; and the hop was retried under the call's own `retry=`. A hop now leaves the call's context
+  behind: its sends are its own, under the client's retry policy, and it is still sent with the call's timeouts.
+- A `CachedTokenAuth` whose re-mint after a 401 failed kept the token the 401 rejected, so during a token endpoint's
+  outage every call sent that token again and spent a 401 on it before its own re-mint failed. The rejected token is
+  now dropped whenever its re-mint gives no token: when it fails, and when the call's deadline, a cancellation or a
+  hop's network failure cuts it short, as a token host that hangs does. A call that starts later mints first. A 401
+  the token did not deserve is no longer survived by sending it again once its re-mint gave none: the next call needs
+  the token endpoint.
+- A POST or PATCH keyed by `CallPolicy(idempotency=IdempotencyKeys())` that outlasted its retries (a 503 to every
+  send, say) raised an error that was `retryable`, though its key is made for each call: a call rescheduled as the
+  errors guide shows was given another key, which the server could not match to the first, so it stored the write
+  twice. The error now counts a key only when you gave it, with `idempotency_key=` or the policy's header in
+  `headers=`, and is retryable only when the call's method is idempotent, it carries such a key, or none of its sends
+  may have been processed (none wrote a byte, or each was answered 425, 401, 307 or 308, or refused as an HTTP/2
+  stream); once one may have been, it stays not retryable whatever a later send proves. The key `IdempotencyKeys()`
+  makes still makes the call's own retries safe. To reschedule a keyed write, give the call a key of your own and pass
+  the same key again: `idempotency_key=key`.
+- A call a redirect answered was judged by the redirect's last hop, not as the call: a POST answered 303 whose GET then
+  answered 503 past its retries, or dropped its connection, raised an error that was `retryable`, while the POST's own
+  503 is not; and a POST whose GET the rate budget could not send before the deadline (its turn came too late, or a
+  server pause ran past it) raised a `ClientTimeoutError` saying `never sent`, or a `RateLimitError`, either
+  `retryable` though the POST had been sent. Such an error is now judged as the call: once a server took the call's
+  own request, as a 303 answering a POST says it did, a later failure is retryable only when its method is idempotent
+  or it carries a key you gave it, and the budget's `ClientTimeoutError` names the attempt it did not send: `POST
+  orders: the rate budget's turn in 60s comes after the call's deadline, before attempt 2 was sent`. The GET is still
+  re-sent as any GET is. A 401, which an auth answers by sending the request again, and a 307 or 308, which asks for
+  it elsewhere, say no server took it, so a send after one is judged as the call's earlier sends left it: a POST
+  whose re-send, or whose send to the new URI, failed before writing anything stays retryable, a new URI whose host
+  the SSRF guard's lookup could not resolve included.
+- A `CachedTokenAuth` re-mint's failure was `retryable` whatever the call had sent before it: a POST keyed by
+  `IdempotencyKeys()` answered 503, then, re-sent under its key, 401, whose re-mint could not connect or got the token
+  endpoint's 503, raised a `TransportError` or an `UpstreamStatusError` that was retryable, so rescheduling the call
+  repeated the write. Every error a call raises is now retryable only while sending the call again is safe as it stands,
+  whichever layer raised it: no send of it may have been processed, or its method is idempotent, or it carries a key you
+  gave it. A mint's hop is never the call's request, so what it sent leaves the call as it was: a GET whose token
+  request lost its connection after writing it stays retryable, as does a POST nothing of which was sent.
+- A one-shot request body's limits followed the call past a redirect that turned it into a GET, which carries no body:
+  for a POST of `Raw(chunks())` answered 303, a 503 to the GET was not re-sent (`the request body is a one-shot stream,
+  so it is not sent again`), and a 307 answering the GET was not followed (`did not follow the 307 redirect: it asks
+  for the request body again`). Each hop is now judged by its own body for both: the GET carries none, so it is
+  re-sent and redirected as any GET is. A 307 or 308 answering the POST itself is still not followed.
+- The GET a redirect made of a write without a body (a DELETE answered 303, or a POST, PUT or PATCH sent with none)
+  was looked up in the cache and stored, so the write's own result could be served from an entry an earlier GET of
+  that URL had stored, older than the write. No hop of an unsafe call (a POST, PUT, PATCH or DELETE) is now looked up
+  or stored: what it reads is what the write changed, which a cache invalidates (RFC 9111 section 4.4), so it is
+  fetched fresh. A call given a body stays out of the cache on every hop, as it did, whatever method a middleware
+  sends it with.
+- A body a middleware added to a GET the call sent without one (moving the query into a JSON body, for a search API that
+  takes a GET with a body) was cached by the URL alone, as in 0.14.0, so a search for oranges was answered from the
+  entry the search for apples had stored. A request that reaches the cache with a body is now neither looked up nor
+  stored, whoever wrote the body: one in memory that is not empty, or one the request is framed as carrying, by a
+  `Content-Length` above 0 or a `Transfer-Encoding`. A stream a middleware wraps around a GET's empty body, to count
+  what it sends, frames none, so that GET is cached as before.
 
 ## [0.14.0] - 2026-11-29
 

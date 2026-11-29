@@ -79,6 +79,29 @@ so a subclass of one that overrides `auth_flow` raises `TypeError` when it is de
 belongs in a [`SigningAuth`](#signingauth)'s `sign()`. For basic auth, `StaticHeaderAuth({"Authorization": "Basic " +
 base64.b64encode(b"user:pass").decode()})`.
 
+A request the flow builds of its own, rather than the call's, is sent as any request is, and gets nothing a
+[`CachedTokenAuth`](#cachedtokenauth) mint's hop gets: only the headers and extensions it is built with (a request
+built by hand has no `User-Agent` and no `timeout` extension, so give it `extensions={"timeout": {...}}`: otherwise
+only the call's deadline, if it has one, bounds a token host that never answers); its redirects followed as any
+request's, to whatever origin they name, its declared credentials withheld from one you do not trust, but its body, a
+client secret in a form, sent again on a 307 or 308; a network failure on it raised as the call's; and recorded in a
+cassette as it is sent. A request built in the call's place keeps the call's extensions
+(`extensions=request.extensions`), as a middleware's does, since the layers below read the call from them. A flow
+that exchanges a long-lived credential for a token is better written as a `CachedTokenAuth`, whose `mint` gets all of
+that.
+
+Once a redirect that changed the call's method (a POST a 303, a 302 or a 301 made a GET) has carried the call's request
+to an answer, of any status, the server answered the call, and the call goes on as that redirected request. A flow
+that then yields the call's own request again (the request it was given, or one built with its extensions, with its
+method and URL), as httpx2's `DigestAuth` does on a 401 and a refresh does on a 401 or a 403, has the last request of
+the call's the server answered sent in its place: a new copy of the GET as its redirect gave it, carrying the headers
+and query parameters the auth declares as the yielded request carries them, but for a declared parameter the
+redirect's URL already holds, which keeps the server's value: a presigned `Location`'s own `token`, say, is not
+replaced by the auth's. Nothing the flow holds is edited, the GET it was handed (`response.request`) included. The POST
+is never sent again, so no flow places an order twice. Whatever else the flow yields goes as it is: a token exchange,
+the refused GET (`response.request`) re-authenticated, a copy of it, another GET. A credential that names the POST's
+method and path, as a digest does, is refused on the GET too, and that 401 is the call's `AuthError`.
+
 Digest auth is httpx2's own flow with the declarations added, since `httpx2.DigestAuth` declares nothing:
 
 <!-- docs-test: run -->
@@ -137,7 +160,10 @@ sets; the base class gives it:
 - **a caller's signature left alone.** A request that already carries any of the signed headers or parameters is sent
   as it is, on every attempt;
 - **one re-send on a 401**, signed afresh, and never a loop. A 401 to a request sent without its signature (to an
-  origin the credential guard withheld it from) is not re-sent.
+  origin the credential guard withheld it from) is not re-sent, nor one to a redirect that changed the method (a POST
+  a 303, a 302 or a 301 made a GET): the server answered the call's request, so the 401 is the call's result, raised as
+  `AuthError`, where sending the POST again would repeat it. A redirect that keeps the method and body (a 307, a 308,
+  a GET's) is re-sent as before.
 
 <!-- docs-test: run -->
 ```python
@@ -254,7 +280,13 @@ it:
   re-minted for a 401 to a request sent without it, such as a call to an origin you do not trust, where the credential
   guard withheld it. The re-sent 401's body is dropped unread, and the call's body is re-sent only if it can be: a
   one-shot stream (`body=Raw(...)` of an async iterable) is streamed as it is produced, never held in memory, so its
-  401 reaches the caller and the next call mints a new token. Give `Raw` a factory to have it re-sent.
+  401 reaches the caller and the next call mints a new token. Give `Raw` a factory to have it re-sent. The same goes for
+  a 401 to a redirect that changed the method (a POST a 303, a 302 or a 301 made a GET), as for a
+  [`SigningAuth`](#signingauth): the server answered the call's request, so it is not sent again. When the re-mint
+  gives no token, because it fails or the call's deadline or a cancellation cuts it short, the rejected token is
+  dropped too, so a call that starts later mints first rather than sending it again: during a token endpoint's outage,
+  each call then fails on the mint alone. A 401 the token did not deserve is then not survived by the held token: the
+  next call needs the token endpoint.
 
 The exchange is the subclass's `mint(request)`: an async generator that yields the requests the exchange needs, so
 they travel through the owning client's own stack (its transport, rate budget, retries, error mapping and, in a test,
@@ -303,6 +335,12 @@ one. What the flow can count on:
 - **Each hop is sent with the call's timeouts** unless it sets a `timeout` extension of its own, and every hop's
   timeouts are cut to what the call's deadline leaves, so a token host that never answers cannot hold the call (or
   the other calls waiting for the token) past it.
+- **Each hop's sends are its own**, retried under the client's own retry policy and none of them a send of the call's,
+  even one built with the call's extensions (`mint` is handed the call's request for a hop that wants one of them):
+  a token endpoint's 200 does not make a POST that then cannot connect count as sent.
+- **Each hop carries the call's `User-Agent`**, the client's (`HttpOptions(user_agent=...)` first), unless it sets
+  one itself: httpx2 adds a client's headers only to the requests it builds, and a provider such as GitHub refuses a
+  request without one.
 - **Each hop is retried under the client's own retry policy**, `CallPolicy(retry=)`, not the call's: a call's
   `retry=None` does not reach its mint. A token request is a POST, so it is re-sent after a 429, a 503 or a dropped
   connection only when it carries an idempotency key (`headers={"Idempotency-Key": ...}` on the request the flow
@@ -321,10 +359,13 @@ A failed mint is reported as the token endpoint's failure, never the API call's:
 `AuthError` (401, 403) or `UpstreamStatusError`, a network failure (in the send or reading the body) `TransportError`,
 an oversized token response `ResponseTooLargeError`, and an unreadable one (a body that is not the expected shape, a
 response read out of order, an ambiguous cookie) `ResponseParseError`, each naming the auth class and the token
-endpoint. The API host's breaker records nothing for it. Nothing of the call was sent, or, on a re-mint, the server
-refused it with a 401, so a token endpoint's status is `retryable` when the default retry policy would re-send it: as
-the endpoint's `x-should-retry: true` or `false` says, as on any call, else when it is one of the policy's `statuses`
-(408, 425, 429, 500, 502, 503, 504); any other (a 401, a 403, a 404, a 501) is not. A 429's or a 503's `Retry-After`
+endpoint. The API host's breaker records nothing for it. A token endpoint's status is `retryable` when the default
+retry policy would re-send it, as the endpoint's `x-should-retry: true` or `false` says, as on any call, else when it
+is one of the policy's `statuses` (408, 425, 429, 500, 502, 503, 504); any other (a 401, a 403, a 404, a 501) is not.
+That holds while the call is still safe to send again, as any error's `retryable` does: nothing of it was sent, or the
+server refused it with a 401 before a re-mint, or its method is idempotent, or it carries an idempotency key you gave
+it. A call a server may have processed before its re-mint failed (a POST answered 503, then 401 on its retry) is not
+retryable, whatever the endpoint answered. A 429's or a 503's `Retry-After`
 is its `retry_after`, as no other status gives that header a meaning. A call that starts after the failure mints
 afresh, so a retry around the call mints again. An unreadable response names the hop it came back to and
 the key it lacked: `unreadable token response for POST https://login.partner.example/token: missing key 'access_token'`.

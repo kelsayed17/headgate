@@ -107,7 +107,9 @@ An observer that alerts on it finds every endpoint a client depends on that is g
 
 ## User-Agent
 
-Every request carries `User-Agent: headgate/<version> httpx2/<version> python/<version>`.
+Every request carries `User-Agent: headgate/<version> httpx2/<version> python/<version>`, a `CachedTokenAuth` mint's
+hops included unless the mint sets its own. A request an auth of your own builds by hand carries only the headers it
+is built with.
 `HttpOptions(user_agent="shop-sync/1.4")` puts your product token first, which is what a provider's support team sees.
 A `User-Agent` in `HttpOptions(headers=...)` replaces it entirely, so the two together raise `ValueError`: give one.
 

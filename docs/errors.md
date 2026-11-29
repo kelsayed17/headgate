@@ -63,7 +63,7 @@ names.
 | `method`, `url` | the request line of the call, the URL as the call gave it, with credentials redacted and cut to 300 characters |
 | `request_id` | the upstream's request id, from the first of `HttpOptions.request_id_headers` the response carried |
 | `attempts` | how many sends the call made, retries and followed redirects included |
-| `retryable` | whether sending the call again later could succeed and is safe as it stands: for a status or a network failure, the call's `RetryPolicy` verdict, and `True` for the refusals headgate makes before sending (an open breaker, a rate budget past the deadline) and for a deadline that passed before any send of the call went to the network (a `max_in_flight` wait, a token mint) (see [retries](retries.md#what-retryable-means)) |
+| `retryable` | whether sending the call again later could succeed and is safe as it stands: for a status or a network failure, the call's `RetryPolicy` verdict on the call, by its own method and an idempotency key only when you gave it, past its retries and redirects; for the refusals headgate makes before sending (an open breaker, a rate budget past the deadline) and for the call's deadline, `True` while no send of the call may have been processed (none reached the server, or a 401, a 307 or a 308 answered it); and whichever layer raised it (a token mint, a middleware), never `True` once a send of the call may have been processed, unless its method is idempotent or it carries a key you gave it (see [retries](retries.md#what-retryable-means)) |
 | `retry_after` | the seconds the upstream (or an open breaker, or a paused budget) asked to wait, or `None` |
 | `sent` | whether any byte of the call can have reached the network, by any send, retry or followed redirect: `False` only when none can have, so the call is safe to send again whatever its method; `True` when some may have, so a write may have been processed; `None` on an error no client call raised. A token mint's own requests never count |
 | notes | one line per attempt, and the reason the retries stopped (see [retries](retries.md#attempt-history)) |
@@ -109,6 +109,12 @@ except ClientError as exc:
 `retryable` covers every error the same way, so one check reschedules a surviving 503 on a GET, a 429, an open
 breaker and a rate budget's own refusal, each after its `retry_after`. A write that is not retryable re-raises, and its
 `sent` says whether it may have reached the server, which is what decides whether to reconcile before trying again.
+
+A write that may have been processed is retryable only with an idempotency key you gave it. The key
+`IdempotencyKeys()` makes keeps the call's own retries safe, but the call you reschedule is given another, which the
+server cannot match to the first, so it would store the write twice: such a write is not retryable once any send of it
+may have been processed. To reschedule a keyed write, give the call a key of your own, keep it with what you reschedule,
+and pass the same key again: `idempotency_key=key`.
 
 ## Messages are safe to show
 

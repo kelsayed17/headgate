@@ -48,7 +48,7 @@
     'problem': None,
     'request_id': None,
     'retry_after': None,
-    'retryable': False,
+    'retryable': True,
     'source': 'api.example.test',
     'type': 'ClientTimeoutError',
     'url': 'orders?api_key=***',
