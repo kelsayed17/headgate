@@ -548,6 +548,64 @@ async def test_a_401_for_a_hop_the_signer_never_saw_is_not_signed_again() -> Non
     assert len(fake.calls) == 1
 
 
+class _WrapsTheStream:
+    """A middleware that wraps the request's stream in place, as one reporting upload progress does."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Wrap the stream, then pass the request on."""
+        stream = request.stream
+        assert isinstance(stream, httpx2.AsyncByteStream)
+        request.stream = Prefixed(b"", stream)
+        return await call_next(request)
+
+
+async def test_a_signer_signs_a_body_a_middleware_wrapped() -> None:
+    """Sign a request whose stream a middleware wrapped in place, which reads asynchronously alone, as it is sent."""
+    fake = FakeTransport().reply("POST", "/v1/x", 200)
+
+    await client(fake, auth=_CountsSignatures(), middleware=(_WrapsTheStream(),)).post(
+        "x", body=Raw(_FORM), expect=nothing
+    )
+
+    [sent] = fake.calls
+    assert (sent.content, sent.headers["API-Sign"]) == (_FORM, "sig1")
+
+
+class _FailsOver:
+    """A middleware that sends a retry to a mirror the client does not trust, once the first attempt got a 503."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Start on the primary."""
+        self._failed = False
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Move the request to the mirror after a 503, then pass it on."""
+        if self._failed:
+            request.url = request.url.copy_with(host="mirror.example.test")
+        response = await call_next(request)
+        self._failed = response.status_code == httpx2.codes.SERVICE_UNAVAILABLE
+        return response
+
+
+async def test_a_401_to_a_retry_the_signer_left_unsigned_is_not_signed_again() -> None:
+    """Hand the caller the 401 of a retry sent unsigned to an untrusted mirror, though its first attempt was signed."""
+    fake = FakeTransport().reply("PUT", f"{BASE}/x", 503).reply("PUT", "https://mirror.example.test/v1/x", 401)
+    built = client(fake, auth=_CountsSignatures(), middleware=(_FailsOver(),))
+
+    with pytest.raises(AuthError):
+        await built.put("x", body=Raw(_FORM), expect=nothing)
+    assert [(request.url.host, request.headers.get("API-Sign")) for request in fake.calls] == [
+        ("api.example.test", "sig1"),
+        ("mirror.example.test", None),
+    ]
+
+
 class _TokenInQuery(CachedTokenAuth):
     """A token auth that adds the token to the query, as a provider that takes ``?access_token=`` asks."""
 

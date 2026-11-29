@@ -86,6 +86,7 @@ __all__ = [
     "settled",
     "signed",
     "stamped_names",
+    "unsigned",
     "was_checked",
 ]
 
@@ -565,21 +566,27 @@ async def settled(auth: Auth, hook: str, request: httpx2.Request, before: Stampe
 async def signed(auth: SigningAuth, request: httpx2.Request, now: float) -> httpx2.Request:
     """Return a copy of *request* that *auth* signed at *now*, framed as it goes out, and mark *request* signed.
 
+    A hop it does not sign is marked so by :func:`unsigned`.
+
     *request* is left as the call made it, so a retry, a hedge and a redirect send its own body and headers again, and
     nothing ``sign`` writes reaches a hop it does not sign.
     """
-    # A request a middleware built over a stream comes unread: read it, for sign's request.content.
-    await request.aread()
     copy = httpx2.Request(
         request.method, request.url, headers=request.headers, stream=request.stream, extensions=request.extensions
     )
-    copy.read()
+    # Read from the stream, which a middleware may have wrapped (upload progress, compression), as it is sent.
+    await copy.aread()
     before, origin = stamped_names(copy), httpx2.Origin(copy.url)
     auth.sign(copy, now)
     refuse_undeclared(auth, "sign", copy, before)
     refuse_moved(auth, "sign", copy, origin)
     request.extensions[SIGNED_HOP] = weakref.ref(request)
     return await settled(auth, "sign", copy, before)
+
+
+def unsigned(request: httpx2.Request) -> None:
+    """Mark *request* as sent unsigned: a retry is the same request, which an earlier attempt may have signed."""
+    request.extensions.pop(SIGNED_HOP, None)
 
 
 def _was_signed(request: httpx2.Request) -> bool:

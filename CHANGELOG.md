@@ -22,7 +22,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
   with the call's own request, where it was refused (`ForbiddenDestinationError`): `sign` writes on a copy of each hop
   it signs, headers and body, which goes to a trusted origin alone, so the request httpx2 sends again is the call's.
   A `sign` is handed the call's own request on every send, a retry's, a hedge's and a redirect hop's included, rather
-  than what an earlier send signed.
+  than what an earlier send signed, its body read from the stream a middleware may have wrapped, so the signature
+  covers what is sent. A middleware above the signer sees no signature on the request it passed on.
 
 ### Fixed
 

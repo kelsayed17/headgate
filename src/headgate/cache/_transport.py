@@ -447,7 +447,7 @@ class _RestoreRequest(httpx2.AsyncBaseTransport):
         try:
             response = await self._inner.handle_async_request(request)
         finally:
-            # A SigningAuth below signs the query by replacing the URL: the caller gets the request as it was sent.
+            # What a layer below changed in place (the guard withholds a header from an untrusted hop) goes back too.
             call.url, call.headers = request.url, request.headers
             # hishel records the entry's request from this same object once the send returns: give it the view back.
             request.url, request.headers = view

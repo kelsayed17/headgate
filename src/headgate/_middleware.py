@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Protocol, override
 
 import httpx2
 
-from headgate._auth import SIGNER_EXT, SigningAuth, signed
+from headgate._auth import SIGNER_EXT, SigningAuth, signed, unsigned
 from headgate._core import CredentialCarrier
 from headgate.security._transport import VETTED_ORIGIN
 
@@ -107,6 +107,8 @@ class MiddlewareTransport(httpx2.AsyncBaseTransport):
                 # A hop to an origin the guard does not trust goes unsigned, as the guard would send it.
                 if request.extensions.get(SIGNER_EXT) is auth and trusts(request):
                     sent = await signed(auth, request, wall_clock())
+                else:
+                    unsigned(request)
             for guard in guards:
                 await guard(sent)
             # Vetted again unless the guard admitted this very origin: a request a middleware moved, or built afresh
