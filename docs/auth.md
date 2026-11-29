@@ -90,10 +90,15 @@ cassette as it is sent. A request built in the call's place keeps the call's ext
 that exchanges a long-lived credential for a token is better written as a `CachedTokenAuth`, whose `mint` gets all of
 that.
 
-After a redirect that changed the call's method (a POST a 303 made a GET), a 401 to its last hop is the call's result:
-the server answered the call's request. A flow may answer it by sending that refused hop again, re-authenticated
-(`response.request`, the GET); anything else it yields then, the call's request again (as httpx2's `DigestAuth` would)
-or a request of its own, is not sent, and the 401 is raised as `AuthError`, so no flow places an order twice.
+Once a redirect that changed the call's method (a POST a 303, a 302 or a 301 made a GET) has carried the call's request
+to an answer, of any status, the server answered the call, and the call goes on as that redirected request. A flow
+that then yields the call's own request again (the request it was given, or one built with its extensions, with its
+method and URL), as httpx2's `DigestAuth` does on a 401 and a refresh does on a 401 or a 403, has the last request of
+the call's the server answered sent in its place: the GET, carrying the headers and query parameters the auth declares
+as the yielded request carries them. The POST is never sent again, so no flow places an order twice. Whatever else
+the flow yields goes as it is: a token exchange, the refused GET (`response.request`) re-authenticated, a copy of it,
+another GET. A credential that names the POST's method and path, as a digest does, is refused on the GET too, and
+that 401 is the call's `AuthError`.
 
 Digest auth is httpx2's own flow with the declarations added, since `httpx2.DigestAuth` declares nothing:
 
@@ -328,6 +333,9 @@ one. What the flow can count on:
 - **Each hop is sent with the call's timeouts** unless it sets a `timeout` extension of its own, and every hop's
   timeouts are cut to what the call's deadline leaves, so a token host that never answers cannot hold the call (or
   the other calls waiting for the token) past it.
+- **Each hop's sends are its own**, retried under the client's own retry policy and none of them a send of the call's,
+  even one built with the call's extensions (`mint` is handed the call's request for a hop that wants one of them):
+  a token endpoint's 200 does not make a POST that then cannot connect count as sent.
 - **Each hop carries the call's `User-Agent`**, the client's (`HttpOptions(user_agent=...)` first), unless it sets
   one itself: httpx2 adds a client's headers only to the requests it builds, and a provider such as GitHub refuses a
   request without one.

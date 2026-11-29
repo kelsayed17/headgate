@@ -69,7 +69,7 @@ from headgate._core import (
     ExplicitHeaders,
     named,
 )
-from headgate._url import is_secret_param, query_pairs, without_query_names
+from headgate._url import is_secret_param, query_pairs, with_query_pairs, without_query_names
 from headgate.cache._policy import Partition
 from headgate.security._addresses import deciders, forbidden_reason
 from headgate.security._credentials import CHAIN_ORIGIN
@@ -130,10 +130,11 @@ class _CallerMarking(httpx2.Auth):
     :data:`~headgate.security._credentials.CHAIN_ORIGIN`) is not held to them: the guard keeps whatever it carries (a
     client secret, in a header or the body) to the origin its flow addressed, and refuses a redirect off it.
 
-    A 401 to the call's request that a redirect gave another method (a POST a 303 made a GET) answered the call: the
-    server took the POST. The flow may send the hop that 401 refused again (``response.request``, re-authenticated);
-    anything else it yields there (the POST again, or a request of its own before it) is not sent, and the 401 is the
-    call's result, so no flow repeats a request the server processed.
+    Once a redirect that changed the call's method (a POST a 303 made a GET) carried the call's request to an answer,
+    of any status, the server answered the call, and the call goes on as that redirected request: the flow yielding
+    the call's own request again (the object, or one built with its extensions, with its method and URL) sends the
+    last request of the call's the server answered in its place, carrying the credential the auth declares as the
+    yielded request carries it, so the POST is never sent again. Whatever else the flow yields goes as it is.
     """
 
     def __init__(self, auth: Auth, *, headers: frozenset[str], params: frozenset[str]) -> None:
@@ -158,26 +159,53 @@ class _CallerMarking(httpx2.Auth):
         carried = (set(request.headers.keys()), set(request.url.params))
         flow = self._auth.async_auth_flow(request)
         try:
+            # The last request of the call's the server answered, once a redirect that changed its method took it there.
+            answered: httpx2.Request | None = None
             sent = await anext(flow)
             while True:
                 hop = self._mints and CHAIN_ORIGIN in sent.extensions
                 if not hop:
                     self._refuse_undeclared(hook, sent, held, carried)
+                wire = sent
+                if answered is not None and self._is_the_calls_own(sent, request, caller):
+                    wire = self._with_the_credentials_of(sent, answered)
+                response = yield wire
                 # A mint's hop built with the call's extensions is no request of the call's.
-                calls = not hop and sent.extensions.get(CALLER_CREDENTIALS) is caller
-                response = yield sent
-                answered = calls and _refused_elsewhere(sent, response)
+                if not hop and (wire is answered or self._is_the_calls_own(wire, request, caller)):
+                    answered = response.request if response.request.method != request.method else answered
                 held[id(sent)] = (sent, stamped_names(sent))
                 if sent is request:
                     carried[0].update(request.headers.keys())
                     carried[1].update(request.url.params)
                 sent = await flow.asend(response)
-                if answered and sent is not response.request:
-                    return
         except StopAsyncIteration:
             return
         finally:
             await flow.aclose()
+
+    @staticmethod
+    def _is_the_calls_own(sent: httpx2.Request, request: httpx2.Request, caller: CallerCredentials) -> bool:
+        """Return whether *sent* is the call's own *request*: the object, or one built with its extensions as it was.
+
+        One built with them has the call's method and URL, its query aside, which a flow may stamp; the GET a redirect
+        made of it carries them too, and is not the call's own. *caller* is the mark the call's extensions carry.
+        """
+        if sent is request:
+            return True
+        same = sent.method == request.method and _resource(sent.url) == _resource(request.url)
+        return same and sent.extensions.get(CALLER_CREDENTIALS) is caller
+
+    def _with_the_credentials_of(self, sent: httpx2.Request, answered: httpx2.Request) -> httpx2.Request:
+        """Return *answered* carrying the headers and query parameters the auth declares as *sent* carries them."""
+        for name in self._headers:
+            if name in sent.headers:
+                answered.headers[name] = sent.headers[name]
+            else:
+                answered.headers.pop(name, None)
+        if self._params:
+            pairs = [(name, value) for name, value in sent.url.params.multi_items() if name in self._params]
+            answered.url = with_query_pairs(without_query_names(answered.url, self._params), pairs)
+        return answered
 
     def _refuse_undeclared(
         self,
@@ -201,13 +229,9 @@ class _CallerMarking(httpx2.Auth):
         refuse_names(self._auth, hook, headers | params)
 
 
-def _refused_elsewhere(sent: httpx2.Request, response: httpx2.Response) -> bool:
-    """Return whether *response*, the answer to *sent*, is a 401 to a hop a redirect gave another method than *sent*'s.
-
-    httpx2 makes most requests a body-less GET on a 303 or a 302, and a POST one on a 301, and never makes a GET
-    anything else, so a hop of another method is one such a redirect made.
-    """
-    return response.status_code == httpx2.codes.UNAUTHORIZED and response.request.method != sent.method
+def _resource(url: httpx2.URL) -> httpx2.URL:
+    """Return *url* without its query and fragment: the resource a request names."""
+    return url.copy_with(query=None, fragment=None)
 
 
 def _flow_name(auth: Auth) -> str:

@@ -297,7 +297,9 @@ def _prepare_hop(hop: object, call: httpx2.Request, source: str) -> httpx2.Reque
     hop. A hop that sets no ``timeout`` extension of its own takes the call's: a request built by hand has none, and a
     token host that never answered would hold the call, and the mint's lock, until the deadline. Either way the hop's
     timeouts are cut to the time the call's deadline leaves. A hop that sets no ``User-Agent`` takes the call's, the
-    client's: httpx2 adds a client's own headers only to the requests it builds.
+    client's: httpx2 adds a client's own headers only to the requests it builds. A hop built with the call's extensions
+    is held to no call's context, so its sends are its own, retried under the client's policy, and none of them is a
+    send of the call's.
 
     :raises TypeError: for a step that is no request (the token alone, or a tuple of it and its lifetime), named by its
         type alone, since it may be the token.
@@ -316,7 +318,8 @@ def _prepare_hop(hop: object, call: httpx2.Request, source: str) -> httpx2.Reque
             "https://login.example/token"
         )
         raise ValueError(msg)
-    extensions = {**hop.extensions, AUTH_HOP: True, _MINTED_BY: source, CHAIN_ORIGIN: origin_text(hop.url.origin)}
+    extensions = {key: value for key, value in hop.extensions.items() if not isinstance(value, CallContext)}
+    extensions |= {AUTH_HOP: True, _MINTED_BY: source, CHAIN_ORIGIN: origin_text(hop.url.origin)}
     timeout = call.extensions.get("timeout")
     if "timeout" not in extensions and isinstance(timeout, dict):
         extensions["timeout"] = dict(timeout)
@@ -348,9 +351,10 @@ class Auth(httpx2.Auth, ABC):
     ``async_auth_flow`` must be an async generator function, checked when it is defined, and its identity ``bytes``
     (or another buffer), checked where a client's cache reads it, as the client is built.
 
-    A 401 to the call's request that a redirect gave another method (a POST a 303 made a GET) answered the call, since
-    the server took the POST: the flow may send the hop the 401 refused again (``response.request``), and anything else
-    it yields there is not sent, the 401 being the call's result.
+    Once a redirect that changed the call's method (a POST a 303 made a GET) carried the call's request to an answer,
+    of any status, the server answered the call, and the call goes on as that redirected request: a later yield of the
+    call's own request is sent as it, with the credential the yield carries, so the POST is never sent again. Whatever
+    else the flow yields goes as it is.
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -1497,9 +1501,10 @@ class CachedTokenAuth[TokenT = str](Auth):
         the call's timeouts, and every hop's timeouts are cut to what the call's deadline leaves; one that sets no
         ``User-Agent`` is sent with the call's, the client's. A mint with no request of its own yields only the
         :class:`Minted`. *request* is the call that needs the credential, for a hop that wants another of its
-        extensions. Called with its event loop's lock held, so an implementation need not guard against concurrent
-        mints on one loop; an auth shared by clients on several loops (threads) may mint on two at once. ``Minted``
-        refuses an empty or blank ``str`` token, and a lifetime that is no number above 0 (an
+        extensions; one built with them all is still the hop's own, sent outside the call, under the client's retry
+        policy, its sends none of the call's. Called with its event loop's lock held, so an implementation need not
+        guard against concurrent mints on one loop; an auth shared by clients on several loops (threads) may mint on
+        two at once. ``Minted`` refuses an empty or blank ``str`` token, and a lifetime that is no number above 0 (an
         ``expires_in`` of ``null``, say), which fails the mint as an unreadable token response (``ResponseParseError``)
         naming the hop it was read from. A mint whose provider may rotate its long-lived credential calls
         :meth:`reject_credential_rotation` with the returned value.

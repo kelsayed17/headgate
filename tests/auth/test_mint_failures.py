@@ -26,6 +26,7 @@ from headgate import (
     Client,
     ClientTimeoutError,
     HttpOptions,
+    Json,
     Minted,
     RetryPolicy,
     Timeouts,
@@ -35,7 +36,7 @@ from headgate import (
 from headgate._auth import _MAX_MINT_RESPONSE_BYTES
 from headgate._responses import as_bytes, nothing
 from headgate.errors import ClientConfigurationError, DecodeError, ResponseParseError, ResponseTooLargeError
-from headgate.testing import FakeTransport
+from headgate.testing import FakeTransport, instant_waits
 from tests.support.breakers import failures
 
 if TYPE_CHECKING:
@@ -661,6 +662,65 @@ async def test_a_hop_that_sets_its_own_user_agent_keeps_it() -> None:
     _, agent = (await _sent(_OneHop(headers={"User-Agent": "token-client/2"})))["/token"]
 
     assert agent == "token-client/2"
+
+
+class _HopsWithTheCallsExtensions(CachedTokenAuth):
+    """A mint whose hop is built with the call's extensions, as ``mint`` is handed the call's request for."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        response = yield httpx2.Request("POST", f"https://{_API_HOST}/token", extensions=request.extensions)
+        yield Minted(response.text, 3600.0)
+
+
+async def test_a_hop_built_with_the_calls_extensions_still_takes_the_calls_timeouts() -> None:
+    """Send a hop built with the call's extensions with the call's timeouts, which are among them."""
+    timeouts, _ = (await _sent(_HopsWithTheCallsExtensions()))["/token"]
+
+    assert timeouts == {"connect": 11.0, "read": 22.0, "write": 13.0, "pool": 14.0}
+
+
+async def test_a_hop_built_with_the_calls_extensions_is_no_send_of_the_call() -> None:
+    """Judge the call by its own sends: a hop built with its extensions sends for itself, the call's state untouched.
+
+    The hop kept the call's context, so its 200 marked the call as processed, and a POST that then could not connect,
+    nothing of it written, was not retryable.
+    """
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            return httpx2.Response(httpx2.codes.OK, text="t")
+        return _refused(request)
+
+    client = _api(_HopsWithTheCallsExtensions(), handle)
+    with pytest.raises(TransportError) as raised:
+        async with client:
+            await client.post("orders", expect=nothing, body=Json({"qty": 1}))
+
+    assert raised.value.retryable is True
+
+
+async def test_a_hop_built_with_the_calls_extensions_is_retried_under_the_clients_policy() -> None:
+    """Re-send a hop that could not connect under the client's retry policy, not the call's ``retry=None``."""
+    tries: list[str] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path != "/token":
+            return httpx2.Response(httpx2.codes.OK)
+        tries.append(request.url.path)
+        return _refused(request) if len(tries) == 1 else httpx2.Response(httpx2.codes.OK, text="t")
+
+    with instant_waits():
+        client = Client(
+            base_url=f"https://{_API_HOST}",
+            auth=_HopsWithTheCallsExtensions(),
+            policy=CallPolicy(retry=RetryPolicy(attempts=2)),
+            http=HttpOptions(transport=httpx2.MockTransport(handle)),
+        )
+    async with client:
+        await client.get("series", expect=as_bytes, retry=None)
+
+    assert tries == ["/token", "/token"]
 
 
 class _Tracked(httpx2.AsyncByteStream):

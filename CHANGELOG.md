@@ -73,19 +73,30 @@ change the public API; such changes are listed under **Changed** and **Removed**
   with `ClientTimeoutError` before its first attempt was sent. Such a response is now closed with the response the
   middleware returned, which may still read it (a resumed download's `Range` request), or as it arrives once that one
   is closed, giving back its connection and its slot.
-- An auth's flow re-sent the call's own request after a 401 to a redirect that had changed its method: a POST
-  answered 303 to a GET that answered 401 was sent again, so the server processed it twice (an order placed twice)
-  and the call then succeeded, with `retry=None` too, and under `IdempotencyKeys()` with one key on both POSTs. A
-  `SigningAuth`, a `CachedTokenAuth` and an auth of your own that answers a 401 by sending the call again (the auth
-  guide's `Digest`, httpx2's `DigestAuth`) all did. A 401 to a hop a 301, 302 or 303 made a GET is now the call's
-  result, raised as the `AuthError` it is, with its body: a flow may answer it by sending the hop it refused again
-  (`response.request`, re-authenticated), which repeats nothing, and the client sends nothing else the flow yields
-  then, the call's request again or a request of its own. A `CachedTokenAuth` drops the rejected token, unless it is
-  less than 60 seconds old, so the next call mints, as after a one-shot upload's 401. A 401 after a redirect that keeps
-  the method and the body (a 307, a 308, any redirect of a GET) is re-sent as before.
+- An auth's flow re-sent the call's own request after a redirect that had changed its method: a POST answered 303 to
+  a GET that answered 401 (or a 403, to a flow that refreshes on one) was sent again, so the server processed it
+  twice (an order placed twice) and the call then succeeded, with `retry=None` too, and under `IdempotencyKeys()`
+  with one key on both POSTs. A `SigningAuth`, a `CachedTokenAuth` and an auth of your own that answers a refusal by
+  sending the call again (the auth guide's `Digest`, httpx2's `DigestAuth`, a refresh) all did. Once a 301, 302 or
+  303 that made the POST a GET has carried it to an answer, of any status, the call now goes on as that GET: an auth
+  of your own that yields the call's own request again (the request it was given, or one built with its extensions,
+  with its method and URL) has the last request of the call's the server answered sent in its place, the GET,
+  carrying the headers and query parameters the auth declares as the yielded request carries them, and the POST is
+  never sent again. Whatever else the flow yields goes as it is: a token exchange, the refused GET
+  (`response.request`), a copy of it, another GET. A credential that names the POST's method and path, as a digest
+  does, is refused on the GET, and that 401 is the call's `AuthError`, with one POST. A `SigningAuth` and a
+  `CachedTokenAuth` send nothing again after such a redirect's 401, which is the call's `AuthError` with its body; a
+  `CachedTokenAuth` drops the rejected token, unless it is less than 60 seconds old, so the next call mints, as after
+  a one-shot upload's 401. A refusal after a redirect that keeps the method and the body (a 307, a 308, any redirect
+  of a GET) is re-sent as before.
 - A `CachedTokenAuth` mint's hops went out with no `User-Agent` over the default transport, while the API call
   carried the client's (`shop-sync/1.4 headgate/...`), so a provider that refuses a request without one (GitHub's
   API) refused the mint. Every hop now carries the call's `User-Agent`, the client's, unless the mint set one itself.
+- A `CachedTokenAuth` mint's hop built with the call's extensions (`mint` is handed the call's request for a hop that
+  wants one of them) took the call's context with them: its sends counted as the call's, so a token endpoint's 200
+  marked the call as processed, and a POST that then could not connect, nothing of it written, raised an error that
+  was not `retryable`; and the hop was retried under the call's own `retry=`. A hop now leaves the call's context
+  behind: its sends are its own, under the client's retry policy, and it is still sent with the call's timeouts.
 - A `CachedTokenAuth` whose re-mint after a 401 failed kept the token the 401 rejected, so during a token endpoint's
   outage every call sent that token again and spent a 401 on it before its own re-mint failed. The rejected token is
   now dropped whenever its re-mint gives no token: when it fails, and when the call's deadline, a cancellation or a

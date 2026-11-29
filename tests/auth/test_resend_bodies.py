@@ -8,13 +8,16 @@ httpx2 reads in full every response an auth flow answers with another request, b
 ``CachedTokenAuth`` under a headgate client does not buffer the call's body for that re-send either: a body that can be
 sent again (bytes, a factory) is re-sent, and a one-shot stream is not, so a large upload is never held in memory.
 
-A 401 that answered a redirect which changed the call's method (a POST a 303 made a GET) is the call's result: the
-server answered the call's request, so sending it again would repeat what it did, an order placed twice.
+Once a redirect that changed the call's method (a POST a 303 made a GET) carried the call's request to an answer, the
+server answered the call: sending the POST again would repeat what it did, an order placed twice. ``SigningAuth`` and
+``CachedTokenAuth`` send nothing again then; an auth of one's own that yields the call's own request again has the
+redirected GET sent in its place, with the credential the yield carries, and whatever else it yields goes as it is.
 """
 
 from __future__ import annotations
 
 import asyncio
+from abc import abstractmethod
 from typing import TYPE_CHECKING, ClassVar, override
 
 import httpx2
@@ -271,31 +274,160 @@ async def test_a_token_auth_forgets_the_stale_token_a_401_it_cannot_re_send_reje
     assert auth.mints == 1, "the fresh token's own 401 is a permissions problem: no second mint"
 
 
-class _Bearer(Auth):
-    """An auth of one's own that sends a stale bearer first, then does what *after* says on the call's response."""
+class _OwnAuth(Auth):
+    """An auth of one's own that sends a bearer in ``Authorization``."""
 
     credential_headers: ClassVar = frozenset({"authorization"})
     credential_params: ClassVar = frozenset[str]()
+    refusal: ClassVar[int] = httpx2.codes.UNAUTHORIZED
 
     @override
     def credential_identity(self) -> bytes:
-        return b"bearer"
+        return b"own"
 
 
-class _ResendsTheRefused(_Bearer):
-    """On a 401, re-authenticates the request the 401 refused (the GET a 303 made of the POST) and sends it again."""
+class _OwnFlow(_OwnAuth):
+    """Sends the call with a stale bearer, and answers its refusal (401, or *refusal*) as :meth:`answer` says.
+
+    The API takes the POST and answers 303; the GET that makes is refused unless it carries ``Bearer fresh``.
+    """
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         request.headers["Authorization"] = "Bearer stale"
         response = yield request
-        if response.status_code == httpx2.codes.UNAUTHORIZED:
-            refused = response.request
-            refused.headers["Authorization"] = "Bearer fresh"
-            yield refused
+        if response.status_code == self.refusal:
+            answer = self.answer(request, response)
+            got = yield await anext(answer)
+            while True:
+                try:
+                    got = yield await answer.asend(got)
+                except StopAsyncIteration:
+                    return
+
+    @abstractmethod
+    def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        """Yield what the flow sends on the refusal of the call, *response*; each yield is handed its response."""
 
 
-class _RevokesAfter(_Bearer):
+class _ResendsTheGet(_OwnFlow):
+    """Re-authenticates the refused GET a 303 made of the POST (``response.request``), and sends it again."""
+
+    @override
+    async def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        response.request.headers["Authorization"] = "Bearer fresh"
+        yield response.request
+
+
+class _RebuildsTheGet(_OwnFlow):
+    """Sends a copy of the refused GET it builds, with the GET's extensions, re-authenticated."""
+
+    @override
+    async def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        refused = response.request
+        headers = refused.headers.copy()
+        headers["Authorization"] = "Bearer fresh"
+        yield httpx2.Request(refused.method, refused.url, headers=headers, extensions=refused.extensions)
+
+
+class _ADifferentGet(_OwnFlow):
+    """Sends a GET of its own to the order's other URL, re-authenticated."""
+
+    @override
+    async def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        refused = response.request
+        headers = refused.headers.copy()
+        headers["Authorization"] = "Bearer fresh"
+        url = refused.url.copy_with(path="/v2/orders/1")
+        yield httpx2.Request("GET", url, headers=headers, extensions=refused.extensions)
+
+
+class _ExchangeThenTheGet(_OwnFlow):
+    """Exchanges for a fresh token, then sends the refused GET again with it: the usual refresh."""
+
+    @override
+    async def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        refused = response.request
+        token = yield httpx2.Request("POST", "https://login.example/token")
+        refused.headers["Authorization"] = f"Bearer {(await token.aread()).decode()}"
+        yield refused
+
+
+class _ExchangeThenTheCall(_OwnFlow):
+    """Exchanges for a fresh token, then sends the call's own request again with it."""
+
+    @override
+    async def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        token = yield httpx2.Request("POST", "https://login.example/token")
+        request.headers["Authorization"] = f"Bearer {(await token.aread()).decode()}"
+        yield request
+
+
+class _RebuildsTheCall(_OwnFlow):
+    """Sends a copy of the call's own request it builds, with the call's extensions, re-authenticated."""
+
+    @override
+    async def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        headers = request.headers.copy()
+        headers["Authorization"] = "Bearer fresh"
+        yield httpx2.Request(
+            request.method, request.url, headers=headers, content=request.content, extensions=request.extensions
+        )
+
+
+class _ResendsTheGetThenTheCall(_OwnFlow):
+    """Sends the refused GET again; refused once more, sends the call's own request, re-authenticated."""
+
+    @override
+    async def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        response.request.headers["Authorization"] = "Bearer also-stale"
+        again = yield response.request
+        if again.status_code == httpx2.codes.UNAUTHORIZED:
+            request.headers["Authorization"] = "Bearer fresh"
+            yield request
+
+
+class _ResendsTheCallOn403(_OwnFlow):
+    """Sends the call's own request again, re-authenticated, on a 403: the API answers an expired token so."""
+
+    refusal: ClassVar[int] = httpx2.codes.FORBIDDEN
+
+    @override
+    async def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["Authorization"] = "Bearer fresh"
+        yield request
+
+
+class _BindsToThePost(_OwnFlow):
+    """Sends the call's own request again with a credential that names the POST, as a digest does."""
+
+    @override
+    async def answer(
+        self, request: httpx2.Request, response: httpx2.Response
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["Authorization"] = "Bearer bound-to-POST-/orders"
+        yield request
+
+
+class _RevokesAfter(_OwnAuth):
     """Sends the call with a one-time bearer, then a request of its own revoking it, whatever the answer."""
 
     @override
@@ -305,40 +437,76 @@ class _RevokesAfter(_Bearer):
         yield httpx2.Request("POST", "https://login.example/revoke")
 
 
-def _orders(sent: list[tuple[str, str, str | None]]) -> httpx2.MockTransport:
-    """Answer ``POST /orders`` 303 to ``/orders/1``, and that GET 401 unless it carries ``Bearer fresh``."""
+def _orders(sent: list[tuple[str, str, str | None]], refusal: int) -> httpx2.MockTransport:
+    """Answer ``POST /orders`` 303 to ``/orders/1``, and that GET *refusal* unless it carries ``Bearer fresh``."""
 
     def answer(request: httpx2.Request) -> httpx2.Response:
         sent.append((request.method, request.url.path, request.headers.get("Authorization")))
-        if request.url.path == "/orders":
+        if request.url.host == "login.example":
+            return httpx2.Response(httpx2.codes.OK, text="fresh")
+        if request.method == "POST":
             return httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": f"{_BASE}/orders/1"})
-        if request.url.path == "/orders/1" and request.headers.get("Authorization") != "Bearer fresh":
-            return httpx2.Response(httpx2.codes.UNAUTHORIZED)
+        if request.headers.get("Authorization") != "Bearer fresh":
+            return httpx2.Response(refusal, content=_REJECTION)
         return httpx2.Response(httpx2.codes.OK)
 
     return httpx2.MockTransport(answer)
 
 
-async def test_a_flow_may_send_again_the_hop_a_redirected_401_refused() -> None:
-    """Let a flow re-authenticate the GET a 303 made of the POST and send that again: it repeats nothing processed.
+#: The GET the 303 made, re-sent with the fresh bearer.
+_FRESH_GET = ("GET", "/orders/1", "Bearer fresh")
 
-    The client ended every flow after such a 401, so one that sent the refused GET again, as it should, failed.
+
+@pytest.mark.parametrize(
+    ("auth", "after"),
+    [
+        pytest.param(_ResendsTheGet, [_FRESH_GET], id="resends-the-get"),
+        pytest.param(_RebuildsTheGet, [_FRESH_GET], id="rebuilds-the-get"),
+        pytest.param(_ADifferentGet, [("GET", "/v2/orders/1", "Bearer fresh")], id="a-different-get"),
+        pytest.param(_ExchangeThenTheGet, [("POST", "/token", None), _FRESH_GET], id="exchange-then-the-get"),
+        pytest.param(_ExchangeThenTheCall, [("POST", "/token", None), _FRESH_GET], id="exchange-then-the-call"),
+        pytest.param(_RebuildsTheCall, [_FRESH_GET], id="rebuilds-the-call"),
+        pytest.param(
+            _ResendsTheGetThenTheCall,
+            [("GET", "/orders/1", "Bearer also-stale"), _FRESH_GET],
+            id="resends-the-get-then-the-call",
+        ),
+        pytest.param(_ResendsTheCallOn403, [_FRESH_GET], id="resends-the-call-on-a-403"),
+    ],
+)
+async def test_once_a_redirect_took_the_post_the_call_goes_on_as_its_get(
+    auth: type[_OwnFlow], after: list[tuple[str, str, str | None]]
+) -> None:
+    """Send what a flow yields after the 303's GET was refused, but the call's own request as that GET: one POST.
+
+    Ending the flow there failed flows that re-send the GET, rebuild it or exchange first, which worked; and a flow
+    that sent the call's request again, after a second refusal of the GET or on a 403, placed the order twice.
     """
     sent: list[tuple[str, str, str | None]] = []
-    async with _client(_ResendsTheRefused(), _orders(sent)) as client:
+    async with _client(auth(), _orders(sent, auth.refusal)) as client:
         await client.post("orders", body=_ORDER, expect=nothing)
+
+    assert sent == [("POST", "/orders", "Bearer stale"), ("GET", "/orders/1", "Bearer stale"), *after]
+
+
+async def test_a_credential_bound_to_the_post_is_refused_on_the_get_it_goes_on_as() -> None:
+    """Send the call's own request again as the 303's GET, its new credential with it: refused, the call's AuthError."""
+    sent: list[tuple[str, str, str | None]] = []
+    async with _client(_BindsToThePost(), _orders(sent, httpx2.codes.UNAUTHORIZED)) as client:
+        with pytest.raises(AuthError):
+            await client.post("orders", body=_ORDER, expect=nothing)
 
     assert sent == [
         ("POST", "/orders", "Bearer stale"),
         ("GET", "/orders/1", "Bearer stale"),
-        ("GET", "/orders/1", "Bearer fresh"),
+        ("GET", "/orders/1", "Bearer bound-to-POST-/orders"),
     ]
 
 
 async def test_a_flow_still_sends_what_it_yields_after_a_redirected_calls_success() -> None:
-    """Send a request a flow yields after its call succeeded through a 303, as any flow's: only a 401 ends it there."""
+    """Send a request a flow yields after its call succeeded through a 303, as any request it yields."""
     sent: list[tuple[str, str, str | None]] = []
-    async with _client(_RevokesAfter(), _orders(sent)) as client:
+    async with _client(_RevokesAfter(), _orders(sent, httpx2.codes.UNAUTHORIZED)) as client:
         await client.post("orders", body=_ORDER, expect=nothing)
 
     assert [(method, path) for method, path, _ in sent] == [
@@ -346,3 +514,45 @@ async def test_a_flow_still_sends_what_it_yields_after_a_redirected_calls_succes
         ("GET", "/orders/1"),
         ("POST", "/revoke"),
     ]
+
+
+class _SignsTheCallAfresh(_OwnAuth):
+    """Sends a session header first; refused, drops it and signs the call's URL instead, then sends the call again."""
+
+    credential_headers: ClassVar = frozenset({"x-session"})
+    credential_params: ClassVar = frozenset({"sig"})
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["X-Session"] = "stale"
+        response = yield request
+        if response.status_code == httpx2.codes.UNAUTHORIZED:
+            del request.headers["X-Session"]
+            request.url = request.url.copy_set_param("sig", "fresh")
+            yield request
+
+
+async def test_the_get_the_call_goes_on_as_carries_the_credential_as_the_flow_left_the_call() -> None:
+    """Send the 303's GET in the call's place with the declared names as the call's request carries them now.
+
+    A header the flow dropped goes, and a parameter it set comes, with the rest of the GET's URL as it was.
+    """
+    sent: list[httpx2.Request] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        if request.method == "POST":
+            return httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": f"{_BASE}/orders/1?view=full"})
+        refused = request.url.params.get("sig") != "fresh"
+        return httpx2.Response(httpx2.codes.UNAUTHORIZED if refused else httpx2.codes.OK)
+
+    async with _client(_SignsTheCallAfresh(), httpx2.MockTransport(answer)) as client:
+        await client.post("orders", body=_ORDER, expect=nothing)
+
+    *_, last = sent
+    assert [(request.method, request.url.path) for request in sent] == [
+        ("POST", "/orders"),
+        ("GET", "/orders/1"),
+        ("GET", "/orders/1"),
+    ]
+    assert (str(last.url), "x-session" in last.headers) == (f"{_BASE}/orders/1?view=full&sig=fresh", False)
