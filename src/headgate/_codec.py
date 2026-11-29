@@ -13,15 +13,15 @@ the promises theirs keep: strict types, unknown fields ignored, malformed bytes 
 the input.
 """
 
-from collections.abc import Callable
-from typing import Final, Protocol, cast, runtime_checkable
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Final, ForwardRef, Literal, Protocol, cast, get_args, get_origin, runtime_checkable
 
 from typing_extensions import TypeForm
 
 from headgate._core import check_kind, named, type_text
-from headgate._failures import NESTED_TOO_DEEPLY, shorten
-from headgate._request_body import EncodedBody, Writer
-from headgate._responses import Reader, _body_reader
+from headgate._failures import NESTED_TOO_DEEPLY, reader_misuse, shorten
+from headgate._request_body import EncodedBody, Writer, check_content_type
+from headgate._responses import Reader, _body_reader, async_kind
 from headgate.errors import DecodeError, RefusedError
 
 __all__ = ["Codec", "decode_with", "drop_none", "reader_for", "writer_for"]
@@ -32,26 +32,34 @@ class Codec(Protocol):
     """A serialization library, as headgate uses one.
 
     * ``media_type``: what its bytes are (``"application/json"``, ``"application/msgpack"``): the ``Content-Type`` a
-      writer sends.
+      writer sends, so text a header can carry.
     * ``errors``: the exceptions it raises for bytes that are malformed or do not match the type, a tuple of
       exception classes, or one alone, as ``except`` takes them. A reader turns them into
       :class:`~headgate.errors.DecodeError`, which a call raises as ``ResponseParseError``, so a library's own
       validation error never escapes the ``ClientError`` tree.
     * ``decoder(type_)`` and ``encoder(type_)``: a function reading bytes into the type expression, and one writing a
-      value of it back. Each is built once per type, so a library that compiles a type (a msgspec decoder, a pydantic
-      adapter) does so once. ``decoder`` raises ``TypeError`` for a type the library cannot decode, so a reader of one
-      fails where it is built rather than at its first body.
+      value of it back as ``bytes``. Each is built once per type, so a library that compiles a type (a msgspec
+      decoder, a pydantic adapter) does so once. ``decoder`` raises ``TypeError`` for a type the library cannot
+      decode, so a reader of one fails where it is built rather than at its first body.
 
     A codec handles the built-in containers (``dict``, ``list`` and the scalars in them) besides its own record types:
     :func:`reader_for` encodes an empty ``list[object]`` for ``allow_empty_body=True``, and
     :func:`headgate.testing.check_codec` writes and reads ``dict[str, int]`` and ``dict[str, str]``.
-    * ``describe(error)``: a message for one of ``errors`` that never quotes the input, since the body may carry a
-      credential. The reader bounds its length.
+    * ``describe(error)``: a message for one of ``errors``, a ``str`` that never quotes the input, since the body may
+      carry a credential. The reader bounds its length.
 
     It is ``runtime_checkable``: ``isinstance(value, Codec)`` asks whether *value* has the five members, as every
     function here that takes a codec does, refusing anything else with ``TypeError``, and a codec's class too, which
     has them as functions: pass an instance. They refuse ``errors`` that ``except`` does not take the same way: a
     list, or anything but exception classes.
+
+    Each member is synchronous, as is each function ``decoder`` and ``encoder`` build: a reader and a writer call them
+    and never await. A member that breaks this protocol raises ``TypeError`` naming it, never ``ResponseParseError`` or
+    an option the caller did not write: a ``decoder`` or an ``encoder`` that is async, returns no function (a forgotten
+    ``return``) or returns an async one, where the reader or the writer is built; a ``media_type`` that is empty or no
+    header can carry, where the writer is built; an encoder's function that writes anything but ``bytes``, when the
+    writer is called; and a ``describe`` that raises or returns anything but a ``str``, at the first error it describes,
+    which a call raises as it is.
     """
 
     @property
@@ -115,13 +123,108 @@ _LONE_SURROGATE: Final = "not UTF-8 text: it holds a lone surrogate"
 _NOT_UTF8: Final = "not UTF-8 text: a JSON string holds bytes that are not UTF-8"
 
 
+#: Why a codec's member, or a function it builds, is refused for being async.
+_SYNCHRONOUS: Final = (
+    "a codec's members, and the functions they build, are synchronous functions, which readers and writers call "
+    "without awaiting: write def, not async def"
+)
+
+
+def _refuse_coroutine(member: str, made: object) -> None:
+    """Refuse *made*, what the codec's *member* returned, when it is a coroutine: *member* is an ``async def``.
+
+    The coroutine is closed unrun, so Python does not warn that it was never awaited.
+
+    :raises TypeError: marked as a reader's misuse, naming *member* and saying it is async, with nothing chained: a
+        ``describe`` refused here was describing an error that may quote the body.
+    """
+    if isinstance(made, Coroutine):
+        made.close()
+        msg = f"{member} is async (it returned a coroutine): {_SYNCHRONOUS}"
+        raise reader_misuse(msg) from None
+
+
+def _built(called: str, made: object, wanted: str) -> None:
+    """Refuse *made*, what a codec's member returned when *called*, unless it is a synchronous function: *wanted*.
+
+    :raises TypeError: naming the member as it was called, ``Codec.decoder(list[Order])``, for a coroutine (an
+        ``async def`` member), anything that cannot be called (``None``, from a forgotten ``return``), and an async
+        function, which no reader or writer awaits: each failed every body as the server's, or reached the wire as
+        a coroutine.
+    """
+    _refuse_coroutine(called, made)
+    if not callable(made):
+        msg = f"{called} returns {wanted} (got {named(made)})"
+        raise TypeError(msg)
+    if (got := async_kind(made)) is not None:
+        msg = f"{called} returns {wanted} (got {got}): {_SYNCHRONOUS}"
+        raise TypeError(msg)
+
+
+def _decoder[T](codec: Codec, type_: TypeForm[T]) -> Callable[[bytes], T]:
+    """Return *codec*'s decoder for *type_*, refusing what is no synchronous function of the bytes (:func:`_built`)."""
+    decode = codec.decoder(type_)
+    _built(f"{type(codec).__name__}.decoder({type_text(type_)})", decode, "a function of the body's bytes")
+    return decode
+
+
+def _encoder[T](codec: Codec, type_: TypeForm[T]) -> Callable[[T], bytes]:
+    """Return *codec*'s encoder for *type_*, as a function that refuses anything it writes but ``bytes``.
+
+    :raises TypeError: as :func:`_built` says, where it is built; and, from the function, for what the encoder wrote
+        when it is not ``bytes``, naming the codec's ``encoder`` rather than the ``content=`` or ``empty=`` a writer
+        and a reader fill from it, which the caller never wrote.
+    """
+    called = f"{type(codec).__name__}.encoder({type_text(type_)})"
+    encode = codec.encoder(type_)
+    _built(called, encode, "a function writing a value as bytes")
+
+    def _encode(value: T, /) -> bytes:
+        content: object = encode(value)
+        if not isinstance(content, bytes):
+            msg = (
+                f"{called} returned a function that encodes to {named(content)}, not bytes: a writer sends the "
+                "encoded body as bytes"
+            )
+            raise TypeError(msg)
+        return content
+
+    return _encode
+
+
+def _described(codec: Codec, error: Exception) -> str:
+    """Return *codec*'s description of *error*, one of its ``errors``, bounded.
+
+    :raises TypeError: marked as a reader's misuse, so a call raises it as it is, naming the codec's ``describe``, for
+        one that raises, is async or returns anything but a ``str``: the codec's bug, never the body's. *error* is not
+        chained, since it may quote the body; what ``describe`` raised is, without *error* as its context, so a
+        traceback shows where it failed.
+    """
+    member = f"{type(codec).__name__}.describe()"
+    try:
+        text: object = codec.describe(error)
+    except Exception as exc:  # whatever it raised, it described nothing
+        exc.__suppress_context__ = True
+        msg = (
+            f"{member} raised {type(exc).__name__} describing {type(error).__name__}, one of its errors: it returns a "
+            "message for each, a str"
+        )
+        raise reader_misuse(msg) from exc
+    _refuse_coroutine(member, text)
+    if not isinstance(text, str):
+        msg = f"{member} returns a str, a message for one of its errors (got {named(text)})"
+        raise reader_misuse(msg) from None
+    return shorten(text)
+
+
 def _translated[T](codec: Codec, decode: Callable[[bytes], T]) -> Callable[[bytes], T]:
     """Return *decode*, raising each of *codec*'s ``errors`` as a :class:`DecodeError` with its bounded description.
 
     A ``RecursionError``, which a parser such as msgspec raises for a body nested too deeply for its own stack, is a
     ``DecodeError`` too: ``nested too deeply``, which names no format, since a codec may read any. So is a
     ``UnicodeDecodeError``, which msgspec raises for a string that is not UTF-8, naming no byte. The library's
-    error is not chained: it may quote the input, which a traceback or ``logger.exception`` would repeat.
+    error is not chained: it may quote the input, which a traceback or ``logger.exception`` would repeat. A
+    ``describe`` that returns no message raises ``TypeError`` (:func:`_described`).
     """
     errors = codec.errors
 
@@ -129,7 +232,7 @@ def _translated[T](codec: Codec, decode: Callable[[bytes], T]) -> Callable[[byte
         try:
             return decode(content)
         except errors as exc:
-            raise DecodeError(shorten(codec.describe(exc))) from None
+            raise DecodeError(_described(codec, exc)) from None
         except RecursionError:
             raise DecodeError(NESTED_TOO_DEEPLY) from None
         except UnicodeDecodeError:
@@ -143,8 +246,8 @@ def decode_with[T](codec: Codec, content: bytes | str, type_: TypeForm[T]) -> T:
 
     A ``str``, such as a server-sent event's data, is read as the bytes it is in UTF-8.
 
-    :raises TypeError: for a *codec* that is not a :class:`Codec`, and *content* that is neither ``bytes`` nor a
-        ``str``.
+    :raises TypeError: for a *codec* that is not a :class:`Codec`, or whose ``decoder`` or ``describe`` breaks the
+        protocol, naming the member, and *content* that is neither ``bytes`` nor a ``str``.
     :raises DecodeError: for content *codec* finds malformed or of another type, or nested too deeply to parse, and
         for a ``str`` holding a lone surrogate, which no UTF-8 holds.
     """
@@ -156,7 +259,7 @@ def decode_with[T](codec: Codec, content: bytes | str, type_: TypeForm[T]) -> T:
         except UnicodeEncodeError:
             # The error quotes the text, which may carry a credential.
             raise DecodeError(_LONE_SURROGATE) from None
-    return _translated(codec, codec.decoder(type_))(content)
+    return _translated(codec, _decoder(codec, type_))(content)
 
 
 def reader_for[T](
@@ -174,13 +277,14 @@ def reader_for[T](
     :func:`~headgate.body_reader`. The reader is named after *codec*'s class and *type_*:
     ``Reader(MsgspecCodec list[Order])``.
 
-    :raises TypeError: for a *codec* that is not a :class:`Codec`, an ``allow_empty_body`` that is not a ``bool``, and
-        a ``refuse`` that cannot be called.
+    :raises TypeError: for a *codec* that is not a :class:`Codec`, or whose ``decoder``, or ``encoder`` for
+        ``allow_empty_body=True``, breaks the protocol, naming the member; an ``allow_empty_body`` that is not a
+        ``bool``; and a ``refuse`` that cannot be called, is async, or cannot be called with the decoded value alone.
     """
     check_is_codec(codec)
     check_kind("allow_empty_body", allow_empty_body, bool, "a bool")
-    empty = codec.encoder(list[object])([]) if allow_empty_body else None
-    decode = _translated(codec, codec.decoder(type_))
+    empty = _encoder(codec, list[object])([]) if allow_empty_body else None
+    decode = _translated(codec, _decoder(codec, type_))
     name = f"{type(codec).__name__} {type_text(type_)}"
     return _body_reader(decode if allow_empty_body else _empty_said(decode), empty=empty, refuse=refuse, name=name)
 
@@ -206,16 +310,66 @@ def _empty_said[T](decode: Callable[[bytes], T]) -> Callable[[bytes], T]:
 def writer_for[T](codec: Codec, type_: TypeForm[T]) -> Writer[T]:
     """Build a writer that encodes a value of the type expression *type_* with *codec*, sent as its ``media_type``.
 
-    :raises TypeError: for a *codec* that is not a :class:`Codec`.
+    The writer raises ``TypeError`` naming the codec's ``encoder`` for what it wrote when that is not ``bytes``.
+
+    :raises TypeError: for a *codec* that is not a :class:`Codec`, or whose ``encoder`` breaks the protocol, naming it,
+        and a ``media_type`` that is not a ``str``.
+    :raises ValueError: for a ``media_type`` that is empty or blank, or that no header can carry: a line break, a NUL,
+        or a character outside ASCII.
     """
     check_is_codec(codec)
-    encode = codec.encoder(type_)
     media_type = codec.media_type
+    check_content_type(f"{type(codec).__name__}.media_type", media_type)
+    encode = _encoder(codec, type_)
 
     def _write(value: T, /) -> EncodedBody:
         return EncodedBody(encode(value), media_type)
 
     return _write
+
+
+def refuse_type_name(flavor: str, verb: Literal["decode", "encode"], type_: object, *, call: str | None = None) -> None:
+    """Refuse *type_*, given to the *flavor* codec to *verb*, when it is a type's name, a ``str``, or holds one.
+
+    msgspec reads no name, and pydantic resolves one in its own module, not the caller's, so a model's name failed at
+    the first body, outside the ``ClientError`` tree, while ``"int"`` read: both flavors refuse every name alike,
+    wherever the type expression holds it (``list["Order"]``, ``Optional["Order"]``).
+
+    :raises TypeError: naming the flavor and the name, and saying to write the type itself; for *type_* itself, in
+        the call *call* spells, ``{}`` standing for the type: a reader's for a decode, a writer's for an encode, unless
+        given.
+    """
+    if isinstance(type_, str):
+        spelled = (call or ("reader({})" if verb == "decode" else "writer({})")).format(type_)
+        msg = f"headgate.{flavor} cannot {verb} {type_!r}, a string: write the type itself, {spelled}, not its name"
+        raise TypeError(msg)
+    if (name := _type_name_in(type_)) is not None:
+        msg = (
+            f"headgate.{flavor} cannot {verb} {type_text(type_)}, which names a type with the string {name!r}: write "
+            f"the type itself, {name}, not its name"
+        )
+        raise TypeError(msg)
+
+
+def _type_name_in(type_: object) -> str | None:
+    """Return the first type's name, a ``str`` or a ``ForwardRef``, the type expression *type_* holds, else ``None``.
+
+    A ``Literal``'s values and an ``Annotated``'s metadata are values, not types, so they are not searched, and nor are
+    a class's annotations, which its library resolves in the class's own module.
+    """
+    pending = [type_]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, str):
+            return node
+        if isinstance(node, ForwardRef):
+            return node.__forward_arg__
+        origin = get_origin(node)
+        if origin is Annotated:
+            pending.append(get_args(node)[0])
+        elif origin is not Literal:
+            pending.extend(get_args(node))
+    return None
 
 
 def drop_none(obj: object) -> object:

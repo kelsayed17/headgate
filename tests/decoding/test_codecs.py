@@ -10,29 +10,33 @@ independently of any one library.
 
 from __future__ import annotations
 
+import gc
 import importlib
 import json
 import re
 import sys
 import traceback
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast, override
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, Optional, cast, override
 
 import httpx2
 import msgspec
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, field_serializer
+from pydantic_core import PydanticSerializationError
 
 from headgate import Client, Codec, EncodedBody, HttpOptions, decode_with, nothing, reader_for, writer_for
 from headgate import msgspec as msgspec_flavor
 from headgate import pydantic as pydantic_flavor
-from headgate._failures import MESSAGE_TEXT_LIMIT
+from headgate._core import type_text
+from headgate._failures import MESSAGE_TEXT_LIMIT, is_reader_misuse
 from headgate.errors import DecodeError, ResponseParseError
 from headgate.msgspec import MsgspecCodec
 from headgate.testing import FakeTransport, check_codec
 from tests.support.responses import response
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
+    from types import ModuleType
 
     from typing_extensions import TypeForm
 
@@ -300,6 +304,431 @@ def test_a_refusal_does_not_chain_the_library_error_that_quotes_the_input(codec:
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__
     assert planted not in "".join(traceback.format_exception(raised.value))
+
+
+# --- A codec member that breaks the protocol is named, never blamed on a body or an option ---
+
+
+def _breaking(name: str, **members: object) -> Codec:
+    """Return msgspec's codec as a class *name* of one's own, whose *members* replace msgspec's as written."""
+    return cast("Codec", type(name, (MsgspecCodec,), members)())
+
+
+async def _builds_later(self: object, type_: object, /) -> Callable[[bytes], object]:
+    """Build a codec's function later, as an ``async def`` ``decoder`` or ``encoder`` does: its call is a coroutine."""
+    del self, type_
+    return json.loads
+
+
+def _builds_nothing(self: object, type_: object, /) -> None:
+    """Build no function, as a ``decoder`` or ``encoder`` that forgot its ``return`` does."""
+    del self, type_
+
+
+async def _runs_later(value: object, /) -> object:
+    """Return *value*, as an ``async def`` function a codec builds does, which no reader or writer awaits."""
+    return value
+
+
+def _builds_an_async_function(self: object, type_: object, /) -> Callable[[object], Awaitable[object]]:
+    """Build an ``async def`` function, as a ``decoder`` or ``encoder`` of an async library might."""
+    del self, type_
+    return _runs_later
+
+
+#: Why a codec's member, or a function it builds, is refused for being async.
+_MEMBERS_SYNCHRONOUS: Final = (
+    "a codec's members, and the functions they build, are synchronous functions, which readers and writers call "
+    "without awaiting: write def, not async def"
+)
+
+#: What a codec's ``decoder`` and ``encoder`` return, as a refusal words it.
+_DECODES: Final = "a function of the body's bytes"
+_ENCODES: Final = "a function writing a value as bytes"
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda codec: reader_for(codec, dict[str, int]),
+        lambda codec: decode_with(codec, b'{"a": 1}', dict[str, int]),
+        check_codec,
+    ],
+    ids=["reader-for", "decode-with", "check-codec"],
+)
+@pytest.mark.parametrize(
+    ("decoder", "says"),
+    [
+        (_builds_later, f"is async (it returned a coroutine): {_MEMBERS_SYNCHRONOUS}"),
+        (_builds_nothing, f"returns {_DECODES} (got NoneType)"),
+        (
+            _builds_an_async_function,
+            f"returns {_DECODES} (got the coroutine function _runs_later): {_MEMBERS_SYNCHRONOUS}",
+        ),
+    ],
+    ids=["async", "no-return", "async-function"],
+)
+def test_a_decoder_that_builds_no_synchronous_function_is_refused_where_it_is_built(
+    build: Callable[[Codec], object], decoder: object, says: str
+) -> None:
+    """Refuse, naming the codec's ``decoder``, one that is async, forgot its ``return``, or returns an ``async def``.
+
+    Each was taken, and every body failed as the server's unreadable one (``'coroutine' object is not callable``) or
+    read as a coroutine; ``check_codec`` said the codec built a decoder for a class it cannot decode, or read back a
+    coroutine. A coroutine ``decoder()`` returned is closed unrun, so Python warns of nothing.
+    """
+    with pytest.raises(TypeError) as raised:
+        build(_breaking("_Broken", decoder=decoder))
+    assert str(raised.value) == f"_Broken.decoder(dict[str, int]) {says}"
+    gc.collect()
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    ("build", "built_for"),
+    [
+        (lambda codec: writer_for(codec, dict[str, int]), "dict[str, int]"),
+        (lambda codec: reader_for(codec, list[int], allow_empty_body=True), "list[object]"),
+        (check_codec, "dict[str, int]"),
+    ],
+    ids=["writer-for", "reader-for-an-empty-body", "check-codec"],
+)
+@pytest.mark.parametrize(
+    ("encoder", "says"),
+    [
+        (_builds_later, f"is async (it returned a coroutine): {_MEMBERS_SYNCHRONOUS}"),
+        (_builds_nothing, f"returns {_ENCODES} (got NoneType)"),
+        (
+            _builds_an_async_function,
+            f"returns {_ENCODES} (got the coroutine function _runs_later): {_MEMBERS_SYNCHRONOUS}",
+        ),
+    ],
+    ids=["async", "no-return", "async-function"],
+)
+def test_an_encoder_that_builds_no_synchronous_function_is_refused_where_it_is_built(
+    build: Callable[[Codec], object], built_for: str, encoder: object, says: str
+) -> None:
+    """Refuse, naming the codec's ``encoder``, one that is async, forgot its ``return``, or returns an ``async def``.
+
+    A reader that reads an empty body as an empty array builds one too, to encode it.
+    """
+    with pytest.raises(TypeError) as raised:
+        build(_breaking("_Broken", encoder=encoder))
+    assert str(raised.value) == f"_Broken.encoder({built_for}) {says}"
+    gc.collect()
+
+
+def _describes_nothing(self: object, error: Exception, /) -> None:
+    """Describe nothing, as a ``describe`` that forgot its ``return`` does."""
+    del self, error
+
+
+def _describes_with_a_failure(self: object, error: Exception, /) -> str:
+    """Look the error's type up in a table that does not hold it, as a ``describe`` of a few types does."""
+    del self
+    return {"DecodeError": "malformed"}[type(error).__name__]
+
+
+async def _describes_later(self: object, error: Exception, /) -> str:
+    """Describe *error* later, as an ``async def`` ``describe`` does: calling it makes a coroutine."""
+    del self
+    return type(error).__name__
+
+
+#: A body a codec of ``dict[str, int]`` refuses, holding what may be a credential, which no refusal may repeat.
+_MISTYPED: Final = b'{"a": "sk-planted"}'
+
+
+async def _read_through_a_client(codec: Codec) -> object:
+    """Read :data:`_MISTYPED` with *codec*, as a call does."""
+    fake = FakeTransport().reply("GET", "/rows", httpx2.Response(200, content=_MISTYPED))
+    async with Client(base_url="https://api.test", http=HttpOptions(transport=fake)) as client:
+        return await client.get("rows", expect=reader_for(codec, dict[str, int]))
+
+
+async def _decode_directly(codec: Codec) -> object:
+    """Read :data:`_MISTYPED` with *codec*, as ``decode_with`` does."""
+    return decode_with(codec, _MISTYPED, dict[str, int])
+
+
+async def _check(codec: Codec) -> object:
+    """Hold *codec* to the promises, as ``check_codec`` does."""
+    check_codec(codec)
+    return None
+
+
+#: Each ``describe`` that returns no message, with what its refusal says after the member's name.
+_NO_MESSAGE: Final = pytest.mark.parametrize(
+    ("describe", "says"),
+    [
+        (_describes_nothing, "returns a str, a message for one of its errors (got NoneType)"),
+        (
+            _describes_with_a_failure,
+            "raised KeyError describing ValidationError, one of its errors: it returns a message for each, a str",
+        ),
+        (_describes_later, f"is async (it returned a coroutine): {_MEMBERS_SYNCHRONOUS}"),
+    ],
+    ids=["no-return", "raises", "async"],
+)
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("read", [_read_through_a_client, _decode_directly, _check], ids=["call", "decode", "check"])
+@_NO_MESSAGE
+async def test_a_describe_that_returns_no_message_is_the_codecs_bug(
+    read: Callable[[Codec], Awaitable[object]], describe: object, says: str
+) -> None:
+    """Raise ``TypeError`` naming the codec's ``describe``, as it is, for one that returns no ``str`` or raises.
+
+    A call raised it as the server's unreadable body (``object of type 'NoneType' has no len()``), and
+    ``check_codec`` as an error the codec does not list. A coroutine it returned is closed unrun.
+    """
+    with pytest.raises(TypeError) as raised:
+        await read(_breaking("_Broken", describe=describe))
+    assert str(raised.value) == f"_Broken.describe() {says}"
+    assert is_reader_misuse(raised.value), "a call raises it as it is, never as the server's unreadable body"
+    gc.collect()
+
+
+def _decodes_quoting(self: object, type_: object, /) -> Callable[[bytes], object]:
+    """Build a decoder that refuses every body with an error that quotes it, as many libraries' errors do."""
+    del self, type_
+
+    def decode(content: bytes) -> object:
+        msg = f"not a dict[str, int]: {content!r}"
+        raise msgspec.ValidationError(msg)
+
+    return decode
+
+
+@pytest.mark.filterwarnings("error")
+@_NO_MESSAGE
+async def test_a_describe_that_returns_no_message_chains_nothing_that_quotes_the_body(
+    describe: object, says: str
+) -> None:
+    """Keep the codec's error, which quotes the body here, out of the traceback ``logger.exception`` would log.
+
+    What ``describe`` raised is chained, without that error as its context, so the traceback shows where it failed.
+    """
+    with pytest.raises(TypeError, match=re.escape(says)) as raised:
+        await _read_through_a_client(_breaking("_Broken", decoder=_decodes_quoting, describe=describe))
+    shown = "".join(traceback.format_exception(raised.value))
+    assert "sk-planted" not in shown
+    assert ("KeyError: 'ValidationError'" in shown) is (describe is _describes_with_a_failure)
+    gc.collect()
+
+
+def _encodes_text(self: object, type_: TypeForm[object], /) -> Callable[[object], str]:
+    """Encode a value as JSON text, a ``str``, where a codec writes bytes."""
+    del self
+    encode = msgspec_flavor.CODEC.encoder(type_)
+    return lambda value: encode(value).decode()
+
+
+def test_an_encoder_that_writes_text_is_named_not_the_option_it_feeds() -> None:
+    """Name the codec's ``encoder`` for one that writes a ``str``, where ``content=`` or ``empty=`` was blamed.
+
+    Neither is an option the caller wrote: the writer and the reader built them from what the encoder wrote.
+    """
+    codec = _breaking("_WritesText", encoder=_encodes_text)
+    write = writer_for(codec, dict[str, int])
+    with pytest.raises(TypeError) as raised:
+        write({"a": 1})
+    assert str(raised.value) == (
+        "_WritesText.encoder(dict[str, int]) returned a function that encodes to str, not bytes: a writer sends the "
+        "encoded body as bytes"
+    )
+    with pytest.raises(TypeError, match=r"^_WritesText\.encoder\(list\[object\]\) returned a function that encodes "):
+        reader_for(codec, list[int], allow_empty_body=True)
+
+
+def test_the_conformance_check_asks_a_codec_to_write_bytes() -> None:
+    """Fail a codec that writes text, which ``check_codec`` passed, since a decode reads text as its UTF-8 bytes.
+
+    It raises what a writer of the codec raises, as it does for every member that breaks the protocol.
+    """
+    with pytest.raises(TypeError) as raised:
+        check_codec(_breaking("_WritesText", encoder=_encodes_text))
+    assert str(raised.value) == (
+        "_WritesText.encoder(dict[str, int]) returned a function that encodes to str, not bytes: a writer sends the "
+        "encoded body as bytes"
+    )
+
+
+#: Content types no header can carry, each with the error and what its refusal says after the option.
+_UNSENDABLE_CONTENT_TYPES: Final = pytest.mark.parametrize(
+    ("content_type", "error", "says"),
+    [
+        ("application/json\r\nX-Injected: 1", ValueError, r"takes header values with no CR, LF or NUL \(got one under"),
+        ("application/json\n", ValueError, r"takes header values with no CR, LF or NUL \(got one under 'Content-Type'"),
+        ("application/json\0", ValueError, r"takes header values with no CR, LF or NUL"),
+        ("application/jsön", ValueError, r"takes header values in ASCII, as httpx2 writes them"),
+        ("", ValueError, r"takes a media type, such as 'application/json' \(got ''\)$"),
+        (" ", ValueError, r"takes a media type, such as 'application/json' \(got ' '\)$"),
+    ],
+    ids=["crlf", "lf", "nul", "not-ascii", "empty", "blank"],
+)
+
+
+@_UNSENDABLE_CONTENT_TYPES
+def test_an_encoded_body_refuses_a_content_type_no_header_can_carry(
+    content_type: str, error: type[Exception], says: str
+) -> None:
+    """Refuse a content type no request can send, or none at all, where the body is built.
+
+    A line break was sent as written and failed the call as one that could not be encoded, over HTTP/1.1; an empty
+    one sent ``Content-Type:`` with no value, where ``Expect(accept="")`` is refused.
+    """
+    with pytest.raises(error, match=rf"^content_type= {says}"):
+        EncodedBody(b"{}", content_type)
+
+
+@_UNSENDABLE_CONTENT_TYPES
+def test_a_writer_refuses_a_codecs_media_type_no_header_can_carry(
+    content_type: str, error: type[Exception], says: str
+) -> None:
+    """Refuse such a ``media_type`` where the writer is built, naming the codec's member, not ``content_type=``."""
+    with pytest.raises(error, match=rf"^_Unsendable\.media_type {says}"):
+        writer_for(_breaking("_Unsendable", media_type=content_type), dict[str, int])
+
+
+def test_a_writer_refuses_a_codecs_media_type_that_is_no_text() -> None:
+    """Refuse a ``media_type`` that is not a ``str``, naming the codec's member."""
+    message = r"^_Untyped\.media_type takes a media type, such as 'application/json' \(got NoneType\)$"
+    with pytest.raises(TypeError, match=message):
+        writer_for(_breaking("_Untyped", media_type=None), dict[str, int])
+
+
+# --- The two flavors fail alike ---
+
+
+#: Each flavor's builder that takes a type, with what it does with one and how its refusal spells the call to write.
+_TYPE_TAKERS: Final = pytest.mark.parametrize(
+    ("build", "verb", "call"),
+    [
+        (lambda flavor, type_: flavor.reader(type_), "decode", "reader({})"),
+        (lambda flavor, type_: flavor.writer(type_), "encode", "writer({})"),
+        (lambda flavor, type_: flavor.decode(b"{}", type_), "decode", "decode(..., {})"),
+    ],
+    ids=["reader", "writer", "decode"],
+)
+
+
+@pytest.mark.parametrize("flavor", [msgspec_flavor, pydantic_flavor], ids=["msgspec", "pydantic"])
+@_TYPE_TAKERS
+@pytest.mark.parametrize("name", ["_Row", "int", "list[int]"], ids=["model", "builtin", "expression"])
+def test_both_flavors_refuse_a_types_name_where_the_type_goes(
+    flavor: ModuleType, build: Callable[[ModuleType, object], object], verb: str, call: str, name: str
+) -> None:
+    """Refuse a string, a forward reference, with ``TypeError`` saying to write the type itself, in either flavor.
+
+    msgspec refused one in its own words (``Type ''_Row'' is not supported``); pydantic resolved one in its own module,
+    so a model of yours failed at the first body with ``PydanticUserError``, while ``'int'`` read. A ``decode`` is told
+    to write ``decode(..., int)``, not a reader.
+    """
+    with pytest.raises(TypeError) as raised:
+        build(flavor, name)
+    assert str(raised.value) == (
+        f"{flavor.__name__} cannot {verb} {name!r}, a string: write the type itself, {call.format(name)}, not its name"
+    )
+
+
+@pytest.mark.parametrize("flavor", [msgspec_flavor, pydantic_flavor], ids=["msgspec", "pydantic"])
+@_TYPE_TAKERS
+@pytest.mark.parametrize(
+    ("type_", "name"),
+    [
+        (list["_Row"], "_Row"),
+        (dict[str, "_Row"], "_Row"),
+        (Optional["_Row"], "_Row"),
+        (Annotated["_Row", "a row"], "_Row"),
+        (list["int"], "int"),
+    ],
+    ids=["list", "dict-value", "optional", "annotated", "builtin"],
+)
+def test_both_flavors_refuse_a_types_name_anywhere_in_the_expression(
+    flavor: ModuleType,
+    build: Callable[[ModuleType, object], object],
+    verb: str,
+    call: str,
+    type_: object,
+    name: str,
+) -> None:
+    """Refuse a type expression that names a type with a string, a forward reference, wherever it holds one.
+
+    pydantic took ``list["Order"]``, and every call raised ``PydanticUserError``, not a ``ClientError``, while msgspec
+    refused it in its own words.
+    """
+    del call
+    with pytest.raises(TypeError) as raised:
+        build(flavor, type_)
+    assert str(raised.value) == (
+        f"{flavor.__name__} cannot {verb} {type_text(type_)}, which names a type with the string {name!r}: write the "
+        f"type itself, {name}, not its name"
+    )
+
+
+@pytest.mark.parametrize("flavor", [msgspec_flavor, pydantic_flavor], ids=["msgspec", "pydantic"])
+def test_both_flavors_take_a_string_that_is_a_value_not_a_type(flavor: ModuleType) -> None:
+    """Take a ``Literal``'s strings and an ``Annotated``'s string metadata: values, which name no type."""
+    assert flavor.decode(b'"a"', Literal["a", "b"]) == "a"
+    assert flavor.decode(b"1", Annotated[int, "a count"]) == 1
+    assert flavor.writer(Literal["a", "b"])("a").content == b'"a"'
+
+
+class _Failing(BaseModel):
+    """A model whose own serializer fails: no class of the value is at fault."""
+
+    value: int
+
+    @field_serializer("value")
+    def _refuse(self, value: int) -> int:
+        del value
+        msg = "not today"
+        raise ValueError(msg)
+
+
+@pytest.mark.parametrize("drop_none", [False, True], ids=["as-written", "dropping-none"])
+def test_both_flavors_writers_refuse_a_value_of_a_class_their_library_cannot_encode_alike(*, drop_none: bool) -> None:
+    """Raise ``TypeError`` naming the writer and the class, in either flavor, with the library's own error chained.
+
+    msgspec raised its own ``TypeError`` (``Encoding objects of type _Model is unsupported``), and pydantic its
+    ``PydanticSerializationError``.
+    """
+    with pytest.raises(TypeError) as by_msgspec:
+        msgspec_flavor.writer(_Row, drop_none=drop_none)(cast("Any", _Model(value=1)))
+    assert str(by_msgspec.value) == (
+        "headgate.msgspec.writer(_Row) cannot encode _Model, a class msgspec does not know: declare it as a "
+        "msgspec.Struct, a dataclass or a TypedDict, and use headgate.pydantic.writer for a pydantic model"
+    )
+    assert isinstance(by_msgspec.value.__cause__, TypeError)
+    with pytest.raises(TypeError) as by_pydantic:
+        pydantic_flavor.writer(_Model, drop_none=drop_none)(cast("Any", _Row(value=1)))
+    assert str(by_pydantic.value) == (
+        "headgate.pydantic.writer(_Model) cannot encode _Row, a class pydantic has no serializer for: declare it as a "
+        "pydantic model or a dataclass, and use headgate.msgspec.writer for a msgspec.Struct"
+    )
+    assert isinstance(by_pydantic.value.__cause__, PydanticSerializationError)
+
+
+def test_a_writers_failure_that_names_no_class_is_raised_as_its_library_raised_it() -> None:
+    """Raise a failure no class of the value causes as the library raised it, as ``to_builtins`` does."""
+    with pytest.raises(TypeError, match=r"^Only dicts with str-like or number-like keys are supported$"):
+        msgspec_flavor.writer(object)({(1,): 2})
+    with pytest.raises(PydanticSerializationError, match="not today"):
+        pydantic_flavor.writer(_Failing)(_Failing(value=1))
+
+
+def test_both_flavors_to_builtins_refuse_a_class_they_cannot_convert_alike() -> None:
+    """Name the class msgspec cannot convert, as the pydantic flavor names one, with msgspec's error chained."""
+    with pytest.raises(TypeError) as refused:
+        msgspec_flavor.to_builtins({"rows": [_Model(value=1)]})
+    assert str(refused.value) == (
+        "headgate.msgspec cannot convert _Model to builtins, a class msgspec does not know: declare it as a "
+        "msgspec.Struct, a dataclass or a TypedDict, and use headgate.pydantic.to_builtins for a pydantic model"
+    )
+    assert isinstance(refused.value.__cause__, TypeError)
 
 
 # --- The conformance check refuses a codec that breaks a promise ---

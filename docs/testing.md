@@ -93,8 +93,15 @@ fake = (
   `ValueError` where it is written. A function can raise an httpx2 error to simulate a network failure; one that
   returns anything but a response (`None`, the body as a dict, a `Respond`) fails the call with `TypeError`, naming
   its route and what it returned.
+- The body of a `Respond`, a bare status or a copied response arrives as the network's does, still to be read: it is
+  read once (a second read raises `httpx2.StreamConsumed`) and before its response is closed (`httpx2.StreamClosed`
+  after), so a `stream()` or `events()` block over it holds its rate budget's `max_in_flight` slot until the block
+  ends, and a call that waits for the slot meanwhile waits in the test as it would in production.
+- The fake reports no progress of a send, as a transport that writes to no network: a failure a reply function raises
+  is judged by its type. A `ConnectError`, `ConnectTimeout` or `PoolTimeout` came before anything was written, so a
+  POST is sent again after one, as after `ConnectFail`; any other may have reached the server, so a POST is not.
 - `fake.calls` is every request sent, in order, body read; `fake.calls_to(method, path)` filters it, a path or an
-  absolute URL as a route takes it; `fake.closed` says whether the client closed it.
+  absolute URL as a route takes it; `fake.closed`, read-only, says whether the client closed it.
 - A request with no route raises `UnmatchedRequestError`, an `AssertionError` the client neither retries nor maps, naming
   the request and the routes there are.
 
@@ -124,13 +131,13 @@ with fake_network(FakeTransport().reply("GET", "/v1/ping", 200)) as net:
 
 ## TestClock and instant waits
 
-`TestClock(start=0.0, *, epoch=..., random=...)` is a monotonic clock that moves only when told: `clock.now`,
-`clock.advance(seconds)`, and an async `clock.sleep` that records the wait in `clock.sleeps` and advances the clock
-instead of waiting. `now` and `epoch` are read-only, so the clock moves only through `advance` and `sleep`, which
-refuse a step back, and `sleeps` is a new list each time it is read: clearing one leaves the record as it was, so note
-`len(clock.sleeps)` before the waits a test is about and read from there. Its wall clock reads `epoch` plus the
-reading, so a `Retry-After` date agrees with it, and `random` is the backoff's jitter draw: pass `random=lambda: 1.0`
-for a full backoff a test can predict.
+`TestClock(start=0.0, *, epoch=1_800_000_000.0, random=...)` is a monotonic clock that moves only when told:
+`clock.now`, `clock.advance(seconds)`, and an async `clock.sleep` that records the wait in `clock.sleeps` and advances
+the clock instead of waiting. `now` and `epoch` are read-only, so the clock moves only through `advance` and `sleep`,
+which refuse a step back, and `sleeps` is a new list each time it is read: clearing one leaves the record as it was, so
+note `len(clock.sleeps)` before the waits a test is about and read from there. Its wall clock reads `epoch`, in Unix
+seconds (by default 2027-01-15 08:00:00 UTC), plus the reading, so a `Retry-After` date agrees with it, and `random`
+is the backoff's jitter draw: pass `random=lambda: 1.0` for a full backoff a test can predict.
 
 Everything built inside `clock.install()` runs on it: a client's deadlines, events, retry
 backoff and retry budget, the token lifetimes of the `CachedTokenAuth` it is given, a `RateBudget` the block builds
@@ -143,8 +150,11 @@ block.
 `install()` is `headgate.timing.timing_override(clock.timing)`. The seam is public, so a test kit of your own can
 install a clock the same way: a `Timing(clock=..., sleep=..., wall_clock=..., random=...)`, whose four fields satisfy
 the `Clock`, `Sleep` and `RandomSource` protocols, set for a block with `timing_override`, and read back with
-`current_timing()`. Its `sleep` is an async function, or an object whose `__call__` is async; one that is not, such as
-`time.sleep`, which would block the event loop at the first backoff, raises `TypeError` where the `Timing` is built.
+`current_timing()`. Its `sleep` is an `async def`, or an object whose `__call__` is one. One that is not async raises
+`TypeError` where the `Timing` is built: `time.sleep`, which would block the event loop at the first backoff, and a
+plain `def` that returns `asyncio.sleep(seconds)`, though the `Sleep` protocol types it as one, since it takes any
+function that returns an awaitable. So does an async one behind `functools.cache`, which hands a second wait of the
+same seconds the coroutine the first one awaited.
 It is the one way in: no budget, registry, breaker or fake network takes a timing of its own, so
 build a shared one inside the block whose clock it should run on. A client given a shared `RateBudget`,
 `BreakerRegistry` or `RetryBudget` built on another timing raises `TypeError`, as it does for a `CachedTokenAuth` on
@@ -164,8 +174,10 @@ deadline's reading, in no time. The clock never moves to a deadline on its own, 
 the clock from one waiting on real I/O (a database, a local server), which the jump would cut short: a call that waits
 on anything but the clock is cut off by the event loop's timer, the deadline's seconds later in real time, or sooner,
 once the clock passes its deadline for another reason (another task's sleep, an `advance()`), as the clock's time is
-every call's. A fake that should hang sleeps on the clock; a client that waits on real I/O beside calls that sleep on
-the clock is built outside `install()`, or its calls are given no deadline.
+every call's. Its `ClientTimeoutError` reports the time on the clock, as the call's events and history do, not the
+real seconds the timer waited: `deadline exceeded after 0s` for a call cut off while the clock stood still. A fake that
+should hang sleeps on the clock; a client that waits on real I/O beside calls that sleep on the clock is built outside
+`install()`, or its calls are given no deadline.
 
 `instant_waits()` leaves the clock as it is (the real one, or a `TestClock`) and makes every wait return at once: a
 retry's backoff, so a mocked failure is retried exactly as production retries it without waiting it out, and a rate
@@ -177,6 +189,14 @@ the test clock instead. Because the clock does not move under `instant_waits()` 
 the last on a clock that stands still, so a long paced run eventually books a turn past a call's deadline, which then
 raises `ClientTimeoutError` (never sent): at 20 requests a second and a one-second deadline, the 41st call does. A test
 that makes that many paced calls runs inside `TestClock.install()`, whose clock moves as the calls wait.
+
+A hedge's timer (`Hedge(after=)`) is one of those waits. Under `instant_waits()` it ends at once, so a hedged call over
+a fake that waits on real time (a real `asyncio.sleep`, a local server) sends every hedge `max_extra` allows before its
+first send answers: three sends with `Hedge(after=0.5, max_extra=2)`, where production sends one. Under
+`TestClock.install()` such a fake is overtaken, as any task that waits on real time is, and the hedges go out too. A
+fake that sleeps on the test clock is hedged as production hedges a server that slow: `await clock.sleep(0.7)` makes
+two sends with `Hedge(after=0.5)`. A fake that answers without waiting is never hedged. A test of a hedged SDK that is
+not about hedging builds it under `policy_disabled()`, which sends no hedge.
 
 ## Breakers
 
@@ -262,16 +282,18 @@ class FakeGitHub:
 `FaultyTransport(schedule=[...])` waits out a `Slow` step on the sleep of the timing current when it is built (the test
 clock, inside `clock.install()`), answers each send with the next step of its schedule, reports
 send progress the way httpx2's own transport does (so the retry layer's "was anything written?" rule sees real facts),
-and records each send as a `FaultCall`: the step, method, URL, headers, whether it connected, `bytes_sent`, the
-response, whether that response was closed, and the error raised.
+and records each send as a `FaultCall`: the step, method, URL (an `httpx2.URL`, as a `fake.calls` request's is),
+headers, whether it connected, `bytes_sent`, the response, whether that response was closed, and the error raised. A
+`FaultCall` takes its fields by keyword.
 
 | Step | Does |
 | --- | --- |
 | `ConnectFail(timeout=False)` | raises `ConnectError` (`ConnectTimeout` with `timeout=True`); nothing sent |
 | `PoolFull()` | raises `PoolTimeout`; nothing sent |
-| `Respond(status_code=200, headers=..., json=..., content=..., retry_after=None)` | answers with `json`, encoded at each send and sent as `application/json` unless `headers` sets a `Content-Type`, or with `content` as given (both raises `ValueError`); `retry_after` adds `Retry-After` in plain digits (whole seconds as delta-seconds, a fraction as a decimal headgate also reads), and a negative or non-finite one, or one beside a `Retry-After` in `headers`, raises `ValueError` |
+| `Respond(status_code=200, *, headers=..., json=..., content=..., retry_after=None)` | answers with `json`, encoded at each send and sent as `application/json` unless `headers` sets a `Content-Type` (`json=None` is JSON's `null`), or with `content` as given (both raises `ValueError`); `retry_after` adds `Retry-After` in plain digits (whole seconds as delta-seconds, a fraction as a decimal headgate also reads), and a negative or non-finite one, or one beside a `Retry-After` in `headers`, raises `ValueError`. Every field but `status_code` is given by keyword, and `headers` is held as the lines it was given, each repeated line kept, and read as a new `httpx2.Headers` of them each time, so an edit to it, or to what was given, changes nothing the step answers |
 | `DropMidBody(after_bytes)` | writes that many request bytes, then loses the connection; `0` writes nothing, and any more counts the whole head as written, as httpx2's trace does |
-| `Slow(seconds, then=Respond())` | waits (honoring the read timeout), then takes `then` |
+| `DropMidResponse(respond=Respond())` | writes the request, answers with `respond`'s status, headers and body, then loses the connection: a read past that body raises `ReadError`, which the call's `FaultCall` records as its error |
+| `Slow(seconds, then=Respond())` | waits (honoring the read timeout), then takes `then`; `math.inf` never answers: past a read timeout it times out, and without one it waits until the call is cancelled, on a test clock and under `instant_waits()` too |
 | `RefusedStream()` | resets the HTTP/2 stream with `REFUSED_STREAM`, exactly as httpx2 raises it |
 
 <!-- docs-test: run -->
@@ -286,6 +308,37 @@ after the `DropMidBody` (bytes were written): the call raises `TransportError` a
 `faults.calls`, like `fake.calls`, is a tuple read afresh each time, of one `FaultCall` per send: its step, what it
 sent and what it got. A `FaultCall` is frozen, the send as it stood when `calls` was read, so read `calls` again to see
 a response closed since. A send past the end of the schedule raises `AssertionError`.
+
+`DropMidResponse` is a body that dies on its way: a stream is handed what arrived, then raises `TransportError`, and
+the next step of the schedule answers the request that resumes it:
+
+<!-- docs-test: run -->
+```python
+import pytest
+
+from headgate import Client, TransportError
+from headgate.testing import DropMidResponse, FaultyTransport, Respond, fake_network
+
+
+async def test_an_export_cut_off_keeps_what_arrived() -> None:
+    faults = FaultyTransport(schedule=[DropMidResponse(Respond(content=b"id,price\n1,"))])
+    with fake_network(faults):
+        client = Client(base_url="https://exports.example")
+    arrived = bytearray()
+    async with client, client.stream("prices.csv") as stream:
+        with pytest.raises(TransportError):
+            async for chunk in stream.aiter_bytes():
+                arrived += chunk
+    assert arrived == b"id,price\n1,"
+```
+
+Whether a call whose body drops is sent again depends on where its body is read, as on the network: a cache moves that
+read below the retry layer. A verb reads its body once the retry layer has handed it the response, so without a cache
+a GET whose body drops raises `TransportError` (`retryable`, but sent once). Under an `HttpCache` whose rules name the
+GET, the cache reads the body itself, below the retry layer, so the drop is a failed attempt like any network failure:
+the GET is sent again, and answered by the next step. A stream's body, and a GET's the rules do not name, go up as they
+arrive, so they fail as without a cache. A test of what a caller sees when a body drops builds its client as
+production does, with its cache or without.
 
 ## Recorded cassettes
 

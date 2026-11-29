@@ -47,7 +47,10 @@ raises `TypeError` naming the reader to write: `as_text` for `body_reader(str)`,
 a flavor's `reader(Order)` for `body_reader(Order)`, which would hold the bytes, and for `bool`, `tuple`, `set` and
 `frozenset`, which read the bytes as `True` or as their values; a class of your own that keeps such a builtin's
 constructor (`class Symbol(str)`) is told to convert the bytes first. A class built from the bytes, such as
-`io.BytesIO`, `int` or an enum of bytes, is taken.
+`io.BytesIO`, `int` or an enum of bytes, is taken. A `Reader` raises `TypeError` too, `body_reader(as_json)` say: it
+reads the whole response, not the bytes, so pass it as `expect=` itself. So does a `decode` the bytes alone cannot be
+passed to, or a `refuse=` the decoded value alone cannot, as its signature says, judged as `Reader` judges its
+function (below).
 
 `as_json` reads JSON into builtins with the standard library's `json.loads`, so a core-only install can read JSON
 without a codec. It is typed `object`, the honest type of `json.loads`: narrow it with `isinstance` or a `match`. It
@@ -81,9 +84,16 @@ A reader's `repr` names its function, or the `name=` it was given. `Reader` rais
 cannot be called, and for a class, where it is written rather than at the first response: `Reader(str)` would return
 the response's `repr`. Its message names the reader the class stands for: `as_text` for `str`, `as_bytes` for
 `bytes`, `as_json` for `dict` and `list`, and a function, `Reader(lambda r: Cls(r))`, for a class built from a
-response. A reader is a synchronous function of the response, called once its body has arrived and never awaited, so
-`Reader` and `body_reader` raise `TypeError` for an `async def` function, or an object whose `__call__` is one, which
-would hand the call a coroutine in place of its value: write it with `def`. `expect=`, `Expect` and `conditional` take
+response. It raises `TypeError` too for a function its signature says cannot be called with the response alone, such
+as `lambda: 1` or one that requires a second argument, which would fail every body as the server's: pass another
+argument with `functools.partial`. The function is judged as it is called: a decorator's wrapper by its own signature,
+so a `functools.wraps` wrapper that supplies the second argument itself is taken. A reader is a synchronous function
+of the response, called once its body has arrived and never awaited, so `Reader` and `body_reader` raise `TypeError`
+for an `async def` function, one that yields included, or an object whose `__call__` is one, which would hand the call
+a coroutine or an async generator in place of its value, and so does a reader's `refuse=`: write it with `def`. A
+`def` that returns a coroutine, what an `async def` it calls returns, raises `TypeError` saying the reader is async
+when the call reads a body, as the caller's bug rather than the body's, and the coroutine is closed unrun, before a
+`refuse=` sees it. `expect=`, `Expect` and `conditional` take
 only a `Reader` (or, for `expect=`, an `Expect`) and raise `TypeError` for anything else, such as a model class (`expect=Order`
 where `expect=reader(Order)` was meant) or a bare function, which are callable too. For `expect=None`, the message says
 to pass `expect=nothing`, the reader of a response whose body is ignored.
@@ -173,8 +183,9 @@ Refuse only codes every consumer of the endpoint would read as failure (credenti
 leave a code about the subject (an unknown instrument, a rejected order) in the value for the caller. A refusal raised
 inside a 200 bypasses the retry backoff and the breaker, because a 200 looks healthy to both, so retrying it is the
 caller's decision. A `refuse` that returns anything but a `RefusedError` or `None` raises `TypeError` naming `refuse=`,
-the caller's bug rather than a body of the wrong shape, and `RefusedError(kind=)` raises `TypeError` where it is built
-for a class that is not an `UpstreamStatusError`.
+the caller's bug rather than a body of the wrong shape; an `async def` one raises it where the reader is built, since
+nothing awaits it; and `RefusedError(kind=)` raises `TypeError` where it is built for a class that is not an
+`UpstreamStatusError`.
 
 ## A check of the response
 

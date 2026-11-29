@@ -19,6 +19,7 @@ from headgate import (
     Form,
     HttpOptions,
     Rate,
+    RateBudget,
     Reader,
     TransportError,
     UpstreamStatusError,
@@ -30,6 +31,8 @@ from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from headgate.testing import Reply
 
 _BASE = "https://api.example.test/v1"
 _RATE = Rate.per_second(1000)
@@ -98,6 +101,43 @@ async def test_a_reply_function_can_fail_the_network() -> None:
     fake = FakeTransport().reply("GET", "/v1/x", refuse)
     with pytest.raises(TransportError):
         await _client(fake, policy=CallPolicy(retry=None)).get("x", expect=nothing)
+
+
+@pytest.mark.parametrize("error", [httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout])
+async def test_a_reply_that_fails_to_connect_failed_before_the_body_was_written(
+    error: type[httpx2.TransportError],
+) -> None:
+    """Re-send a POST with a body after its reply function fails to connect, as after ``ConnectFail``: nothing was sent.
+
+    The fake read the body for its log before the function ran, through the layer that counts what is written, so
+    the failure read as one after the body was sent, and the POST was not retried.
+    """
+    answers = iter([error, None])
+
+    def flaky(request: httpx2.Request) -> httpx2.Response:
+        if (failure := next(answers)) is not None:
+            msg = "connection refused"
+            raise failure(msg, request=request)
+        return httpx2.Response(201, content=request.content)
+
+    fake = FakeTransport().reply("POST", "/v1/orders", flaky)
+
+    assert await _client(fake).post("orders", expect=as_bytes, body=Form({"qty": "1"})) == b"qty=1"
+    assert [call.content for call in fake.calls] == [b"qty=1", b"qty=1"]
+
+
+async def test_a_reply_that_fails_after_connecting_may_have_been_processed() -> None:
+    """Leave a POST unretried when its reply function fails as only a send that went out can: it may have been read."""
+
+    def reset(request: httpx2.Request) -> httpx2.Response:
+        msg = "connection reset"
+        raise httpx2.ReadError(msg, request=request)
+
+    fake = FakeTransport().reply("POST", "/v1/orders", reset)
+
+    with pytest.raises(TransportError):
+        await _client(fake).post("orders", expect=nothing, body=Form({"qty": "1"}))
+    assert len(fake.calls) == 1
 
 
 async def _answers_nothing(request: httpx2.Request) -> None:
@@ -190,12 +230,63 @@ def test_a_status_no_response_has_is_refused_where_it_is_written(status: int) ->
         Respond(status)
 
 
+@pytest.mark.parametrize(
+    ("reply", "body"), [(Respond(content=b"a,b\n"), b"a,b\n"), (200, b"")], ids=["respond", "status"]
+)
+async def test_a_respond_or_status_reply_streams_as_the_network_does(reply: Reply, body: bytes) -> None:
+    """Serve a ``Respond`` or a bare status as a body still to arrive: read once, and only before its block ends.
+
+    Both arrived already read, so a second read gave the body again, and so did a read after the block, where the
+    network raises ``StreamConsumed`` and ``StreamClosed``.
+    """
+    client = _client(FakeTransport().reply("GET", "/v1/export.csv", reply))
+
+    async with client.stream("export.csv") as stream:
+        first = b"".join([chunk async for chunk in stream.aiter_bytes()])
+        with pytest.raises(httpx2.StreamConsumed):
+            await anext(stream.aiter_bytes())
+    async with client.stream("export.csv") as unread:
+        pass
+    with pytest.raises(httpx2.StreamClosed):
+        await anext(unread.aiter_bytes())
+
+    assert first == body
+
+
+async def test_an_open_stream_over_a_respond_reply_holds_its_slot() -> None:
+    """Hold the ``max_in_flight`` slot of a stream over a ``Respond`` until the stream closes, as the network does.
+
+    The reply arrived already read, so the slot came back as the block was entered, and a call the open stream keeps
+    waiting on the network went through in the test.
+    """
+    budget = RateBudget(_RATE, max_in_flight=1)
+    feed = Respond(headers={"Content-Type": "text/event-stream"}, content=b"data: x\n\n")
+    fake = FakeTransport().reply("GET", "/v1/feed", feed)
+    client = Client(base_url=_BASE, policy=CallPolicy(rate=budget), http=HttpOptions(transport=fake))
+
+    async with client.events("feed"):
+        assert budget.in_flight == 1
+    assert budget.in_flight == 0
+
+
 async def test_closing_the_client_closes_the_transport() -> None:
     """Record that the client closed it."""
     fake = FakeTransport()
     async with _client(fake):
         assert fake.closed is False
     assert fake.closed is True
+
+
+def test_whether_the_transport_was_closed_is_read_only() -> None:
+    """Refuse an assignment to ``closed``, which only a client's ``aclose()`` sets, as ``calls`` refuses one.
+
+    ``fake.closed = "yes"`` was taken, so a test could read back what it wrote rather than what the client did.
+    """
+    fake = FakeTransport()
+
+    with pytest.raises(AttributeError):
+        cast("Any", fake).closed = "yes"
+    assert fake.closed is False
 
 
 async def test_each_send_is_logged_as_it_was_sent() -> None:

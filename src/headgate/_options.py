@@ -50,7 +50,7 @@ from headgate._core import (
     refuse_undeclarable,
     sealed,
 )
-from headgate._core._time import is_async
+from headgate._core._time import check_async, is_async
 from headgate._failures import DEFAULT_REQUEST_ID_HEADERS, shorten
 from headgate._responses import ResponseCheck
 from headgate._url import hide_userinfo
@@ -631,13 +631,16 @@ class SecurityOptions:
     * ``resolver``: how the SSRF guard resolves names (:data:`~headgate.security.Resolver`), the event loop's
       ``getaddrinfo`` by default; only with ``block_private_hosts=True``. It is an async function, or an object whose
       ``__call__`` is one, in a ``functools.partial`` or behind a plain decorator too, and ``TypeError`` refuses any
-      other here; an answer that is not IP addresses as text (``getaddrinfo``'s own entries) raises ``TypeError`` at
-      the lookup.
+      other here, one behind ``functools.cache`` included, which hands a second lookup the coroutine the first awaited;
+      an answer that is not IP addresses as text (``getaddrinfo``'s own entries) raises ``TypeError`` at the lookup. A
+      name it cannot resolve raises ``OSError`` (``socket.gaierror``), a network failure; anything else it raises fails
+      the call as it is.
     * ``check``: which addresses the SSRF guard refuses (:data:`~headgate.security.AddressCheck`), returning why it
       refuses one or ``None``; :func:`~headgate.security.forbidden_reason` by default, which a check of your own can
-      defer to for every address it does not decide itself. A check of your own only with ``block_private_hosts=True``.
-      Any other answer (a ``bool``) raises ``TypeError`` at the first address it judges, and what it raises fails the
-      call as it is.
+      defer to for every address it does not decide itself. A check of your own only with ``block_private_hosts=True``;
+      an async one raises ``TypeError`` here, since the guard calls it without awaiting. Any other answer (a ``bool``,
+      an empty or blank reason, a coroutine, which is closed unrun) raises ``TypeError`` at the first address it
+      judges, and what it raises fails the call as it is.
     """
 
     trusted_origins: Collection[str] = frozenset()
@@ -656,17 +659,24 @@ class SecurityOptions:
         check_kind("block_private_hosts", self.block_private_hosts, bool, "a bool")
         if self.resolver is not None:
             check_callable("resolver", self.resolver, "a resolver function, or None")
-            if not is_async(self.resolver, unwrap=True):
-                msg = (
-                    "resolver= takes an async function of a host and a port, such as async def resolve(host, port) "
-                    f"(got {callable_name(self.resolver)}, which is not async): the guard awaits the addresses it "
-                    "returns"
-                )
-                raise TypeError(msg)
+            check_async(
+                "resolver",
+                self.resolver,
+                "an async function of a host and a port, such as async def resolve(host, port)",
+                harm="the guard awaits the addresses it returns",
+            )
         if self.check is None:
             msg = "check= takes an address check, not None: leave it out for forbidden_reason, the default"
             raise TypeError(msg)
-        check_callable("check", self.check, "an address check, such as headgate.security.forbidden_reason")
+        check_wanted = "an address check, such as headgate.security.forbidden_reason"
+        check_callable("check", self.check, check_wanted)
+        # Not unwrapped: a plain wrapper of an async check may run it another way; its coroutine fails at the lookup.
+        if is_async(self.check, unwrap=False):
+            msg = (
+                f"check= takes {check_wanted} (got {callable_name(self.check)}, which is async): the guard calls it "
+                "without awaiting, so write def check(address)"
+            )
+            raise TypeError(msg)
         given = {"resolver": self.resolver is not None, "check": self.check is not forbidden_reason}
         for option, set_ in given.items():
             if set_ and not self.block_private_hosts:
@@ -685,6 +695,13 @@ class HttpOptions:
       its own TLS, pool and proxy: ``ssl_context``, ``limits`` and ``proxy`` configure only the default transport, an
       HTTP/2 ``httpx2.AsyncHTTPTransport``. The client closes the transport when it closes; a curl transport that
       several clients share is closed with the last of them, and ``Client()`` raises ``ValueError`` on a closed one.
+      Its ``handle_async_request`` returns what the client awaits: an ``async def``'s coroutine, or the one a plain
+      ``def`` hands back from another transport (``super()``'s, say). It answers with a response whose stream is an
+      ``httpx2.AsyncByteStream`` (one built with ``content=`` or ``json=`` is); a call that returns a response itself,
+      or one over a sync stream, raises ``TypeError`` naming the transport. It raises httpx2's exceptions
+      (``httpx2.ConnectError``, ``httpx2.ReadTimeout``) or an ``OSError`` for a network failure, which the retry policy
+      judges and the client raises as ``TransportError``: anything else, another library's error, fails the call as it
+      is.
     * ``headers``: sent on every request to ``base_url``'s origin and the ``trusted_origins``; any other origin gets
       only ``User-Agent``, ``Content-Type``, the ``Accept`` headers and the ones that frame the request among them. A
       call's ``headers=`` wins a clash.
@@ -797,7 +814,11 @@ class HttpOptions:
             raise ValueError(msg)
 
     def _check_transport(self) -> None:
-        """Refuse an upstream-httpx transport, and default-transport settings next to a custom transport."""
+        """Refuse an upstream-httpx transport, and default-transport settings next to a custom transport.
+
+        Its send is not judged here: a plain ``def`` may return the coroutine of another transport's, which only its
+        call shows (see ``SendTrackingTransport``).
+        """
         if self.transport is None:
             if self.proxy is not None:
                 _check_proxy(self.proxy)

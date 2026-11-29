@@ -27,14 +27,16 @@ async for item in client.paginate("items", pager=ITEM_PAGES, params={"limit": 10
 
 Nothing is fetched until iteration starts, no page is kept once the iteration moves past it, stopping early fetches
 nothing more, and iterating again starts again from the first page. A page that leads back to a request already made
-(a cursor or next URL that repeats) raises `ClientError` instead of looping forever. A request is remembered by its URL,
+(a cursor or next URL that repeats) raises `ClientError` instead of looping forever, naming the request as it would be
+sent, its params merged into the URL's own query, the cursor among them. A request is remembered by its URL,
 as written and as sent, its params and, for a POST, the bytes its body is sent as, so two bodies are one page exactly
 when they are sent alike. A pager that computes each next request by counting (`Offset`, `PageNumber`, `BodyOffset`)
 sends requests that never repeat, so a server that ignores its paging parameter would answer the same page forever: a
 page with items whose body repeats an earlier page's raises `ClientError` too. A pager that reads its next request
 from the page or the response (a cursor, a link) needs no such check, since an identical body gives it an identical
 next request, and its pages may hold identical data. A pager of your own that counts says so with one line,
-`counts_pages: ClassVar[bool] = True`, and gets the same check. A walk remembers a fixed-size digest of each, for its last 4096 pages.
+`counts_pages: ClassVar[bool] = True`, and gets the same check; a `counts_pages` that is no `bool`, such as `1`, raises
+`TypeError` from `paginate`. A walk remembers a fixed-size digest of each, for its last 4096 pages.
 
 `Paginated` is the class of the walk itself, so a traceback names it: `await client.paginate(...)` raises
 `TypeError: 'Paginated' object can't be awaited`, and a plain `for` that it is not iterable. Iterate with `async for`,
@@ -107,11 +109,12 @@ advances while returning nothing makes no progress, and following it spends the 
 endpoint that sends empty pages mid-walk, pass `stop_on_empty=False`.
 
 Each hook is checked twice: that it can be called, when the pager is built (a class as `write=` is refused there too,
-as `Reader` refuses one), and what it returns, where the walk takes it. An `items` that returns no sequence (a
+as `Reader` refuses one, and so is `None` for any hook but `total=` and `write=`, which take it), and what it returns,
+where the walk takes it. An `items` that returns no sequence (a
 generator included: the strategy counts the items and tests for none; a set or a dict's view is taken), or returns
 text or a mapping, whose characters or keys the walk would yield as items, a pager's own `page_items` that returns no
-iterable, or a mapping, a `total` that returns neither an `int` nor `None`, a `next` that returns neither a `str` (or,
-for `NextUrl`, an `httpx2.URL`) nor `None`, an `offset` that returns no `int`, and a `write` that returns no
+iterable, text or a mapping, a `total` that returns neither an `int` nor `None`, a `next` that returns neither a `str`
+(or, for `NextUrl`, an `httpx2.URL`) nor `None`, an `offset` that returns no `int`, and a `write` that returns no
 `EncodedBody` raise `TypeError` naming the hook, as a reader's `refuse=` does, rather than fail inside the walk or
 send what the hook returned. A `next` that reads a numeric cursor returns its text, `str(cursor)`. Every hook is a
 synchronous function, which the walk calls without awaiting: one that returns a coroutine, an `async def`, raises
@@ -119,10 +122,11 @@ synchronous function, which the walk calls without awaiting: one that returns a 
 included, and the coroutine is closed unrun, so Python does not warn that it was never awaited.
 
 With `size_param=`, `Offset` sends the page size too, under whatever name the endpoint uses (`limit`, `per_page`,
-SODA's `$limit`): your own size there, an int of at least 1 or a string of digits, when your `params=` give one, and
-`page_size` otherwise. A page shorter than that size is the last. Without `size_param=`, the page size is yours to
-send in `params=`, and the walk steps by `page_size`. The walk starts at the offset your own `params=` give, else at
-`start` (`1` for a 1-based API). Where a page reports how many items the whole walk holds, `total=` reads it, and the walk ends once it has
+SODA's `$limit`): your own size there, an int of at least 1 or a string of digits, when your `params=` or else the
+URL's own query give one, and `page_size` otherwise. A page shorter than that size is the last. Without `size_param=`,
+the page size is yours to send, and the walk steps by `page_size`. The walk starts at the offset your own `params=`
+give, else the URL's own query (`"rows?offset=200"` starts at 200, as `params={"offset": 200}` does), else at `start`
+(`1` for a 1-based API). Where a page reports how many items the whole walk holds, `total=` reads it, and the walk ends once it has
 passed that many items, or at an empty page: it does not ask for the empty page past a last page that happened to be
 full, and a server that caps its pages below `page_size` is still walked to the end. A `total` that returns `None` (a count the server gives only as "at least", say) leaves the walk to end at a short page:
 
@@ -139,8 +143,10 @@ def exact_total(page: SearchPage) -> int | None:
 HIT_PAGES = Offset(reader(SearchPage), items=hits_of, page_size=100, param="from", total=exact_total)
 ```
 
-`PageNumber` asks for page 1, 2, 3 and so on, starting at the page the caller's `params=` name (an int, or a string of
-digits) or at `start` when they name none. `more` reads from a page whether another follows: a page count, a
+`PageNumber` asks for page 1, 2, 3 and so on, starting at the page the caller's `params=` name, else the URL's own
+query (`"filings?page=3"`), as an int or a string of digits, or at `start` when neither names one; a value there that
+is no page number, an empty `"filings?page="` included, raises `ValueError` from `paginate`, which names the URL's
+own query when the value came from it. `more` reads from a page whether another follows: a page count, a
 `has_more` flag, or a `next` link read only as a yes or no:
 
 <!-- docs-test: run -->
@@ -160,7 +166,10 @@ Asking for the next number on your own request, rather than following the link, 
 whole query, where a link the server built may drop a filter, or name another host. A next URL from the wire
 (`LinkHeader`, `NextUrl`, or your own pager's) is resolved against the URL that answered, refused when it would take an
 `https` walk to plain `http`, and sent as an absolute URL, under the usual rules: credentials go only to [trusted
-origins](security.md), and the SSRF guard vets it when it is on.
+origins](security.md), and the SSRF guard vets it when it is on. One that resolves to no `http` or `https` URL with a
+host (`file:///etc/passwd`, `mailto:ops@example.com`, `ftp://files.example/x`) is the server's bad data: it raises
+`ClientError`, `invalid next-page URL after page 1: ...`, naming the page whose response named it, and nothing is sent
+to it.
 
 Each strategy is a frozen value holding its reader: build it once, next to the client, as with readers.
 
@@ -195,8 +204,8 @@ async for item in client.paginate("search", payload=query, pager=SEARCH_PAGES):
     ...
 ```
 
-A body of builtins needs no writer: leave out `write=` and have `put` return a new dict, and each page's body is sent as
-JSON. `payload=None` is no body, so a method with an optional body makes one call: under a `Cursor` or `Offset` the walk
+A body of builtins needs no writer: leave out `write=` and have `put` set the cursor in the dict it is handed and
+return it, and each page's body is sent as JSON. `payload=None` is no body, so a method with an optional body makes one call: under a `Cursor` or `Offset` the walk
 is then GETs, and the writer goes unused. A body of another type than the pager's, and a body on a GET-only pager
 (`LinkHeader`, `NextUrl`), are type errors. A body pager given no body raises `ValueError` from the `paginate` call
 itself, before anything is fetched, and so does `body=`, which a walk does not take (its body is `payload=`), with a
@@ -226,11 +235,34 @@ def at_offset(query: Query, offset: int) -> Query:
 ROW_PAGES = BodyOffset(reader(list[Row]), items=rows_of, page_size=5000, offset=offset_of, put=at_offset, write=QUERY)
 ```
 
-`put` returns a new body and leaves the one it was given alone, so the caller's body is never changed under it.
+`put` is handed a deep copy of the body it builds on, the caller's for the second page and the page before's after
+that, so it may change that copy in place, at its top or in a dict it nests, and return it
+(`body["cursor"] = cursor; return body`), or return another body. The caller's body is never changed under it, so
+each iteration of the walk starts from it as written. A body `copy.deepcopy` cannot copy, such as one holding a lock,
+fails the walk at its second page with the `TypeError` it raises.
 `Cursor` and `Offset` page a POST as well, by query parameter, sending the same body with each page: give them the
 body's writer, as in `Cursor(reader(Page), ..., write=QUERY)`, and pass `payload=`, or leave the writer out
-for builtins sent as JSON. `LinkHeader` and `NextUrl` refuse a body, since the URL a response names is fetched with a GET;
-`BodyCursor` and `BodyOffset` refuse a walk with no body, since there is nothing for them to rewrite.
+for builtins sent as JSON. Without a writer, nothing tells the type checker the body's type, so a walk of POSTs of
+builtins names it in the pager's type, `Cursor[Item, Page, dict[str, object]]`, and passes a body of that type:
+
+<!-- docs-test: check -->
+```python
+from headgate.msgspec import reader
+from headgate.pagination import Cursor
+
+OPEN_ITEMS = Cursor[Item, Page, dict[str, object]](
+    reader(Page), items=lambda page: page.data, next=lambda page: page.next_cursor, param="after"
+)
+
+search: dict[str, object] = {"kind": "open"}
+async for item in client.paginate("search", payload=search, pager=OPEN_ITEMS):
+    ...
+```
+
+`Cursor(reader(Page), ...)` alone is a `Cursor[Item, Page, None]`, a pager of GETs, which the type checker refuses
+beside a `payload=`, though the walk runs. `LinkHeader` and `NextUrl` refuse a body, since the URL a response names is
+fetched with a GET; `BodyCursor` and `BodyOffset` refuse a walk with no body, since there is nothing for them to
+rewrite.
 
 Each page is then a `post` in every respect: the same stack, the pager's reader (with its declared answers), breaker and
 page budget. That includes the [retry rule](retries.md) for a method that is not idempotent: a POST page that fails
@@ -334,8 +366,9 @@ and `payload=`, `first` prepares it once (so its refusals raise from `paginate`,
 and the pager returns each next. `PageRequest(url, params)` is the GET for one page, and `PageRequest(url, params,
 payload=)` the POST, each sent as a verb sends its URL and `params=`: the URL's own query kept, with the params merged
 into it. A pager that returns a next URL it read from the wire wraps it in `httpx2.URL`, absolute or relative, and
-returns it as it is: the walk resolves it against the URL that answered the page and refuses a step from `https` to
-`http`, for every pager. A literal or a t-string is as valid as in a verb. How a body is sent is the walk's, not the
+returns it as it is: the walk resolves it against the URL that answered the page, refuses a step from `https` to
+`http`, and raises `ClientError` for one that is no `http` or `https` URL with a host, for every pager. A literal or a
+t-string is as valid as in a verb. How a body is sent is the walk's, not the
 request's: a writing pager's `write` encodes every page's body, whatever request the pager returns. Every page with a
 body is held to the same rules as the first, so a pager that turns a walk of GETs into POSTs halfway raises
 `ValueError` from the iteration if its body cannot be sent. `with_param(name, value)` returns a request with one query
@@ -380,5 +413,5 @@ class NextFilings:
 What a pager's own hooks return is checked where the walk takes it, as a strategy's are, each a `TypeError` naming the
 class and the method: a `first` that returns no `PageRequest` (a forgotten `return`) raises from `paginate`, and a
 `next_page` that returns neither a `PageRequest` nor `None`, such as a bare `httpx2.URL`, raises from the iteration, as
-a `page_items` that returns no iterable, or a mapping, does. An `async def` hook raises saying it is async, as a
-strategy's does.
+a `page_items` that returns no iterable, text (a `str` or `bytes`, whose characters the walk would yield) or a mapping,
+does. An `async def` hook raises saying it is async, as a strategy's does.

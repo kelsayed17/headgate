@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
     from hishel import AsyncSqliteStorage
 
+    from headgate import CallUrl
     from headgate.pagination import Pager
 
 _BASE = "https://api.test"
@@ -262,6 +263,29 @@ async def test_page_numbers_start_at_the_callers_own_page(own: object) -> None:
     paginated = api.client().paginate("items", pager=pages, params={"page": own})
     assert [item.id async for item in paginated] == [2, 3]
     assert [url.params["page"] for url in api.sent] == ["2", "3"]
+
+
+@pytest.mark.parametrize("url", ["items?page=2&q=x", t"items?page={2}&q={'x'}"], ids=["str", "t-string"])
+async def test_page_numbers_start_at_the_urls_own_page(url: CallUrl) -> None:
+    """Start at the page the URL's own query names when ``params=`` name none, sending it once, as a verb would."""
+    api = _Api(_numbered(3))
+    pages = PageNumber(reader(Page), items=items_of, more=has_next)
+    paginated = api.client().paginate(url, pager=pages)
+
+    assert [item.id async for item in paginated] == [2, 3]
+    assert [str(url) for url in api.sent] == [f"{_BASE}/items?q=x&page={n}" for n in (2, 3)]
+
+
+@pytest.mark.parametrize(("url", "own"), [("items?page=two", "two"), ("items?page=", "")], ids=["word", "empty"])
+def test_a_page_number_in_the_urls_own_query_that_is_not_one_is_refused_naming_it(url: CallUrl, own: str) -> None:
+    """Refuse a page the URL's own query names that is no page number, where the walk is built, saying where it is."""
+    client = _Api(_numbered(3)).client()
+    message = (
+        rf"^page must be a page number, an int >= 0 or a string of its digits \(got '{own}' in the URL's own "
+        r"query\)$"
+    )
+    with pytest.raises(ValueError, match=message):
+        client.paginate(url, pager=PageNumber(reader(Page), items=items_of, more=has_next))
 
 
 async def test_page_numbers_take_their_parameter_and_start() -> None:
@@ -532,6 +556,25 @@ async def test_a_repeating_cursor_on_a_template_url_raises() -> None:
     assert str(raised.value) == "[api.test] pagination loop: the page after page 2 repeats an earlier page's request"
 
 
+async def test_a_repeating_cursor_is_named_with_the_query_it_repeats() -> None:
+    """Name the request that repeats as a verb sends it, its params merged into the URL's own query: the cursor too."""
+    served = itertools.count()
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        return _page(request, [next(served)], cursor="same")  # pages that differ, so only the request repeats
+
+    pages = Cursor(reader(Page), items=items_of, next=cursor_of, param="after")
+    paginated = _Api(answer).client().paginate("v1/items?kind=a&after=old", pager=pages, params={"limit": 2})
+    with pytest.raises(ClientError, match="pagination loop") as raised:
+        _ = [page async for page in paginated.pages()]
+
+    assert raised.value.url == "v1/items?kind=a&limit=2&after=same"
+    assert str(raised.value) == (
+        "[api.test] pagination loop: the page after page 2 repeats an earlier page's request "
+        "(v1/items?kind=a&limit=2&after=same)"
+    )
+
+
 #: One request body of each kind no pager can rewrite.
 _BODIES: list[dict[str, Any]] = [{"data": {}}, {"content": b"x"}, {"files": {"f": b"x"}}]
 
@@ -710,10 +753,10 @@ async def test_a_walk_past_its_page_limit_raises_with_what_it_fetched() -> None:
     assert len(api.sent) == _BUDGET, "the page past the limit was never fetched"
     assert raised.value.pages == _BUDGET
     assert isinstance(raised.value, ClientError)
-    assert (raised.value.method, raised.value.url) == ("GET", "items")
+    assert (raised.value.method, raised.value.url) == ("GET", f"items?at={_BUDGET}"), "the page it did not fetch"
     assert str(raised.value) == (
-        f"[api.test] pagination reached its limit of {_BUDGET} pages with more to come (items); the result is"
-        " incomplete. Raise max_pages=, or set on_limit='stop' to end the walk there"
+        f"[api.test] pagination reached its limit of {_BUDGET} pages with more to come (items?at={_BUDGET}); the"
+        " result is incomplete. Raise max_pages=, or set on_limit='stop' to end the walk there"
     )
 
 
@@ -968,6 +1011,26 @@ async def test_a_counting_pager_of_its_own_gets_the_loop_guard() -> None:
     assert len(api.sent) == len(("first", "repeated"))
 
 
+@dataclass(frozen=True)
+class _CountsWithOne(_OwnOffset):
+    """The counting walk, saying it counts with ``1`` where a ``bool`` goes, which a check of ``is True`` misses."""
+
+    counts_pages: ClassVar[bool] = cast("Any", 1)
+
+
+def test_a_pager_whose_counts_pages_is_no_bool_is_refused_where_it_is_given() -> None:
+    """Refuse a ``counts_pages`` that is no ``bool`` from ``paginate``, naming it, rather than walk unguarded."""
+    api = _Api(lambda request: _page(request, [0, 1]))
+    message = (
+        r"^_CountsWithOne\.counts_pages takes a bool, such as counts_pages: ClassVar\[bool\] = True for a pager that "
+        r"counts its pages \(got int\)$"
+    )
+
+    with pytest.raises(TypeError, match=message):
+        api.client().paginate("items", pager=_CountsWithOne(reader(Page)), max_pages=_BACKSTOP)
+    assert not api.sent
+
+
 async def test_a_pager_that_does_not_say_it_counts_is_not_body_checked() -> None:
     """Walk to the page budget a pager that does not declare ``counts_pages``, as the server answers it."""
     api = _Api(lambda request: _page(request, [0, 1]))
@@ -1113,6 +1176,26 @@ async def test_an_offset_walk_sends_its_page_size_when_the_caller_sends_none() -
 
     assert [item.id async for item in paginated] == [0, 1, 2]
     assert [(url.params["$offset"], url.params["$limit"]) for url in api.sent] == [("0", "2"), ("2", "2")]
+
+
+async def test_an_offset_walk_starts_at_the_urls_own_offset_and_steps_by_its_page_size() -> None:
+    """Start at the offset the URL's own query names, and step by its page size, when ``params=`` name neither."""
+    api = _Api(_soda(total=8))
+    paginated = api.client().paginate("rows?$offset=3&$limit=2&q=x", pager=_SODA_PAGES)
+
+    assert [item.id async for item in paginated] == [3, 4, 5, 6, 7]
+    assert [(url.params["$offset"], url.params["$limit"]) for url in api.sent] == [("3", "2"), ("5", "2"), ("7", "2")]
+    assert [url.params.get_list("$offset") for url in api.sent] == [["3"], ["5"], ["7"]], "the URL's own is dropped"
+
+
+async def test_a_walk_from_a_url_that_does_not_parse_raises_where_it_is_sent_as_a_verb_does() -> None:
+    """Build a walk from a URL httpx2 cannot parse, and raise the client's ``ClientError`` for it when it is sent."""
+    api = _Api(_soda(total=1))
+    paginated = api.client().paginate("http://[::1?$offset=1", pager=_SODA_PAGES)
+
+    with pytest.raises(ClientError, match=r"^\[api\.test\] invalid URL http://\[::1\?\$offset=1: "):
+        await paginated.collect()
+    assert api.sent == []
 
 
 @pytest.mark.parametrize("size", ["x", "0", 0, -1, True])
@@ -1612,8 +1695,22 @@ def test_a_pagers_own_first_returning_no_request_is_refused_where_the_walk_is_bu
                 r"would be walked as items \(got dict\): return the list inside it, or its \.values\(\)$"
             ),
         ),
+        (
+            {"page_items": _returning("abc")},
+            (
+                r"^_OwnHooks\.page_items\(\) returns the items on a page, an iterable, not text, whose characters "
+                r"would be walked as items \(got str\)$"
+            ),
+        ),
+        (
+            {"page_items": _returning(b"ab")},
+            (
+                r"^_OwnHooks\.page_items\(\) returns the items on a page, an iterable, not text, whose characters "
+                r"would be walked as items \(got bytes\)$"
+            ),
+        ),
     ],
-    ids=["next-page-url", "page-items-mapping"],
+    ids=["next-page-url", "page-items-mapping", "page-items-str", "page-items-bytes"],
 )
 async def test_a_pagers_own_hook_returning_the_wrong_kind_is_refused_naming_it(
     hooks: dict[str, Callable[..., Any]], message: str
@@ -1628,7 +1725,7 @@ async def test_a_pagers_own_hook_returning_the_wrong_kind_is_refused_naming_it(
 
 
 async def test_a_pagers_own_page_items_may_return_a_tuple() -> None:
-    """Walk the items a pager's own ``page_items`` returns as a tuple: any iterable but a mapping is taken."""
+    """Walk the items a pager's own ``page_items`` returns as a tuple: any iterable but text or a mapping is taken."""
     pager = _OwnHooks(page_items=lambda page: tuple(page.data))
 
     assert [item.id async for item in _Api(_one_page).client().paginate("items", pager=cast("Any", pager))] == [1, 2]

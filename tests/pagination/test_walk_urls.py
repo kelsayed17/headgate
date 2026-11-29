@@ -5,22 +5,26 @@
 
 A custom pager returns ``PageRequest(httpx2.URL(target))`` for a URL it read off the wire, as the docs say. The walk
 resolves it against the URL that answered (after any redirect), so a relative one does not resolve against
-``base_url``, and refuses a next page that would take an ``https`` walk down to plain ``http``, before it is sent. A
-next URL keeps its own query, with the request's params merged into it.
+``base_url``, and refuses a next page that would take an ``https`` walk down to plain ``http``, or that is no ``http``
+or ``https`` URL with a host, before it is sent. A next URL keeps its own query, with the request's params merged into
+it.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx2
 import pytest
 
-from headgate import BearerAuth, Client, HttpOptions, Reader
+from headgate import BearerAuth, Client, ClientError, HttpOptions, Reader
 from headgate.errors import ForbiddenDestinationError
-from headgate.pagination import PageRequest
+from headgate.pagination import LinkHeader, NextUrl, PageRequest
 from headgate.testing import FakeTransport
+
+if TYPE_CHECKING:
+    from headgate.pagination import Pager
 
 type _Page = dict[str, list[int]]
 
@@ -82,6 +86,17 @@ class _FilteredNext:
         return None if following is None else PageRequest(httpx2.URL(following), filters)
 
 
+def _items(page: _Page) -> list[int]:
+    """Return the items on *page*."""
+    return page["items"]
+
+
+def _next(page: _Page) -> str | None:
+    """Return the next URL *page*'s body names, or ``None``."""
+    following: object = page.get("next")
+    return following if isinstance(following, str) else None
+
+
 def _client(answers: dict[str, httpx2.Response], sent: list[httpx2.Request]) -> Client:
     """Return a client on ``https://api.example`` answering each path from *answers*, recording what it sends."""
 
@@ -139,6 +154,79 @@ async def test_a_str_next_url_cannot_downgrade_the_walk() -> None:
             await client.paginate("things", pager=_BodyStr()).collect()
 
     assert [str(request.url) for request in sent] == ["https://api.example/v1/things"]
+
+
+#: Next URLs a walk cannot fetch, and how the refusal names each: a scheme with no host, or one not http or https.
+_UNFETCHABLE: Final = [
+    ("file:///etc/passwd", "'file:/etc/passwd' has the scheme 'file' and no host"),
+    ("mailto:ops@example.com", "'mailto:ops@example.com' has the scheme 'mailto' and no host"),
+    ("data:text/plain,hi", "'data:text/plain,hi' has the scheme 'data' and no host"),
+    ("javascript:alert(1)", "'javascript:alert(1)' has the scheme 'javascript' and no host"),
+    ("urn:isbn:1", "'urn:isbn:1' has the scheme 'urn' and no host"),
+    ("ftp://files.example/x", "'ftp://files.example/x' has the scheme 'ftp'"),
+]
+
+
+@pytest.mark.parametrize(
+    "pager",
+    [_HeaderUrl(), NextUrl(_INTS, items=_items, next=_next), LinkHeader(_INTS, items=_items)],
+    ids=["own", "next-url", "link-header"],
+)
+@pytest.mark.parametrize(("target", "named"), _UNFETCHABLE, ids=["file", "mailto", "data", "javascript", "urn", "ftp"])
+async def test_a_next_url_the_walk_cannot_fetch_is_the_servers_bad_data(
+    pager: Pager[int, _Page], target: str, named: str
+) -> None:
+    """Raise ``ClientError`` for a next URL from the wire that is no http or https URL with a host, sending nothing.
+
+    The URL is the server's bad data, not the caller's mistake, so it is named with the page whose response named it.
+    """
+    sent: list[httpx2.Request] = []
+    answers = {
+        "/v1/things": httpx2.Response(
+            200,
+            json={"items": [1], "next": target},
+            headers={"X-Next-Url": target, "Link": f'<{target}>; rel="next"'},
+        )
+    }
+    async with _client(answers, sent) as client:
+        with pytest.raises(ClientError) as raised:
+            await client.paginate("things", pager=pager).collect()
+
+    assert type(raised.value) is ClientError
+    assert str(raised.value) == (
+        f"[api.example] invalid next-page URL after page 1: {named}, where a walk fetches only http and https URLs "
+        "with a host"
+    )
+    assert (raised.value.method, raised.value.url) == ("GET", "things")
+    assert len(sent) == 1
+
+
+async def test_an_https_next_url_with_no_host_is_refused_on_an_http_walk() -> None:
+    """Refuse ``https:x``, to which httpx2 joins an ``http`` page's URL lending no host, though its scheme is https."""
+    page = httpx2.Response(200, json={"items": [1]}, headers={"X-Next-Url": "https:x"})
+    fake = FakeTransport().reply("GET", "/v1/things", page)
+    async with Client(base_url="http://api.example/v1", http=HttpOptions(transport=fake)) as client:
+        with pytest.raises(ClientError) as raised:
+            await client.paginate("things", pager=_HeaderUrl()).collect()
+
+    assert str(raised.value) == (
+        "[api.example] invalid next-page URL after page 1: 'https:x' has the scheme 'https' and no host, where a walk "
+        "fetches only http and https URLs with a host"
+    )
+    assert len(fake.calls) == 1
+
+
+async def test_a_str_next_url_that_does_not_parse_names_the_page_that_named_it() -> None:
+    """Raise ``ClientError`` for a ``str`` next URL httpx2 cannot parse, naming the request of the page naming it."""
+    sent: list[httpx2.Request] = []
+    answers = {"/v1/things": httpx2.Response(200, json={"items": [1], "next": "http://[::1"})}
+    async with _client(answers, sent) as client:
+        with pytest.raises(ClientError, match=r"^\[api\.example\] invalid next-page URL after page 1: ") as raised:
+            await client.paginate("things", pager=_BodyStr(), params={"q": "x"}).collect()
+
+    assert type(raised.value) is ClientError
+    assert (raised.value.method, raised.value.url) == ("GET", "things?q=x")
+    assert len(sent) == 1
 
 
 async def test_a_relative_str_next_url_still_joins_base_url() -> None:

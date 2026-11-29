@@ -75,9 +75,10 @@ class ErrorDetails(TypedDict, total=False):
     status, which a policy follows by default, says otherwise. It is ``True`` for the refusals headgate makes before
     the call is sent that a later send may pass: an open breaker, a rate budget paused past the deadline or whose turn
     came after it, and a deadline that passed before any send of the call went to the network. It is ``True`` too for
-    a token mint's failure, nothing of the call having been sent, when sending again could cure it: a status in the
-    default policy's ``statuses`` (408, 425, 429, 500, 502, 503, 504), whatever the client's own policy, or a network
-    failure.
+    a token mint's failure, nothing of the call having been sent, when sending again could cure it: a status the
+    default retry policy would re-send, whatever the client's own policy, as the token endpoint's ``x-should-retry:
+    true`` or ``false`` on an error status says, else one in its ``statuses`` (408, 425, 429, 500, 502, 503, 504), or a
+    network failure.
     """
 
     source: str | None

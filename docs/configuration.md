@@ -140,6 +140,17 @@ requests and credentials may go:
 `ssl_context`, `limits` and `proxy` configure the default transport, so passing any of them with `transport=` is a
 `ValueError`; a custom transport owns its own TLS, pool and proxy. The SSRF guard cannot be combined with `proxy=`.
 
+A custom transport is an `httpx2.AsyncBaseTransport` whose `handle_async_request` returns what the client awaits: an
+`async def`'s coroutine, or the coroutine a plain `def` hands back from another transport (one it wraps, or
+`super().handle_async_request(request)`). It answers with a response whose stream is an `httpx2.AsyncByteStream`, as
+one built with `content=`, `text=` or `json=` is. A call that returns a response itself, from a `def` that answers at
+once, and a response over a sync stream (`httpx2.SyncByteStream`) each raise `TypeError` naming the transport, at the
+call: how it is written cannot tell, since a plain `def` may return a coroutine. It raises a network failure as one of
+httpx2's exceptions (`httpx2.ConnectError`, `httpx2.ReadTimeout`, any `httpx2.TransportError`) or an `OSError`, which
+the retry policy judges and the client raises as `TransportError`. Anything else fails the call as it is, so a
+transport that wraps another HTTP library raises httpx2's exception for that library's own
+(`httpx2.RemoteProtocolError` for aiohttp's `ServerDisconnectedError`, say).
+
 The default pool (10 connections) sustains about 33 requests a second at 300 ms each; a client budgeted above that
 passes wider `limits=httpx2.Limits(...)`.
 
@@ -350,12 +361,15 @@ text first, with `json.dumps` or the API's own format.
 
 A URL with a query of its own keeps it as written, less each parameter whose name `params=` gives too, and `params=`
 follow it, encoded as httpx2 encodes them: `get("items?limit=5&status=open", expect=..., params={"limit": 10})` sends
-`items?status=open&limit=10`. A name is compared decoded (`li%6Dit` is `limit`, and a `+` a space), and nothing else in
-the URL's query is decoded or encoded again, so a percent-escape that is not UTF-8 (`q=r%E9sum%E9`), a name with no
-value (`?uploads`) and a `;` go out as the URL has them. Without `params=`, or with `params=` that add no parameter,
-the URL goes out as written. A `QueryParamAuth` adds its parameters after the query the same way, and the credential
-guard takes a declared one off a request to another origin the same way (by decoded name, so `api%5Fkey` is
-`api_key`), so neither changes the rest of the query.
+`items?status=open&limit=10`. A name `params=` give with no values, `params={"tag": []}`, drops the URL's own `tag`
+and sends none; to keep the URL's, leave the name out of `params=`. A name is compared decoded (`li%6Dit` is `limit`,
+and a `+` a space), and nothing else in the URL's query is decoded or encoded again, so a percent-escape that is not
+UTF-8 (`q=r%E9sum%E9`), a name with no value (`?uploads`) and a `;` go out as the URL has them. Without `params=`, or
+with `params={}`, the URL goes out as written. A `QueryParamAuth` adds its parameters after the query the same way, and the credential
+guard takes a declared one off a request to another origin the same way, so neither changes the rest of the query.
+The guard compares a name exactly, case included, after decoding it: `api%5Fkey` is `api_key`, but `APIKEY` is not
+`apiKey`, so a link to another origin that echoes the key under another case carries it there, and that origin's own
+`Signature` stays on a link when an auth declares `signature`.
 
 `cache_ttl=None` removes headgate's lifetime only: the cache is TTL-only and never reads a response's own cache headers,
 so an entry stored with `cache_ttl=None` is served until its storage evicts it, past any `Cache-Control: max-age` and

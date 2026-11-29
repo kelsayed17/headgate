@@ -89,6 +89,15 @@ SECRET_QUERY_PARAMS: Final = frozenset(
         "session",
         "sessionid",
         "crumb",
+        # one-time codes: a one-time password (otp, totp) under each name a second factor's check takes it
+        "otp",
+        "otpcode",
+        "otptoken",
+        "totp",
+        "onetimepassword",
+        "passcode",
+        "mfacode",
+        "verificationcode",
         # what an OAuth grant sends the token endpoint as its credential: the JWT bearer grant's assertion, token
         # exchange's subject and actor tokens, the device grant's code and PKCE's verifier. Not "code", the
         # authorization code's name: far too common a name (a country, currency or error code) to redact everywhere.
@@ -115,12 +124,14 @@ _registered_secret_params: set[str] = set()
 _REDACTED: Final = "***"
 
 #: A ``name=value`` pair in free text. The value stops at ``&``, whitespace or a quote, which is where an URL embedded
-#: in an exception message ends. The name starts at the first ASCII letter of its word (a run of ``[\w-]``), and what
+#: in an exception message ends; a value that is only a ``)`` there closes the parentheses the pair is written in
+#: (``BearerAuth(token=) takes``), so it is no value, while a ``)`` that ends a longer value is masked with it, since a
+#: credential may end in one. The name starts at the first ASCII letter of its word (a run of ``[\w-]``), and what
 #: precedes that letter (digits, ``_``, ``-``, non-ASCII letters) is matched in group 1 and kept. A match starts only
 #: at the start of a word, so a word with no ``=`` after it costs one full attempt; trying every letter as a start
 #: would be quadratic in the word's length. Group 1 is possessive: giving a character back never lets ``[A-Za-z]``
 #: match it.
-_PAIR: Final = re.compile(r"(?<![\w-])((?:(?![A-Za-z])[\w-])*+)([A-Za-z][\w-]*)=([^&\s'\"]+)")
+_PAIR: Final = re.compile(r"(?<![\w-])((?:(?![A-Za-z])[\w-])*+)([A-Za-z][\w-]*)=(?!\)(?:[&\s'\"]|$))([^&\s'\"]+)")
 
 #: The userinfo of a URL in free text: everything between ``//`` and the last ``@`` before the first ``/``, ``?`` or
 #: ``#``. The last, because a password may hold a bare ``@`` (``//user:p@ss@host``), and stopping at the first would

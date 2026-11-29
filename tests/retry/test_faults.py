@@ -5,13 +5,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import dataclasses
+import inspect
 import json
+import math
+import pickle
 from typing import TYPE_CHECKING, Any, cast, override
 
 import httpx2
 import pytest
 
+from headgate import Client, HttpOptions, TransportError
 from headgate._core import CallContext, CallInfo
 from headgate._core._retry_after import parse_retry_after
 from headgate.retry._classify import refused_stream
@@ -19,18 +25,22 @@ from headgate.retry._tracking import SendTrackingTransport, head_size
 from headgate.testing import (
     ConnectFail,
     DropMidBody,
+    DropMidResponse,
+    FaultCall,
     FaultyTransport,
     PoolFull,
     RefusedStream,
     Respond,
     Slow,
     TestClock,
+    instant_waits,
 )
 from headgate.testing._faults import response_parts
 from tests.support.timing import built_on
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    import contextlib
+    from collections.abc import AsyncIterator, Callable, Iterator
 
     from headgate.testing import Step
 
@@ -170,6 +180,59 @@ async def test_a_drop_after_the_whole_request_is_a_disconnect_without_an_answer(
     assert network.calls[0].bytes_sent == head_size(request) + len(_BODY)
 
 
+async def test_a_drop_mid_response_serves_its_body_then_fails_the_read() -> None:
+    """Write the request, answer with the step's head and body, then lose the connection: ``ReadError``, logged."""
+    step = DropMidResponse(Respond(201, headers={"X-Id": "7"}, content=b"id: 1\n\n"))
+    network = FaultyTransport(schedule=[step])
+    request, _ = _request()
+
+    response = await network.handle_async_request(request)
+    chunks = response.aiter_bytes()
+    arrived = await anext(chunks)
+    with pytest.raises(httpx2.ReadError) as raised:
+        await anext(chunks)
+    await response.aclose()
+
+    assert (response.status_code, response.headers["X-Id"], arrived) == (201, "7", b"id: 1\n\n")
+    assert (str(raised.value), raised.value.request) == ("scheduled connection drop while reading", request)
+    call = network.calls[0]
+    assert (call.step, call.bytes_sent, call.response, call.response_closed) == (
+        step,
+        head_size(request) + len(_BODY),
+        response,
+        True,
+    )
+    assert call.error is raised.value
+
+
+async def test_a_drop_mid_response_cuts_a_stream_after_what_arrived() -> None:
+    """Hand a stream the body that arrived, then fail its read as a dropped connection does: ``TransportError``.
+
+    Before the step, a resumable stream's test wrote a body stream of its own that raised the read error.
+    """
+    faults = FaultyTransport(schedule=[DropMidResponse(Respond(content=b"a,b\n")), Respond(content=b"c,d\n")])
+    client = Client(base_url="https://api.test", http=HttpOptions(transport=faults))
+
+    async with client:
+        async with client.stream("export.csv") as stream:
+            chunks = stream.aiter_bytes()
+            arrived = await anext(chunks)
+            with pytest.raises(TransportError, match="scheduled connection drop while reading"):
+                await anext(chunks)
+        async with client.stream("export.csv") as resumed:
+            rest = b"".join([chunk async for chunk in resumed.aiter_bytes()])
+
+    assert (arrived, rest) == (b"a,b\n", b"c,d\n")
+    assert [call.response_closed for call in faults.calls] == [True, True]
+
+
+def test_a_drop_mid_response_takes_a_respond_step() -> None:
+    """Refuse an answer to cut short that is not a ``Respond``, where it is built; by default it cuts an empty 200."""
+    with pytest.raises(TypeError, match=r"^respond= takes a Respond \(got int\)$"):
+        DropMidResponse(cast("Any", 200))
+    assert DropMidResponse() == DropMidResponse(Respond())
+
+
 async def test_a_refused_stream_is_raised_as_httpx2_raises_it() -> None:
     """Write the head, then raise ``RemoteProtocolError`` chained from httpcore2's with the h2 event."""
     network = FaultyTransport(schedule=[RefusedStream()])
@@ -250,6 +313,28 @@ async def test_slow_past_the_read_timeout_times_out_at_the_timeout() -> None:
     with pytest.raises(httpx2.ReadTimeout):
         await network.handle_async_request(request)
     assert clock.sleeps == [_READ_TIMEOUT]
+
+
+@pytest.mark.parametrize("waits", [lambda: TestClock().install(), instant_waits], ids=["test-clock", "instant-waits"])
+async def test_slow_forever_without_a_read_timeout_never_answers(
+    waits: Callable[[], contextlib.AbstractContextManager[object]],
+) -> None:
+    """Never answer ``Slow(math.inf)`` without a read timeout, until the send is cancelled, whatever the timing.
+
+    On the test clock it raised the clock's ``ValueError`` for an infinite sleep, and under ``instant_waits()`` it
+    answered at once, where on the real clock it never answers.
+    """
+    with waits():
+        network = FaultyTransport(schedule=[Slow(seconds=math.inf)])
+    request, _ = _request(timeout={"read": None})
+
+    send = asyncio.create_task(network.handle_async_request(request))
+    done, _ = await asyncio.wait({send}, timeout=0.05)
+    send.cancel()
+
+    assert done == set()
+    with pytest.raises(asyncio.CancelledError):
+        await send
 
 
 @pytest.mark.parametrize("timeouts", [None, {"read": None}])
@@ -425,6 +510,110 @@ def test_respond_sends_each_line_of_a_repeated_header() -> None:
     step = Respond(headers=httpx2.Headers([("set-cookie", "a=1"), ("set-cookie", "b=2")]))
 
     assert response_parts(step)[0] == [("set-cookie", "a=1"), ("set-cookie", "b=2")]
+
+
+def test_respond_takes_every_field_but_its_status_by_keyword() -> None:
+    """Refuse a field after ``status_code`` given by position, as ``httpx2.Response`` refuses its headers so.
+
+    ``Respond(201, {"id": "r-1"})`` took the JSON meant for the body as the headers, and the call then failed on a 201
+    body that is not JSON, which did not point at the argument.
+    """
+    build = cast("Any", Respond)
+
+    with pytest.raises(TypeError, match=r"takes from 1 to 2 positional arguments but 3 were given"):
+        build(201, {"id": "r-1"})
+    assert Respond(201, json={"id": "r-1"}).json == {"id": "r-1"}
+
+
+def test_respond_sends_none_as_a_json_null() -> None:
+    """Send ``json=None`` as JSON's ``null``, as ``Json(None)`` sends it; a step given no ``json=`` sends no JSON.
+
+    ``None`` stood for no body, so no step could answer ``null``.
+    """
+    assert response_parts(Respond(json=None)) == ([("Content-Type", "application/json")], b"null")
+    assert response_parts(Respond()) == ([], b"")
+    with pytest.raises(ValueError, match=r"^Respond takes a body as json= or as content=, not both: "):
+        Respond(json=None, content=b"x")
+
+
+def test_respond_hands_out_its_headers_as_an_httpx2_headers_of_their_lines() -> None:
+    """Hold a step's headers as the lines given, and hand out a new ``httpx2.Headers`` of them at each read.
+
+    An edit to what the step was given, or to what a read handed out, changes nothing it answers. It handed out a
+    private read-only mapping instead: no ``get_list`` or ``raw``, ``httpx2.Headers(step.headers)`` joined two
+    ``Set-Cookie`` lines into one, and so did a comparison, which held them equal to one joined line.
+    """
+    both = [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]
+    given, plain = httpx2.Headers(both), {"X-Id": "7"}
+    cookies, step = Respond(headers=given), Respond(headers=plain)
+    given["Set-Cookie"] = "c=3"
+    plain["X-Id"] = "8"
+    read = cast("httpx2.Headers", cookies.headers)
+    read["Set-Cookie"] = "d=4"
+
+    assert (type(cookies.headers), cookies.headers is cookies.headers) == (httpx2.Headers, False)
+    assert read.get_list("set-cookie") == ["d=4"]
+    assert httpx2.Headers(cookies.headers).get_list("set-cookie") == ["a=1", "b=2"]
+    assert httpx2.Headers(cookies.headers).raw == [(b"Set-Cookie", b"a=1"), (b"Set-Cookie", b"b=2")]
+    assert (step.headers["x-id"], response_parts(step)[0]) == ("7", [("X-Id", "7")])
+    assert response_parts(dataclasses.replace(cookies, status_code=201))[0] == both
+    assert cookies == Respond(headers=httpx2.Headers(both))
+    assert cookies != Respond(headers=httpx2.Headers([("Set-Cookie", "a=1, b=2")]))
+
+
+def test_respond_is_read_off_its_class_as_its_own_attribute() -> None:
+    """Read ``headers`` off the class, as ``inspect.getmembers`` and documentation tools do, as the class's attribute.
+
+    No step's lines are there to build headers from, so the read gives what the class holds, not an ``httpx2.Headers``.
+    """
+    assert dict(inspect.getmembers(Respond))["headers"] is vars(Respond)["headers"]
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        Respond(),
+        Respond(503, retry_after=1),
+        Respond(headers={"X-Id": "7"}),
+        Respond(headers=httpx2.Headers([("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])),
+        Slow(1),
+        DropMidResponse(),
+    ],
+    ids=["none", "retry-after", "mapping", "httpx2-headers", "slow", "drop-mid-response"],
+)
+def test_a_step_pickles_and_copies_whatever_headers_it_was_given(step: Step) -> None:
+    """Pickle, deep-copy and turn into a dict every step, whatever headers it holds, none at all included.
+
+    A step held its headers as a ``mappingproxy``, even the empty one it held when given none, and that neither
+    pickles nor deep-copies, so ``Respond()``, ``Slow(1)`` and ``DropMidResponse()`` failed all three.
+    ``copy.deepcopy`` replays the reduce protocol as ``pickle.loads`` would.
+    """
+    copied = copy.deepcopy(step)
+
+    assert b"Respond" in pickle.dumps(step)
+    assert (copied, copy.copy(step)) == (step, step)
+    assert dataclasses.asdict(copied) == dataclasses.asdict(step)
+
+
+def test_a_fault_call_takes_its_fields_by_keyword() -> None:
+    """Refuse a ``FaultCall`` given its fields by position: nine, which no reader of the call could tell apart."""
+    build = cast("Any", FaultCall)
+
+    with pytest.raises(TypeError, match=r"takes 1 positional argument but 5 were given"):
+        build(Respond(), "GET", httpx2.URL("https://api.test/x"), httpx2.Headers())
+
+
+async def test_a_fault_calls_url_is_the_url_sent() -> None:
+    """Log the URL sent as an ``httpx2.URL``, as ``FakeTransport.calls`` does, so a test reads both logs one way.
+
+    It was the URL's text, so ``call.url.params`` worked on one fake's log and failed on the other's.
+    """
+    network = FaultyTransport(schedule=[Respond(204)])
+    request = httpx2.Request("GET", "https://api.test/x?page=2")
+
+    await (await network.handle_async_request(request)).aclose()
+
+    assert (network.calls[0].url, network.calls[0].url.params["page"]) == (request.url, "2")
 
 
 def test_respond_sends_its_json_as_json_dumps_spells_it() -> None:

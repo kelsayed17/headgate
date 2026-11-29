@@ -6,8 +6,9 @@
 * :class:`FakeTransport`: the network, as a route table of canned replies with a log of what was sent; pass it as
   ``HttpOptions(transport=...)``, or to :func:`fake_network` around building an SDK that fixes its own transport,
   which yields a :class:`FakeNetwork` holding the clients built in its block.
-* :class:`FaultyTransport`: a network that fails on a schedule (a connect failure, a
-  status, a dropped connection, a slow answer, a refused HTTP/2 stream) and records what each attempt sent.
+* :class:`FaultyTransport`: a network that fails on a schedule (a connect failure, a status, a connection dropped
+  while the request or the response is under way, a slow answer, a refused HTTP/2 stream) and records what each
+  attempt sent.
 * :class:`TestClock`: a manual clock whose sleep advances it; :meth:`TestClock.install` builds clients on it.
 * :func:`instant_waits`: clients whose waits (a retry's backoff, a rate budget's pacing) return at once, and
   :func:`policy_disabled`: clients with no retry, breaker or pacing at all.
@@ -35,6 +36,7 @@ from headgate.testing._codec import check_codec
 from headgate.testing._faults import (
     ConnectFail,
     DropMidBody,
+    DropMidResponse,
     FaultCall,
     FaultyTransport,
     PoolFull,
@@ -52,6 +54,7 @@ __all__ = [
     "CassetteFilter",
     "ConnectFail",
     "DropMidBody",
+    "DropMidResponse",
     "FakeNetwork",
     "FakeTransport",
     "FaultCall",

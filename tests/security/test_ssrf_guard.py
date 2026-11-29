@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
+import inspect
 import re
 import socket
 from typing import TYPE_CHECKING, Any, Final, cast, override
@@ -436,6 +437,68 @@ async def test_an_async_resolver_of_any_shape_is_taken_and_awaited(resolver: Res
     assert fake.calls == ()
 
 
+async def _public_names(host: str, port: int) -> Sequence[str]:
+    """Answer every name with a public address."""
+    del host, port
+    return (_PUBLIC,)
+
+
+def _awaited[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap *function* in an async one that awaits it, as an async tracing decorator does with ``functools.wraps``."""
+
+    @functools.wraps(function)
+    async def awaited(*args: P.args, **kwargs: P.kwargs) -> R:
+        return await function(*args, **kwargs)
+
+    return awaited
+
+
+@pytest.mark.parametrize(
+    "resolver",
+    [functools.cache(_public_names), _awaited(functools.cache(_public_names))],
+    ids=["cache", "cache-under-an-async-decorator"],
+)
+def test_an_async_resolver_behind_functools_cache_is_refused_where_it_is_given(resolver: object) -> None:
+    """Refuse an async resolver behind ``functools.cache``, under an async decorator too, saying why.
+
+    It was taken: its first lookup answered, and the second, of the same name, raised ``cannot reuse already awaited
+    coroutine``, since the cache handed back the coroutine the first one had awaited.
+    """
+    message = (
+        r"^resolver= takes an async function of a host and a port, such as async def resolve\(host, port\) "
+        r"\(got _public_names, behind functools\.cache\): functools\.cache caches the coroutine a call makes, which "
+        r"can be awaited once$"
+    )
+    with pytest.raises(TypeError, match=message):
+        SecurityOptions(block_private_hosts=True, resolver=cast("Any", resolver))
+
+
+class _AsyncCache:
+    """Keep each answer of an async resolver, as ``async_lru.alru_cache`` does: its ``__call__`` is async."""
+
+    def __init__(self, resolver: Callable[[str, int], Awaitable[Sequence[str]]]) -> None:
+        """Answer each lookup through *resolver* once, naming this after it."""
+        self._resolver = resolver
+        self._answers: dict[tuple[str, int], Sequence[str]] = {}
+        functools.update_wrapper(self, resolver)
+
+    async def __call__(self, host: str, port: int) -> Sequence[str]:
+        """Return the answer kept for *host* and *port*, looking it up the first time."""
+        if (host, port) not in self._answers:
+            self._answers[host, port] = await self._resolver(host, port)
+        return self._answers[host, port]
+
+
+async def test_an_async_cache_of_a_resolver_is_taken_and_answers_every_lookup() -> None:
+    """Take a cache whose ``__call__`` is async, making a coroutine of its own at each lookup, and look up twice."""
+    security = SecurityOptions(block_private_hosts=True, resolver=_AsyncCache(_public_names))
+    fake = FakeTransport().reply("GET", "/x")
+    async with Client(base_url=BASE, http=HttpOptions(transport=fake, security=security)) as client:
+        await client.get("x", expect=RESPONSE)
+        await client.get("x", expect=RESPONSE)
+    assert [request.url.path for request in fake.calls] == ["/x", "/x"]
+
+
 #: A documentation address (TEST-NET-3), which the guard judges and nothing connects to.
 _UNREACHED: Final = "https://203.0.113.9"
 
@@ -469,6 +532,70 @@ async def test_a_check_returning_neither_a_reason_nor_none_fails_the_call_naming
     async with _judging(cast("Any", lambda _address: verdict), transport()) as client:
         with pytest.raises(TypeError, match=message):
             await client.get("x", expect=RESPONSE)
+
+
+@_EACH_TRANSPORT
+@pytest.mark.parametrize("reason", ["", "  "], ids=["empty", "blank"])
+async def test_a_check_returning_a_blank_reason_fails_the_call_naming_it(
+    transport: Callable[[], httpx2.AsyncBaseTransport | None], reason: str
+) -> None:
+    """Raise ``TypeError`` naming ``check=`` for an empty or blank reason, which refused as ``a  address``."""
+    message = (
+        r"^SecurityOptions\(check=\.\.\.\) must return why it refuses an address, a str, or None to admit it "
+        rf"\(got {re.escape(repr(reason))}, which is blank\)$"
+    )
+    async with _judging(lambda _address: reason, transport()) as client:
+        with pytest.raises(TypeError, match=message):
+            await client.get("x", expect=RESPONSE)
+
+
+async def _admits(address: str) -> str | None:
+    """Admit every address, written as an async function, whose coroutine the guard would never await."""
+    del address
+
+
+class _AsyncCheck:
+    """A check object whose ``__call__`` is async."""
+
+    async def __call__(self, address: str) -> str | None:
+        """Admit every address, never awaited."""
+        del address
+
+
+@pytest.mark.parametrize(
+    ("check", "name"),
+    [(_admits, "_admits"), (_AsyncCheck(), "_AsyncCheck"), (functools.partial(_admits), "partial(_admits)")],
+    ids=["async-function", "async-callable-object", "partial-of-an-async-function"],
+)
+def test_an_async_check_is_refused_where_it_is_given(check: object, name: str) -> None:
+    """Refuse an async check when ``SecurityOptions`` is built: it failed only at the first lookup, never awaited."""
+    message = (
+        r"^check= takes an address check, such as headgate\.security\.forbidden_reason "
+        rf"\(got {re.escape(name)}, which is async\): the guard calls it without awaiting, "
+        r"so write def check\(address\)$"
+    )
+    with pytest.raises(TypeError, match=message):
+        SecurityOptions(block_private_hosts=True, check=cast("Any", check))
+
+
+@_EACH_TRANSPORT
+async def test_a_checks_coroutine_is_closed_unrun(transport: Callable[[], httpx2.AsyncBaseTransport | None]) -> None:
+    """Close the coroutine a plain wrapper of an async check returns, so Python does not warn it was never awaited.
+
+    A plain wrapper may run what it wraps another way, so it is taken where it is given, as an observer's is.
+    """
+    made: list[Coroutine[Any, Any, str | None]] = []
+
+    def check(address: str) -> str | None:
+        made.append(_admits(address))
+        return cast("str | None", made[-1])
+
+    message = r"must return why it refuses an address, a str, or None to admit it \(got coroutine\)$"
+    async with _judging(check, transport()) as client:
+        with pytest.raises(TypeError, match=message):
+            await client.get("x", expect=RESPONSE)
+
+    assert [inspect.getcoroutinestate(coroutine) for coroutine in made] == [inspect.CORO_CLOSED]
 
 
 @_EACH_TRANSPORT

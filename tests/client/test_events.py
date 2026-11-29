@@ -13,6 +13,7 @@ import asyncio
 import dataclasses
 import functools
 import gc
+from types import MethodType
 from typing import TYPE_CHECKING, Any, cast, override
 
 import httpx2
@@ -37,7 +38,7 @@ from headgate.testing import FakeTransport, Reply, TestClock
 from tests.support.events import Recorder
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Coroutine
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 
 _BASE = "https://api.example.test/v1"
 #: The key a stream block's own lookup fails on.
@@ -294,16 +295,48 @@ class _PartlyCallsAsync:
         self.notify = functools.partial(_AsyncCall())
 
 
+class _Awaiting:
+    """A decorator written as a class, whose async ``__call__`` awaits the method it holds, bound as methods are."""
+
+    def __init__(self, method: Callable[..., Awaitable[None]]) -> None:
+        """Hold *method*."""
+        self._method = method
+
+    def __get__(self, instance: object, owner: type | None = None) -> Callable[..., Coroutine[Any, Any, None]]:
+        """Bind to *instance*, as a function does."""
+        return self if instance is None else MethodType(self, instance)
+
+    async def __call__(self, *args: object) -> None:
+        """Await the method."""
+        await self._method(*args)
+
+
+class _ClassDecoratedObserver:
+    """An observer whose ``notify`` is a method behind a decorator written as a class, whose ``__call__`` is async."""
+
+    @_Awaiting
+    async def notify(self, event: Event) -> None:
+        """Stand in for an observer that awaits a sink."""
+        del event
+
+
 @pytest.mark.parametrize(
     "observer",
-    [_AsyncObserver(), _CallsAsync(), _PartlyAsync(), _PartlyCallsAsync()],
-    ids=["coroutine-function", "async-callable-object", "partial-of-an-async-function", "partial-of-an-async-object"],
+    [_AsyncObserver(), _CallsAsync(), _PartlyAsync(), _PartlyCallsAsync(), _ClassDecoratedObserver()],
+    ids=[
+        "coroutine-function",
+        "async-callable-object",
+        "partial-of-an-async-function",
+        "partial-of-an-async-object",
+        "method-behind-an-async-decorator-class",
+    ],
 )
 def test_an_observer_whose_notify_is_async_is_refused(observer: object) -> None:
     """Refuse at ``Client()`` an observer whose ``notify`` is async in any shape (T13), naming it and what to write.
 
     An object whose ``__call__`` is async passed, and every event it was given was dropped, unawaited; a partial of one
-    passed too, and each event counted as a failure.
+    passed too, and each event counted as a failure, as did a method behind a decorator written as a class whose
+    ``__call__`` is async.
     """
     message = (
         rf"^observer {type(observer).__name__}'s notify is async, so its events would be dropped unawaited: write "

@@ -6,6 +6,242 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Security
+
+- A one-time code, the second factor a verification endpoint takes in its query, was not a secret name: an error
+  message, an event and httpx2's `HTTP Request:` log line showed `verify?otp=123456` as it was sent. `otp`, `otp_code`,
+  `otp_token`, `totp`, `one_time_password`, `passcode`, `mfa_code` and `verification_code` are now redacted as
+  `otp=***` is, as `token` is, whatever their case or separator.
+
+### Added
+
+- `headgate.testing.DropMidResponse(respond=Respond())`, the fault step for a response body that dies on its way:
+  `FaultyTransport` writes the request, answers with the `Respond`'s status, headers and body, then loses the
+  connection, so a read past that body raises `httpx2.ReadError` (`TransportError` from a stream), which the send's
+  `FaultCall` records as its `error`. A test of a stream that resumes after a drop wrote an `httpx2.AsyncByteStream`
+  of its own that raised the read error; schedule `DropMidResponse(Respond(content=b"what arrived"))`, then the answer
+  to the request that resumes it.
+
+### Changed
+
+- `Timing(sleep=)` and `SecurityOptions(resolver=)` took an async function behind `functools.cache` or
+  `functools.lru_cache`, judged by the function it wraps. The cache hands every equal call the coroutine the first one
+  made, so a resolver's first lookup of a name answered and the second raised `RuntimeError: cannot reuse already
+  awaited coroutine`, as did a second wait of the same seconds. Each now raises `TypeError` where it is built, wherever
+  the cache is among its layers, an async decorator over it included, naming the cache and saying that it caches the
+  coroutine a call makes, which can be awaited once: keep the answers inside the async function, or use an async cache
+  whose `__call__` is async (`async_lru.alru_cache`), which is taken. An object whose `__call__` is a sync generator
+  wrapping an async function, which made a generator the client failed to await, is refused too: each layer of an
+  object's `__call__` is judged as a function's is, a generator function as not async.
+- A method behind a decorator written as a class, whose `__call__` is async, is judged by that `__call__`, as an object
+  is: calling it makes a coroutine. Such a sleep or resolver was refused as not async, naming it `method`, and is now
+  taken; such an observer's `notify`, whose every event counted as a failure, and such a `check`, which failed the
+  first lookup, are now refused where they are given, as async ones are: write `def notify(self, event)` and
+  `def check(address)`.
+- `SecurityOptions(check=)` took an async check, which failed only at the first lookup, as a `TypeError` saying it
+  returned a `coroutine`, with Python's warning that the coroutine was never awaited. It now raises `TypeError` where
+  `SecurityOptions` is built, saying the guard calls it without awaiting: write `def check(address)`. A plain wrapper
+  of an async check is taken, as a plain wrapper of an observer's async `notify` is, since it may run what it wraps
+  another way.
+- A reader whose function is a plain `def` that returns a coroutine, what an `async def` it calls returns
+  (`Reader(lambda r: decode(r.content))` with an async `decode`, or a `body_reader` or a codec decoder that does the
+  same), handed the call the coroutine in place of its value, and Python warned that it was never awaited; under a
+  `refuse=`, the check read the coroutine as the value, and the call failed as the server's unreadable body
+  (`'coroutine' object is not subscriptable`). The call now raises `TypeError` saying the reader is async, as it is,
+  never as `ResponseParseError`, and closes the coroutine unrun, before any `refuse=` sees it. Read the body with
+  `def` functions only.
+- `Reader` and `body_reader` refuse an async generator function, an `async def` that yields, and an object whose
+  `__call__` is one, with `TypeError` where they are given, as they refuse an `async def` that does not: the call
+  returned an async generator in place of its value. Write the reader with `def`, returning what it would yield as a
+  list.
+- `Reader(fn)`, `body_reader(decode)` and a reader's `refuse=` (to `body_reader`, `reader_for` or a flavor's
+  `reader`) raise `TypeError` where they are built for a function its signature says cannot be called with the one
+  value it is handed, the response, the body's bytes or the decoded value, naming the function and why:
+  `Reader(lambda: 1)`, `body_reader(lambda: 1)`, `refuse=lambda: None`, or a function that requires a second argument,
+  failed every call as `ResponseParseError: unreadable 200 body ... takes 0 positional arguments but 1 was given`,
+  blaming the server's body. Write a function of that one value, `Reader(lambda response: ...)`, and pass any other
+  argument with `functools.partial`. A function is judged as it is called: a decorator's wrapper by its own signature,
+  not that of the function it wraps, so a `functools.wraps` wrapper that supplies the second argument is taken. A
+  function Python reads no signature of, as some builtins, is taken. `body_reader()` refuses a `Reader`, such as
+  `body_reader(as_json)`, with `TypeError` saying to pass it as `expect=` itself: it read the body's bytes as a
+  response, and every call raised `AttributeError: 'bytes' object has no attribute 'content'`.
+- `EncodedBody(content_type="")`, or a blank one, raises `ValueError` where it is built, as `Expect(accept="")` does:
+  the call sent `Content-Type` with no value. Leave `content_type` out for `application/json`, or name the media type.
+  `writer_for` refuses a codec whose `media_type` is empty or blank the same way, naming `Codec.media_type`.
+- A type's name, a string such as `reader("Order")`, or one a type expression holds, `reader(list["Order"])` or
+  `reader(Optional["Order"])`, is refused with `TypeError` by both flavors' `reader`, `writer` and `decode`, and any
+  reader or writer built on their codecs, saying to write the type itself:
+  `headgate.pydantic cannot decode 'Order', a string: write the type itself, reader(Order), not its name`, and
+  `decode(..., Order)` for a `decode`. pydantic resolved the name in headgate's own module, so a model's name was taken
+  and every call failed with `PydanticUserError`, outside the `ClientError` tree, while a builtin's name such as
+  `"int"` read; msgspec refused every name in its own words, `Type ''Order'' is not supported`. Write
+  `reader(Order)`, `reader(list[Order])`, `reader(int)`. A `Literal`'s strings and an `Annotated`'s string metadata are
+  values, not names, and are taken as before.
+- A `FakeTransport` reply given as a `Respond` or a bare status arrived already read, unlike the network's: a
+  `stream()` or `events()` block over it gave its rate budget's `max_in_flight` slot back as it was entered, so a call
+  the open stream keeps waiting on the network went through in the test, and a body read twice, or after its block,
+  gave its bytes again. Its body now arrives still to be read, as a copied `httpx2.Response`'s and a `FaultyTransport`
+  `Respond`'s already did: a second read raises `httpx2.StreamConsumed`, a read after the block `httpx2.StreamClosed`,
+  and the slot is held until the block ends. A test that read a stream's body twice reads it once and keeps the bytes.
+  A `Respond`'s reply no longer carries the `Content-Length` httpx2 added, as `FaultyTransport`'s carries none: give
+  it in `headers=` where a test reads it.
+- `Respond` takes every field but `status_code` by keyword, as `httpx2.Response` takes its `headers`:
+  `Respond(201, {"id": "r-1"})` took the JSON meant for the body as the headers, and the call then failed as
+  `unreadable 201 body ...: not JSON`, which did not point at the argument. It now raises `TypeError` where the step
+  is built. Write `Respond(201, json={"id": "r-1"})`, and `Respond(200, headers={...})` where the headers came second.
+- `Respond(json=None)` sent no body, so no step could answer JSON's `null`. It now sends `null` as
+  `application/json`, as `Json(None)` sends it, and raises `ValueError` beside `content=`, as any `json=` does; a step
+  given no `json=` sends no JSON body, as before. Leave `json=` out, or write `Respond()`, where `json=None` meant no
+  body.
+- `Respond` held the `headers=` it was given, the caller's own dict or `httpx2.Headers`, so an edit to it after the
+  step was built, the caller's or one through `step.headers`, changed what the step answered, past the checks made when
+  it was built. It now holds their lines, each repeated line kept, and `step.headers` hands out a new `httpx2.Headers`
+  of them at each read, whatever mapping it was given, so an edit to either changes nothing the step answers. A step
+  still pickles and deep-copies, and two steps are equal when their headers are, as `httpx2.Headers` compares them:
+  names in any case, each line counted. Read `step.headers` as an `httpx2.Headers`: a name is looked up in any case
+  and iterates in lower case (`list(step.headers)` is `["x-id"]` for `headers={"X-Id": "7"}`), and `get_list()`
+  gives each line of a repeated one. Build another step for other headers: `dataclasses.replace(step, headers={...})`.
+- `FaultCall` takes its fields by keyword, where it took all nine by position, and its `url` is the `httpx2.URL` sent,
+  as a `FakeTransport.calls` request's is, where it was the URL's text: `call.url.params["page"]` reads a query
+  parameter from either log. A comparison with a `str` holds as before; write `str(call.url)` where a test needs the
+  text (`str(call.url).startswith("https://")`).
+- `FakeTransport.closed` is a read-only property, as `calls` is: an assignment (`fake.closed = "yes"`) stuck, so a test
+  could read back what it wrote rather than what the client did. It now raises `AttributeError`. Read it as before,
+  and build a new `FakeTransport` where a test reset it.
+- `Offset` and `PageNumber` read where a walk starts from its `params=` alone: `paginate("items?page=3",
+  pager=PageNumber(...))` walked from page 1, sending `?page=1`, `?page=2`, the URL's own `page=3` dropped as a name
+  the params then gave, and `"rows?offset=4&limit=2"` under `Offset(page_size=3, size_param="limit")` sent
+  `offset=0&limit=3`, losing both the start and the page size. When `params=` do not give it, the walk now starts at
+  the URL's own value, as a verb would send it, and keeps a page size the URL gives under `size_param`. A URL whose own
+  value there is no number, `"items?page="` or `"items?page=abc"`, which 0.15.0 walked from `start`, is refused:
+  `paginate` raises `ValueError`, as for such a value in `params=`, naming the URL's own query, `page must be a page
+  number, an int >= 0 or a string of its digits (got '' in the URL's own query)`. Drop the pair from the URL, or give
+  the start in `params=`, which a name both give takes, as you do to start elsewhere than the URL says.
+- A pager of your own whose `page_items` returns text, a `str` or `bytes`, walked its characters as items (`"abc"` as
+  `"a"`, `"b"`, `"c"`, and `b"ab"` as `97`, `98`), where a strategy's `items=` refuses the same. It now raises
+  `TypeError` from the walk, naming it as `Class.page_items()`, as a mapping does: return a list of the items,
+  `[text]` where the text is the one item.
+- `params=` that give a name an empty list or tuple kept the URL's own pairs of that name: `get("items?tag=x&n=1",
+  params={"tag": []})` sent `/items?tag=x&n=1`, though a name both give takes the params' values. The URL's pairs of
+  every name `params=` give are now dropped, with values or without, so that call sends `/items?n=1`, as does a walk's
+  page. To keep the URL's `tag=x`, leave `tag` out of `params=`.
+
+### Fixed
+
+- A `SecurityOptions(check=)` that returned an empty or blank reason refused the address as `it resolves to
+  93.184.216.34, which is a  address`. Such an answer now raises the `TypeError` an answer that is neither a reason nor
+  `None` raises, naming the check and showing the reason it got, so the call still fails before anything is sent. A
+  coroutine a check returns, a plain wrapper of an async check's, is closed unrun, where Python warned that it was
+  never awaited.
+- A message headgate redacts, such as the note on a token mint's failure naming what the mint raised, showed a pair
+  that holds nothing but the `)` closing its parentheses, `BearerAuth(token=) takes the token alone`, as
+  `BearerAuth(token=*** takes the token alone`, the `)` masked as a credential. Such a pair is now kept as written; a
+  `)` that ends a longer value is still masked with it, since a credential may end in one.
+- A transport of your own whose `handle_async_request` is a plain `def` that returns a response there and then, which
+  the client cannot await, failed at the first call with `TypeError: 'Response' object can't be awaited`, naming no
+  transport, and one that answered with a response over a sync stream (`httpx2.SyncByteStream`) failed with httpx2's
+  bare `AssertionError`. Each now raises `TypeError` at that call, naming the transport and what to write: `async def
+  handle_async_request(self, request)`, and a response built with `content=`, `text=` or `json=`, or over an
+  `httpx2.AsyncByteStream`. A plain `def` that returns a coroutine, another transport's or `super()`'s, is awaited as
+  before, so how a send is written is never judged where `HttpOptions` is built.
+- The docs say what was left unsaid. The credential guard compares a declared query parameter's name exactly, case
+  included, after decoding it, so `APIKEY` in a link to another origin is not `apiKey`'s and goes there: taking every
+  case would strip that origin's own `Signature` under an auth that declares `signature`. A custom transport raises
+  httpx2's exceptions or an `OSError` for a network failure: another library's error (aiohttp's
+  `ServerDisconnectedError`) fails the call as it is. A resolver raises `OSError`
+  (`socket.gaierror`) for a name it cannot resolve, which fails the call as `TransportError`; a DNS library's own
+  error (aiodns's `DNSError`, dnspython's `NXDOMAIN`) fails it as it is. `Sleep` and `Resolver` are an `async def`,
+  though their types take any function returning an awaitable. A token mint's failure is `retryable` as the token
+  endpoint's `x-should-retry` says, before the default policy's statuses, as `ErrorDetails` now says too.
+- An `async def` `refuse=` (to `body_reader`, `reader_for` or a flavor's `reader`), or an object whose `__call__` is
+  one, was taken, and the first body the reader read failed as `refuse= returns a RefusedError, or None to accept the
+  value (got coroutine)`, with Python's warning that it was never awaited. It now raises `TypeError` where the reader
+  is built, as an async reader does, and so does an async generator function.
+- A codec whose `decoder()` is an `async def`, returns an async function, or forgot its `return` was taken by
+  `reader_for` and `decode_with`, and every body failed as the server's unreadable one (`'coroutine' object is not
+  callable`) or read as a coroutine; an `encoder()` with the same mistake failed its writer, and
+  `reader_for(allow_empty_body=True)`, with a `TypeError` naming `content=` or `empty=`, options the caller never
+  wrote. Each now raises `TypeError` where the reader or the writer is built, naming the member as it was called,
+  `Codec.decoder(list[Order])`, and closes a coroutine it returned unrun. A `describe()` that raised, or returned
+  anything but a `str` (`None`, from a forgotten `return`), failed the call as `unreadable 200 body ...: object of type
+  'NoneType' has no len()`, or as what it raised; it now raises `TypeError` naming `Codec.describe()` at the first
+  error it describes, which a call raises as it is, chaining what `describe` raised but not the codec's error, which
+  may quote the body. `check_codec` reports each the same way, where it said such a codec built a decoder for a class
+  it cannot decode, read back a coroutine, or raised an error not among its `errors`; it now checks the round trip
+  before the refusal of an unknown class, so a member that breaks the protocol is named for a type the codec reads.
+- A codec whose encoder writes a `str` failed its writer's call as `content= takes the encoded body, bytes (got str)`,
+  and `reader_for(allow_empty_body=True)` as `empty= takes the bytes an empty body is read as`, each naming an option
+  the caller never wrote, and `check_codec` passed it, since a decode reads text as its UTF-8 bytes. Each now raises
+  `TypeError` naming the member: `Codec.encoder(Order) returned a function that encodes to str, not bytes`.
+- `EncodedBody(content_type=)` and a codec's `media_type` took a line break, a NUL or a character outside ASCII, which
+  the send then failed on as `the request could not be encoded` over HTTP/1.1. `EncodedBody` now raises `ValueError`
+  where it is built, and `writer_for` for a codec's `media_type`, naming `Codec.media_type`, with the check a call's
+  `headers=` gets.
+- A flavor's writer given a value of a class its library cannot encode raised msgspec's own `TypeError` (`Encoding
+  objects of type Model is unsupported`) or pydantic's `PydanticSerializationError`. Both now raise `TypeError` naming
+  the writer and the class, `headgate.msgspec.writer(Order) cannot encode Model, a class msgspec does not know: ...`,
+  with the library's error chained, and `headgate.msgspec.to_builtins` names such a class as the pydantic flavor's
+  does. A failure that names no class, such as a dict key msgspec cannot write or a pydantic serializer of your own
+  that raises, is raised as the library raised it, as before.
+- A POST with a body whose `FakeTransport` reply function raised `httpx2.ConnectError`, `ConnectTimeout` or
+  `PoolTimeout` was not sent again, where `FaultyTransport`'s `ConnectFail` and the network both re-send it: the fake
+  read the body for its log, before the function ran, through the layer that counts what is written, so the failure
+  read as one after the body was sent. The fake now leaves that read uncounted and reports no progress, as a transport
+  that writes to no network, so a failure a reply function raises is judged by its type: a connect failure as one
+  before the write, and any other as one that may have reached the server, so a POST is not re-sent after it.
+- `Slow(math.inf)`, a server that never answers, raised `ValueError: sleep(seconds) takes a finite number of seconds`
+  from inside the transport under `TestClock.install()`, and answered at once under `instant_waits()`, on a request
+  with no read timeout. It now waits until the call is cancelled, on any timing, as it did on the real clock; past a
+  read timeout it still raises `ReadTimeout` once the timeout has passed.
+- The testing guide did not say that a hedge's timer is one of the waits `instant_waits()` makes instant and a
+  `TestClock` moves past, so a hedged GET over a fake that waits on real time sends every hedge `max_extra` allows,
+  three where production sends one. It now says so, and how a fake that sleeps on the test clock is hedged as
+  production hedges it. The behavior is unchanged: a hedge waits as every wait of the client does.
+- The testing guide did not give `TestClock`'s default `epoch`, `1_800_000_000.0` (2027-01-15 08:00:00 UTC), nor
+  say why a call the event loop's timer cuts off under a `TestClock` reports `deadline exceeded after 0s`: its error
+  reports the time on the clock, as its events and history do, and the clock did not move while the timer ran the
+  deadline's seconds in real time. It now says both.
+- The testing and caching guides did not say that whether a GET whose body drops while it arrives is sent again
+  depends on a cache, which a test with `DropMidResponse` shows: without one the call raises `TransportError`
+  (`retryable`, but sent once), since a verb reads its body once the retry layer has handed it the response, and under
+  an `HttpCache` whose rules name the GET it is sent again, since the cache reads the body below the retry layer. A
+  stream fails as without a cache. They now say so; the behavior is unchanged.
+- A walk's pagination-loop error and its `PageLimitError` named the pager's URL as written, without its params:
+  `pagination loop: the page after page 2 repeats an earlier page's request (v1/items)` left out the very cursor that
+  repeats. Both now name the request as a verb sends it, its params merged into the URL's own query
+  (`v1/items?kind=a&after=same`), in the message and in `url`, as the repeated-body error names the URL it sent. A
+  next-page URL that cannot be fetched is named by the request of the page whose response named it, where a pager's
+  `str` next URL that httpx2 could not parse was named by itself.
+- A required pager hook given `None` was taken where the pager was built, and the walk failed at its first page with
+  Python's `TypeError: 'NoneType' object is not callable`: `Cursor(items=None)`, `next=None` on a `Cursor`, `NextUrl`
+  or `BodyCursor`, `PageNumber(more=None)`, and `put=None` or `offset=None` on a `BodyCursor` or `BodyOffset`. Each
+  now raises `TypeError` where the pager is built, naming the hook, as one that is no function does:
+  `items= takes a function returning a page's items (got NoneType)`. `total=` and `write=` still take `None`.
+- A next URL from the wire whose scheme has no host (`file:`, `mailto:`, `data:`, `javascript:`, `urn:`), under
+  `NextUrl`, `LinkHeader` or a pager of your own, raised `TypeError: a relative httpx2.URL skips escaping: write a
+  t-string...`, outside the `ClientError` tree and blaming the caller for data the server sent. Such a URL now raises
+  `ClientError` before anything is sent to it, as a next URL that does not parse does, naming the page whose response
+  named it and the scheme: `invalid next-page URL after page 1: 'file:/etc/passwd' has the scheme 'file' and no host,
+  where a walk fetches only http and https URLs with a host`. So does one with a host and a scheme other than http and
+  https, which reached the transport: `ftp://files.example/x` failed as `TransportError`.
+- A pager of your own whose `counts_pages` is no `bool` (`counts_pages = 1`) was walked as one that does not count its
+  pages, since the walk read `counts_pages is True`: the repeated-body loop guard was off, and a server that ignores
+  the paging ran the walk to `max_pages=`. It now raises `TypeError` from `paginate`, naming `Class.counts_pages` and
+  the type it got: write `counts_pages: ClassVar[bool] = True`.
+- A `BodyCursor` or `BodyOffset` `put=` that changed the body it was handed changed the caller's `payload=` under the
+  walk, though the guide said it never is: one that sets the key and hands the dict back (`body["cursor"] = cursor;
+  return body`), and one that edits a dict nested in a shallow copy (`new = {**body}; new["filters"]["cursor"] =
+  cursor`). Each iteration of a walk starts from that payload, so iterating the same walk again started at the later
+  cursor: against a real server its first pages were skipped silently, and on a fake it ended as a pagination loop
+  naming no cause. The walk now hands each `put` a deep copy of the body it builds on, so the caller's `payload=` is
+  never changed, whatever `put` does, and either spelling walks every page. A body `copy.deepcopy` cannot copy, such
+  as one holding a lock, now fails the walk at its second page with the `TypeError` `copy.deepcopy` raises.
+- The pagination guide said to leave the writer out of a `Cursor` or `Offset` walk of POSTs whose body is builtins,
+  sent as JSON, which runs but does not type-check: `Cursor(reader(Page), ...)` is a `Cursor[Item, Page, None]`, a
+  pager of GETs, so ty refuses it beside `payload={"q": "a"}`. The guide and the `Cursor` and `Offset` docstrings now
+  say to name the body's type in the pager's, building a `Cursor[Item, Page, dict[str, object]]`, and to pass a body
+  of that type.
+
 ## [0.15.0] - 2026-11-29
 
 Security and data-integrity fixes from a fresh review of 0.14.0, each present since 0.13.x. An auth's retry after a

@@ -78,6 +78,27 @@ def test_an_oauth_grants_own_credential_is_redacted(name: str) -> None:
     assert sanitize_url(url) == f"https://login.example.test/token?{name}=***&scope=read"
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "otp",
+        "OTP",
+        "otp_code",
+        "otpToken",
+        "totp",
+        "one_time_password",
+        "passcode",
+        "mfa_code",
+        "verification_code",
+    ],
+)
+def test_a_one_time_code_is_redacted(name: str) -> None:
+    """Redact the one-time code a verification endpoint takes, under each name it goes by: it showed as it was sent."""
+    assert sanitize_url(f"https://api.example.test/verify?user=1&{name}=123456") == (
+        f"https://api.example.test/verify?user=1&{name}=***"
+    )
+
+
 def test_a_parameter_named_code_is_kept() -> None:
     """Keep ``code``, though an authorization code rides under it: the name is far too common to redact everywhere.
 
@@ -129,6 +150,10 @@ def test_redact_secrets_replaces_secret_pairs_in_free_text() -> None:
         ("123=x", "123=x"),
         ("é=x", "é=x"),
         ("token= token=x", "token= token=***"),
+        ("BearerAuth(token=) takes the token alone", "BearerAuth(token=) takes the token alone"),
+        ("Minted(token=)", "Minted(token=)"),
+        ("token=)x", "token=***"),
+        ("(token=abc)", "(token=***"),
     ],
 )
 def test_a_pair_name_starts_at_the_first_ascii_letter_of_its_word(text: str, expected: str) -> None:
@@ -137,7 +162,9 @@ def test_a_pair_name_starts_at_the_first_ascii_letter_of_its_word(text: str, exp
     A word is a run of letters, digits, ``_`` and ``-``. What precedes the first ASCII letter (``_``, a digit, ``-``,
     a non-ASCII letter) is kept in front of the name; a word that starts with another ASCII letter (``xtoken``) is a
     name of its own, and a value runs to the next ``&``, space or quote, so ``a=btoken=x`` holds one pair. A word with
-    no ASCII letter (``123``, ``é``) holds no name, and a pair with an empty value (``token=``) is not one.
+    no ASCII letter (``123``, ``é``) holds no name, and a pair with an empty value (``token=``), or with only the
+    ``)`` that closes the parentheses around it (``BearerAuth(token=)``), is not one: it was shown as
+    ``BearerAuth(token=***``. A ``)`` that ends a value is masked with it, since a credential may end in one.
     """
     assert redact_secrets(text) == expected
 

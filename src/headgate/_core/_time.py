@@ -21,6 +21,9 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iter
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+
+# What functools.cache and functools.lru_cache build, a type functools does not export.
+from functools import _lru_cache_wrapper
 from typing import Final, Protocol, cast, final
 
 from headgate._core._kinds import callable_name, check_callable, check_kind, sealed
@@ -32,6 +35,7 @@ __all__ = [
     "Sleep",
     "Timing",
     "asyncio_sleep",
+    "check_async",
     "current_timing",
     "is_async",
     "keep_deadline",
@@ -54,10 +58,15 @@ class Clock(Protocol):
 
 
 class Sleep(Protocol):
-    """Wait *seconds* without blocking the event loop."""
+    """Wait *seconds* without blocking the event loop: an ``async def``, or an object whose ``__call__`` is one.
+
+    The type takes any function that returns an awaitable, but ``Timing(sleep=)`` takes only one whose call makes a
+    coroutine: a plain ``def`` that returns ``asyncio.sleep(seconds)`` raises ``TypeError``, so write it as an
+    ``async def``.
+    """
 
     def __call__(self, seconds: float, /) -> Awaitable[None]:
-        """Return an awaitable that completes after *seconds*."""
+        """Return the coroutine that completes after *seconds*."""
         ...
 
 
@@ -104,27 +113,75 @@ def layers_of(function: Callable[..., object], *, unwrap: bool = True) -> Iterat
             return
 
 
+def _cache_of(layer: object) -> tuple[Callable[..., object], str] | None:
+    """Return what *layer* keeps the answers of, and its name, when it is a functools cache or a method of one."""
+    cache = getattr(layer, "__func__", layer)
+    if not isinstance(cache, _lru_cache_wrapper):
+        return None
+    # functools.cache is lru_cache(maxsize=None): nothing but the size tells the two apart.
+    unbounded = cache.cache_parameters()["maxsize"] is None
+    return cache.__wrapped__, "functools.cache" if unbounded else "functools.lru_cache"
+
+
+def _judged(layer: object) -> bool | None:
+    """Return whether *layer*, as it is, is async, or ``None`` for a plain layer, which is judged by what it calls."""
+    if inspect.iscoroutinefunction(layer):
+        return True
+    if inspect.isgeneratorfunction(layer) or inspect.isasyncgenfunction(layer) or _cache_of(layer) is not None:
+        return False
+    return None
+
+
+def _calls(function: Callable[..., object], *, unwrap: bool) -> Iterator[object]:
+    """Yield each layer of *function* (:func:`layers_of`), each followed by the layers of what Python calls it through.
+
+    That is its class's ``__call__``, and a method's function's: a plain function's is a slot wrapper, which decides
+    nothing, while a decorator written as a class has one of its own, a coroutine function, say.
+    """
+    for layer in layers_of(function, unwrap=unwrap):
+        yield layer
+        called = layer.__func__ if inspect.ismethod(layer) else layer
+        yield from layers_of(type(called).__call__, unwrap=unwrap)
+
+
 def is_async(function: Callable[..., object], *, unwrap: bool) -> bool:
     """Return whether calling *function* makes a coroutine, which only awaiting runs: whether it, or what it calls, is.
 
-    Each layer (:func:`layers_of`) is judged as it is, before what it wraps: a coroutine function, a method of one, or
-    an object whose class's ``__call__`` is one, which is what Python calls, is async, whatever it wraps (an async
-    wrapper that runs a blocking function in a thread, say); a generator function of either kind is not, whatever it
-    wraps. Only a layer that is neither is judged by the next: a ``functools.partial``'s function, which it calls as it
-    is, and with *unwrap* the function a plain wrapper calls, so a sleep or a resolver behind a logging decorator is the
-    async function it decorates. Without, a plain wrapper is not async, since it may hand the coroutine to a task. A
-    class is not, since calling it builds an instance, whatever its own ``__call__``.
+    Each layer (:func:`layers_of`) is judged as it is, before what it wraps: a coroutine function, or a method of one,
+    is async, whatever it wraps (an async wrapper that runs a blocking function in a thread, say); a generator function
+    of either kind is not, whatever it wraps, nor is a ``functools.cache`` (or ``lru_cache``), which hands every equal
+    call the coroutine the first one made. An object is called through its class's ``__call__``, which is what Python
+    calls, and a method through its function's, a decorator written as a class included, and their layers are judged by
+    the same rules. Only a layer that is none of these is judged by the next: a ``functools.partial``'s function, which
+    it calls as it is, and with *unwrap* the function a plain wrapper calls, so a sleep or a resolver behind a logging
+    decorator is the async function it decorates. Without, a plain wrapper is not async, since it may hand the
+    coroutine to a task. A class is not, since calling it builds an instance, whatever its own ``__call__``.
     """
-    for layer in layers_of(function, unwrap=unwrap):
-        if inspect.iscoroutinefunction(layer):
-            return True
-        if inspect.isgeneratorfunction(layer) or inspect.isasyncgenfunction(layer):
-            return False
-        if not inspect.isroutine(layer) and any(
-            inspect.iscoroutinefunction(call) for call in layers_of(type(layer).__call__, unwrap=unwrap)
-        ):
-            return True
-    return False
+    deciding = next((layer for layer in _calls(function, unwrap=unwrap) if _judged(layer) is not None), None)
+    return _judged(deciding) is True
+
+
+def check_async(option: str, function: Callable[..., object], wanted: str, *, harm: str) -> None:
+    """Refuse *function* for *option* unless calling it makes a coroutine (:func:`is_async`, unwrapped).
+
+    :raises TypeError: naming *option*, what it takes (*wanted*) and *function*: an async function behind a
+        ``functools.cache`` or ``lru_cache`` anywhere among its layers, an async decorator over it included, whose
+        coroutine an equal call gets again, spent, or else a function that is not async, whose *harm* it says.
+    """
+    name = callable_name(function)
+    for layer in _calls(function, unwrap=True):
+        if (cache := _cache_of(layer)) is None:
+            continue
+        cached, kind = cache
+        if is_async(cached, unwrap=True):
+            msg = (
+                f"{option}= takes {wanted} (got {name}, behind {kind}): {kind} caches the coroutine a call makes, "
+                "which can be awaited once"
+            )
+            raise TypeError(msg)
+    if not is_async(function, unwrap=True):
+        msg = f"{option}= takes {wanted} (got {name}, which is not async): {harm}"
+        raise TypeError(msg)
 
 
 @final
@@ -140,7 +197,8 @@ class Timing:
     * ``random``: the draw a backoff's jitter is made from.
 
     :raises TypeError: for a field that cannot be called, and a sleep that is not async, such as ``time.sleep``, which
-        would block the event loop at the first wait and then fail, its result awaited.
+        would block the event loop at the first wait and then fail, its result awaited, or that is behind a
+        ``functools.cache``, which hands a second wait of the same seconds the coroutine the first one awaited.
     """
 
     clock: Clock = field(default=time.monotonic)
@@ -153,13 +211,7 @@ class Timing:
         check_callable("clock", self.clock, "a function returning monotonic seconds, such as time.monotonic")
         sleep_wanted = "an async function of seconds, such as asyncio.sleep"
         check_callable("sleep", self.sleep, sleep_wanted)
-        if not is_async(self.sleep, unwrap=True):
-            name = callable_name(self.sleep)
-            msg = (
-                f"sleep= takes {sleep_wanted} (got {name}, which is not async): a sync sleep would block the event "
-                "loop at every wait"
-            )
-            raise TypeError(msg)
+        check_async("sleep", self.sleep, sleep_wanted, harm="a sync sleep would block the event loop at every wait")
         check_callable("wall_clock", self.wall_clock, "a function returning Unix seconds, such as time.time")
         check_callable("random", self.random, "a function returning a draw in [0, 1), such as random.random")
 

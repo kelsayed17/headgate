@@ -21,13 +21,14 @@ A reader's shape errors (a :class:`~headgate.errors.DecodeError`, or a ``ValueEr
 from code over ``response.json()``, or nesting too deep to parse) become ``ResponseParseError`` on a 2xx.
 """
 
+import annotationlib
 import codecs
 import functools
 import inspect
 import json
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from types import MappingProxyType
 from typing import Final, NoReturn, cast, final, override
 
@@ -57,6 +58,7 @@ __all__ = [
     "as_events",
     "as_json",
     "as_text",
+    "async_kind",
     "body_reader",
     "check_reader",
     "nothing",
@@ -91,9 +93,12 @@ class Reader[T]:
         """Wrap *read*, the function that turns a response into a value, under *name* or *read*'s own.
 
         :raises TypeError: for a *read* that cannot be called, and for a class, here rather than at the first
-            response: ``Reader(str)`` would return the response's ``repr``; for a coroutine function, or an object
-            whose ``__call__`` is one, which would return a coroutine in place of the value; and for a *name* that is
-            not a ``str``.
+            response: ``Reader(str)`` would return the response's ``repr``; for a coroutine function or an async
+            generator function, or an object whose ``__call__`` is one, which would return a coroutine or an async
+            generator in place of the value; for a function its signature says cannot be called with the response
+            alone (``lambda: 1``, or one that requires a second argument), which would fail every body as the
+            server's, judged as it is called: a decorator's wrapper by its own signature; and for a *name* that is not
+            a ``str``.
         """
         if isinstance(read, type):
             fallback = f"for a class built from a response, write Reader(lambda r: {read.__name__}(r))"
@@ -103,15 +108,21 @@ class Reader[T]:
             # Anything not callable is an instance, so its type's name is what _kinds would print.
             msg = f"Reader takes a function of the response (got {type(read).__name__})"
             raise TypeError(msg)
-        _refuse_coroutine("Reader", "a function of the response", read)
+        _refuse_async("Reader", "a function of the response", read)
+        _refuse_unbindable("Reader", "a function of the response", "the response", read)
         check_kind("name", name, (str, type(None)), "the name its repr shows, a str, or None for the function's")
         # Private, so the type parameter stays covariant: a Reader[Order] is a Reader[Order | None].
         self._read = read
         self._name = _name_of(read) if name is None else name
 
     def __call__(self, response: httpx2.Response, /) -> T:
-        """Return what the wrapped function reads from *response*."""
-        return self._read(response)
+        """Return what the wrapped function reads from *response*.
+
+        :raises TypeError: for a coroutine the function returned, as a ``def`` that returns what an ``async def`` it
+            calls returns does: closed unrun, since nothing awaits it, and raised as the caller's bug, which the client
+            raises as it is, never as a body of the wrong shape.
+        """
+        return _not_a_coroutine(self._name, self._read(response))
 
     @override
     def __repr__(self) -> str:
@@ -195,26 +206,79 @@ def _name_of(read: object) -> str:
     return name if isinstance(name, str) else type(target).__name__
 
 
-def _refuse_coroutine(where: str, wanted: str, read: object) -> None:
-    """Refuse *read*, given to *where*, when it is a coroutine function or an object whose ``__call__`` is one.
+#: Why a reader, or a function it calls, is refused for being async.
+_SYNCHRONOUS: Final = (
+    "readers are synchronous functions of the response, called once its body has arrived and never awaited: "
+    "write def, not async def"
+)
+
+
+def async_kind(function: object) -> str | None:
+    """Return what *function* is, for a refusal, when calling it makes a coroutine or an async generator; else ``None``.
+
+    That is a coroutine function or an async generator function (an ``async def``, yielding or not), a
+    ``functools.partial`` of one, or an object whose class's ``__call__`` is one: what a caller that never awaits
+    cannot use.
+    """
+    # Calling an object runs its class's __call__; a class's own __call__ is its instances', not what calling it runs.
+    call = type(function).__call__
+    if inspect.iscoroutinefunction(function):
+        return f"the coroutine function {_name_of(function)}"
+    if inspect.isasyncgenfunction(function):
+        return f"the async generator function {_name_of(function)}"
+    if inspect.iscoroutinefunction(call):
+        return f"{type(function).__name__}, whose __call__ is a coroutine function"
+    if inspect.isasyncgenfunction(call):
+        return f"{type(function).__name__}, whose __call__ is an async generator function"
+    return None
+
+
+def _refuse_async(where: str, wanted: str, read: object) -> None:
+    """Refuse *read*, given to *where*, when calling it makes a coroutine or an async generator (:func:`async_kind`).
 
     A reader is called once the body has arrived, and never awaited, so an ``async def`` one returned a coroutine in
-    place of its value, which Python then warned was never awaited.
+    place of its value, which Python then warned was never awaited, and one that yields an async generator.
 
     :raises TypeError: naming *where*, what it takes (*wanted*) and what it got.
     """
-    if inspect.iscoroutinefunction(read):
-        got = f"the coroutine function {_name_of(read)}"
-    # Calling an object runs its class's __call__; a class's own __call__ is its instances', not what calling it runs.
-    elif inspect.iscoroutinefunction(type(read).__call__):
-        got = f"{type(read).__name__}, whose __call__ is a coroutine function"
-    else:
+    if (got := async_kind(read)) is not None:
+        msg = f"{where} takes {wanted} (got {got}): {_SYNCHRONOUS}"
+        raise TypeError(msg)
+
+
+def _refuse_unbindable(where: str, wanted: str, alone: str, function: Callable[..., object]) -> None:
+    """Refuse *function*, given to *where*, when its signature says *alone*, one value, cannot be passed to it alone.
+
+    Such a function (``lambda: 1``, or one that requires a second argument) raised ``TypeError`` at every call, which
+    the client reads as a body of the wrong shape, so every body failed as the server's. It is judged as it is called:
+    a decorator's wrapper by its own signature, not that of the function it wraps (where ``functools.wraps`` points
+    ``inspect.signature``), since the wrapper may supply the rest. One Python reads no signature of is taken.
+
+    :raises TypeError: naming *where*, what it takes (*wanted*), and *function* with why *alone* does not bind to it.
+    """
+    try:
+        # As written: evaluating the annotations would fail on a name imported only for type checking.
+        signature = inspect.signature(function, follow_wrapped=False, annotation_format=annotationlib.Format.STRING)
+    except TypeError, ValueError:  # Python reads no signature of it, as of some builtins: calling it checks.
         return
-    msg = (
-        f"{where} takes {wanted} (got {got}): readers are synchronous functions of the response, called once its body "
-        "has arrived and never awaited: write def, not async def"
-    )
-    raise TypeError(msg)
+    try:
+        signature.bind(None)
+    except TypeError as exc:
+        msg = f"{where} takes {wanted}, called with {alone} alone (got {_name_of(function)}: {exc})"
+        raise TypeError(msg) from None
+
+
+def _not_a_coroutine[V](name: str, value: V) -> V:
+    """Return *value*, what the reader *name* read, refusing a coroutine, which nothing awaits: it is closed unrun.
+
+    :raises TypeError: marked as a reader's misuse, saying the reader is async: the caller's bug, which the client
+        raises as it is, never as a body of the wrong shape.
+    """
+    if isinstance(value, Coroutine):
+        value.close()
+        msg = f"Reader({name}) is async (it returned a coroutine): {_SYNCHRONOUS}"
+        raise reader_misuse(msg)
+    return value
 
 
 #: Statuses that mean "we could not ask", never an answer about the request: our own credentials (401, 407), and the
@@ -473,12 +537,16 @@ def body_reader[T](
     code about the subject (an unknown instrument, a rejected order) in the value for the caller.
 
     :raises TypeError: for a *decode* or a ``refuse`` that cannot be called, an ``empty`` that is not ``bytes``, a
-        *decode* that is a coroutine function, or an object whose ``__call__`` is one, since a reader is never awaited,
-        and a *decode* that is a class or a type that would misread every body, saying which reader to write:
-        ``body_reader(str)`` would return the body's ``repr``, a model class would hold the bytes, and ``bool``,
-        ``tuple``, ``set`` and ``frozenset``, and a class of your own that keeps a builtin's constructor
-        (``class Symbol(str)``), would read the bytes as those builtins do. A class built from the bytes, such as
-        ``io.BytesIO``, ``int`` or an enum of bytes, is taken.
+        *decode* or a ``refuse`` that is a coroutine function or an async generator function, or an object whose
+        ``__call__`` is one, since a reader is never awaited; a *decode* that is a :class:`Reader`, which reads the
+        whole response, saying to pass it as ``expect=`` itself; a *decode* that is a class or a type that would
+        misread every body, saying which reader to write: ``body_reader(str)`` would return the body's ``repr``, a
+        model class would hold the bytes, and ``bool``, ``tuple``, ``set`` and ``frozenset``, and a class of your own
+        that keeps a builtin's constructor (``class Symbol(str)``), would read the bytes as those builtins do; and a
+        *decode* the bytes alone, or a ``refuse`` the value alone, cannot be passed to, as its signature says, judged as
+        :class:`Reader` judges its function. A class built from the bytes, such as ``io.BytesIO``, ``int`` or an enum of
+        bytes, is taken. A *decode* that returns a coroutine raises ``TypeError`` when it reads a body, before
+        ``refuse`` sees the value, and the coroutine is closed unrun.
     """
     return _body_reader(decode, empty=empty, refuse=refuse, name=_name_of(decode))
 
@@ -496,24 +564,33 @@ def _body_reader[T](
     :raises TypeError: as :func:`body_reader` documents.
     """
     check_callable("body_reader(decode)", decode, "a function of the body's bytes")
-    _refuse_coroutine("body_reader(decode)", "a function of the body's bytes", decode)
+    if isinstance(decode, Reader):
+        msg = (
+            f"body_reader(decode) takes a function of the body's bytes (got {decode!r}, a reader of the whole "
+            "response): pass it as expect= itself"
+        )
+        raise TypeError(msg)
+    _refuse_async("body_reader(decode)", "a function of the body's bytes", decode)
     if (hint := _misreading_hint(decode)) is not None:
         if decode is bytes and refuse is not None:
             # as_bytes takes no refuse=, so the bytes are read with a function that hands them on as they are.
             hint = "write body_reader(lambda content: content, refuse=...) to check the body's bytes"
         msg = f"body_reader(decode) takes a function of the body's bytes (got {named(decode)}): {hint}"
         raise TypeError(msg)
+    _refuse_unbindable("body_reader(decode)", "a function of the body's bytes", "the bytes", decode)
     check_kind("empty", empty, (bytes, type(None)), "the bytes an empty body is read as, or None")
     if refuse is not None:
-        check_callable(
-            "refuse", refuse, "a function of the decoded value, returning a RefusedError or None to accept it"
-        )
+        checks = "a function of the decoded value, returning a RefusedError or None to accept it"
+        check_callable("refuse", refuse, checks)
+        _refuse_async("refuse=", checks, refuse)
+        _refuse_unbindable("refuse=", checks, "the decoded value", refuse)
 
     def _read(resp: httpx2.Response, /) -> T:
         content = resp.content
         if empty is not None and not content.strip():
             content = empty
-        value = decode(content)
+        # Before refuse=, which would read a coroutine as the value.
+        value = _not_a_coroutine(name, decode(content))
         if refuse is not None and (refused := refuse(value)) is not None:
             if not isinstance(refused, RefusedError):
                 msg = f"refuse= returns a RefusedError, or None to accept the value (got {named(refused)})"

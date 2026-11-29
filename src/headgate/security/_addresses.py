@@ -36,10 +36,15 @@ def deciders(part: object) -> tuple[object, ...]:
     return (part,)
 
 
-#: Resolves a host name and port to the IP addresses (as text) a connection may be made to, in preference order.
+#: Resolves a host name and port to the IP addresses (as text) a connection may be made to, in preference order. It is
+#: an ``async def``, or an object whose ``__call__`` is one: the type takes any function that returns an awaitable, but
+#: ``SecurityOptions(resolver=)`` refuses a plain ``def`` returning a coroutine with ``TypeError``. A name it cannot
+#: resolve raises ``OSError`` (``socket.gaierror``), which fails the call as a network failure; anything else it raises
+#: (a DNS library's own error) fails the call as it is.
 type Resolver = Callable[[str, int], Awaitable[Sequence[str]]]
 
-#: Returns why an address (as text) may not be connected to, or ``None`` when it may.
+#: Returns why an address (as text) may not be connected to, or ``None`` when it may. It is a plain ``def``: the guard
+#: calls it without awaiting.
 type AddressCheck = Callable[[str], str | None]
 
 type _Address = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -178,15 +183,21 @@ class AddressGuard:
         What the check raises is raised as it is.
 
         :raises ForbiddenDestinationError: when any address is refused.
-        :raises TypeError: for a check returning neither a reason (a ``str``) nor ``None`` (a ``bool``, whose
-            ``False`` would refuse as surely as ``True``), naming ``SecurityOptions(check=...)``.
+        :raises TypeError: for a check returning neither a reason (a ``str`` that is not blank) nor ``None`` (a
+            ``bool``, whose ``False`` would refuse as surely as ``True``, or a coroutine, which is closed unrun),
+            naming ``SecurityOptions(check=...)``.
         """
         for address in addresses:
             reason: object = self._check(address)
             if reason is None:
                 continue
             if not isinstance(reason, str):
+                if isinstance(reason, types.CoroutineType):
+                    reason.close()  # unrun, so Python warns of no coroutine never awaited
                 msg = f"{_REASON_WANTED} (got {named(reason)})"
+                raise TypeError(msg)
+            if not reason.strip():
+                msg = f"{_REASON_WANTED} (got {reason!r}, which is blank)"
                 raise TypeError(msg)
             where = "is" if _ip_literal(host) is not None else f"resolves to {address}, which is"
             msg = f"refused to connect to {host}: it {where} a {reason} address"

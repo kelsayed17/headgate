@@ -68,6 +68,7 @@ flavor is changing one import. This page is generated from each module's `__all_
 | `DEFAULT_MAX_EVENT_SIZE` | `from headgate.streaming import DEFAULT_MAX_EVENT_SIZE` |
 | `DeprecationNoticed` | `from headgate.events import DeprecationNoticed` |
 | `DropMidBody` | `from headgate.testing import DropMidBody` |
+| `DropMidResponse` | `from headgate.testing import DropMidResponse` |
 | `EncodedBody` | `from headgate import EncodedBody` |
 | `ErrorDetails` | `from headgate.errors import ErrorDetails` |
 | `Event` | `from headgate.events import Event` |

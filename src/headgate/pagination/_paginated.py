@@ -15,8 +15,8 @@ import httpx2
 from headgate._core import check_callable, check_int, check_kind, sealed
 from headgate._errors import ClientError
 from headgate._failures import loggable_url, shorten
-from headgate._request_body import EncodedBody
-from headgate._url import redact_secrets
+from headgate._request_body import EncodedBody, wire_pairs
+from headgate._url import redact_secrets, with_query_pairs, without_query_names
 from headgate.errors import ForbiddenDestinationError, PageLimitError
 from headgate.pagination._pager import (
     ITEMS,
@@ -25,6 +25,7 @@ from headgate.pagination._pager import (
     WritingPager,
     items_hook,
     refuse_mapping,
+    refuse_text,
     returned,
     written,
 )
@@ -70,6 +71,8 @@ def check_page_budget(max_pages: int | None, on_limit: OnLimit) -> None:
 #: What a pager's own ``first`` and ``next_page`` return, for the refusal of anything else.
 _FIRST: Final = "the first page's request, a PageRequest, such as the one it was given"
 _NEXT: Final = "the next page's request, a PageRequest, such as PageRequest(url), or None after the last page"
+#: What a pager's ``counts_pages`` is, for the refusal of anything else.
+_COUNTS: Final = "a bool, such as counts_pages: ClassVar[bool] = True for a pager that counts its pages"
 
 
 def first_request[I, P, B](pager: Pager[I, P, B], request: PageRequest[B]) -> PageRequest[B]:
@@ -218,7 +221,9 @@ class PageWalk[I, P, B]:
         self._on_limit = on_limit
         # A page is remembered by the body it sends: the bytes the writer encodes, as the walk's fetch encodes them.
         self._write = pager.write if isinstance(pager, WritingPager) else None
-        self._counts = getattr(pager, "counts_pages", False) is True
+        counts = getattr(pager, "counts_pages", False)
+        check_kind(f"{type(pager).__name__}.counts_pages", counts, bool, _COUNTS)
+        self._counts: bool = counts
         self._given_items = items_hook(pager)
         # The items of a page the loop guard looked into, by the page's id, until the walk moves past the page.
         self._held: dict[int, Iterable[I]] = {}
@@ -251,6 +256,7 @@ class PageWalk[I, P, B]:
         # A built-in strategy's page_items has already refused an items= whose return it cannot count, naming items=.
         hook = f"{type(self._pager).__name__}.page_items()"
         returned(hook, items, Iterable, ITEMS, optional=False)
+        refuse_text(hook, items, ITEMS)
         refuse_mapping(hook, items, ITEMS)
         if not isinstance(items, Iterator):
             return items, next(iter(items), _NO_ITEM) is not _NO_ITEM
@@ -288,9 +294,9 @@ class PageWalk[I, P, B]:
                 if self._counts and has_items and not bodies.add(response.content):
                     raise self._repeat_error(request, fetched, response)
                 try:
-                    request = self._next_page(page, items, request, response)
-                    if request is not None:
-                        request = _resolved(request, response)
+                    following = self._next_page(page, items, request, response)
+                    # The request that fetched the page stays the one an unusable next URL is named by.
+                    request = None if following is None else _resolved(following, response)
                 except httpx2.InvalidURL as exc:
                     raise self._invalid_error(request, fetched, exc) from exc
                 del response
@@ -342,6 +348,8 @@ def _resolved[B](request: PageRequest[B], response: httpx2.Response) -> PageRequ
 
     :raises ForbiddenDestinationError: for a plain ``http`` URL after an ``https`` page, which would send the next
         request (its credentials and cursor) in cleartext.
+    :raises httpx2.InvalidURL: for a URL with no host or a scheme other than http and https (``file:``, ``mailto:``,
+        ``ftp:``), the server's bad data, which the walk raises as a ``ClientError`` naming the page.
     """
     if isinstance(request.url, httpx2.URL):
         target = request.url
@@ -353,12 +361,26 @@ def _resolved[B](request: PageRequest[B], response: httpx2.Response) -> PageRequ
     if response.url.scheme == "https" and url.scheme == "http":
         msg = f"refused to follow a next page from https to {loggable_url(str(url))}"
         raise ForbiddenDestinationError(msg)
+    if url.scheme not in {"http", "https"} or not url.host:
+        where = "" if url.host else " and no host"
+        msg = (
+            f"{loggable_url(str(url))!r} has the scheme {url.scheme!r}{where}, where a walk fetches only http and "
+            "https URLs with a host"
+        )
+        raise httpx2.InvalidURL(msg)
     return replace(request, url=url)
 
 
 def _loggable[B](request: PageRequest[B]) -> str | None:
-    """Return *request*'s URL as safe to log, or ``None`` for a template, which has no single URL."""
-    return loggable_url(str(request.url)) if isinstance(request.url, str | httpx2.URL) else None
+    """Return *request*'s URL with its params merged in, as a verb sends them, safe to log; ``None`` for a template.
+
+    A template has no single URL. The params carry the cursor or offset that tells one page's request from another's.
+    """
+    if not isinstance(request.url, str | httpx2.URL):
+        return None
+    params = request.params or {}
+    url = with_query_pairs(without_query_names(httpx2.URL(request.url), params), wire_pairs(params))
+    return loggable_url(str(url))
 
 
 @final

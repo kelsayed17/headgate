@@ -29,8 +29,14 @@ the `DecodeError`, so a traceback or `logger.exception` cannot repeat it either.
 itself, for the functions below.
 
 Each also refuses, with `TypeError` where the reader or writer is built, a type it cannot decode or encode:
-`headgate.msgspec.reader` of a pydantic model points to `headgate.pydantic.reader` (and a writer to its `writer`), and
-either flavor names a plain class it has no way to build.
+`headgate.msgspec.reader` of a pydantic model points to `headgate.pydantic.reader` (and a writer to its `writer`),
+either flavor names a plain class it has no way to build, and both refuse a type's name, a string such as
+`reader("Order")`, wherever the type expression holds one (`reader(list["Order"])`), saying to write the type itself;
+a `Literal`'s strings and an `Annotated`'s string metadata are values, and are taken. A writer given a value of a
+class its library cannot encode raises
+`TypeError` naming the writer and the class, in either flavor, with the library's error chained, as `to_builtins` names
+a class it cannot convert; a failure that names no class, such as a serializer of your own that raises, is raised as
+the library raised it.
 
 ## Any codec, the same way
 
@@ -51,17 +57,30 @@ A codec is any object with five members, the `Codec` protocol:
 
 | Member | What it is |
 | --- | --- |
-| `media_type` | what its bytes are: the `Content-Type` a writer sends |
+| `media_type` | what its bytes are: the `Content-Type` a writer sends, so text a header can carry |
 | `errors` | what it raises for malformed or mistyped bytes, as `except` takes it, turned into `DecodeError` |
 | `decoder(Type)` | a function reading bytes into `Type`, built once per type; `TypeError` for a type it cannot decode |
-| `encoder(Type)` | a function writing a value of `Type` as bytes, built once per type |
-| `describe(error)` | a message for one of `errors` that never quotes the input, which may hold a credential |
+| `encoder(Type)` | a function writing a value of `Type` as `bytes`, built once per type |
+| `describe(error)` | a message for one of `errors`, a `str` that never quotes the input, which may hold a credential |
 
 The protocol is runtime-checkable: `isinstance(value, Codec)` asks whether a value has the five members, and
 `reader_for`, `writer_for`, `decode_with` and `check_codec` raise `TypeError` naming `codec=` for one that lacks any.
 A reader catches the codec's `errors` with `except`, so they raise it too, naming them, for what `except` does not take:
 a list (write a tuple), or anything but exception classes, such as a name or a class that is no exception. One
 exception class alone is taken, as `except` takes it.
+
+Every member, and every function `decoder` and `encoder` build, is synchronous: readers and writers call them and never
+await. A member that breaks the protocol raises `TypeError` naming it as it was called, such as
+`MyCodec.decoder(list[Order])`, never `ResponseParseError` or an option you did not write:
+
+- a `decoder` or an `encoder` that is async, returns no function (a forgotten `return`) or returns an async one, where
+  the reader or the writer is built;
+- a `media_type` that is not a `str`, where the writer is built, or `ValueError` for one that is empty or holds a line
+  break, a NUL or a character outside ASCII;
+- an encoder's function that writes anything but `bytes`, text included, when the writer is called;
+- a `describe` that raises, or returns anything but a `str`, at the first error it describes, which a call raises as it
+  is. What it raised is chained, so the traceback shows where it failed, but not the codec's error it was describing,
+  which may quote the body.
 
 A codec handles the built-in containers too, `dict`, `list` and the scalars inside them, besides its own record
 types: `reader_for(..., allow_empty_body=True)` encodes an empty `list[object]` when it builds the reader, and
@@ -149,7 +168,9 @@ NEW_INVOICE = writer_for(CODEC, Invoice)
 depends on.
 
 A writer is a function of a value returning an `EncodedBody`: the bytes and the `Content-Type` they are sent with,
-`application/json` unless it names another. A body written without a codec is a plain function of that shape:
+`application/json` unless it names another. `EncodedBody` raises `ValueError` where it is built for a `content_type`
+that is empty or blank, or that no header can carry, as a codec's `media_type` is refused. A body written without a
+codec is a plain function of that shape:
 
 <!-- docs-test: run -->
 ```python
@@ -190,9 +211,9 @@ def test_the_codec_keeps_headgates_promises() -> None:
 It raises `AssertionError` naming the first promise broken:
 
 - `media_type` is a media type;
+- a value it writes reads back equal;
 - `decoder()` raises `TypeError` for a class it cannot decode, so a reader of a type the codec does not support fails
   where it is built, not at its first body as an unreadable response;
-- a value it writes reads back equal;
 - a string where an `int` is declared is refused, not coerced;
 - a body cut short at its middle is refused, so a codec whose bodies end in a newline passes;
 - each refusal raises one of `errors`, and neither its description nor its traceback (chained errors included)
@@ -201,4 +222,6 @@ It raises `AssertionError` naming the first promise broken:
   record whose `value` is a numeric string, `{"value": "1"}`, and an array where the record is declared are refused
   with one of `errors`, so a codec strict for the built-in containers cannot build its records unchecked.
 
-Every body it reads is one the codec wrote itself, so the check works for any format.
+A member that breaks the protocol, as listed [above](#bringing-your-own-library), raises the `TypeError` a reader or a
+writer of the codec raises, naming it: an encoder that writes text fails here, though a decode reads text as its UTF-8
+bytes. Every body it reads is one the codec wrote itself, so the check works for any format.

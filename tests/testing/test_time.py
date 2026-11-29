@@ -13,6 +13,7 @@ import functools
 import math
 import re
 import time
+from types import MethodType
 from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
 
@@ -473,6 +474,15 @@ def _yielding[**P, R](function: Callable[P, R]) -> Callable[P, Iterator[R]]:
     return yielding
 
 
+class _YieldingSleep:
+    """A sleep object whose async ``__call__`` is behind a sync generator: calling it makes a generator."""
+
+    @_yielding
+    async def __call__(self, seconds: float, /) -> None:
+        """Wait no time, were it ever awaited."""
+        await asyncio.sleep(0 * seconds)
+
+
 @pytest.mark.parametrize(
     ("sleep", "name"),
     [
@@ -482,7 +492,9 @@ def _yielding[**P, R](function: Callable[P, R]) -> Callable[P, Iterator[R]]:
         (_logged(time.sleep), "sleep"),
         (_blocking_looped, "_blocking_looped"),
         (_yielding(asyncio.sleep), "sleep"),
+        (_YieldingSleep(), "_YieldingSleep"),
         (mock.call, "_Call"),
+        (functools.cache(time.sleep), "sleep"),
     ],
     ids=[
         "time-sleep",
@@ -491,7 +503,9 @@ def _yielding[**P, R](function: Callable[P, R]) -> Callable[P, Iterator[R]]:
         "decorated-sync-function",
         "wrapper-loop",
         "generator-wrapping-an-async-function",
+        "object-whose-call-is-a-generator-wrapping-an-async-function",
         "attribute-for-anything",
+        "cached-sync-function",
     ],
 )
 def test_a_sleep_that_is_not_async_is_refused_where_the_timing_is_built(sleep: object, name: str) -> None:
@@ -499,6 +513,58 @@ def test_a_sleep_that_is_not_async_is_refused_where_the_timing_is_built(sleep: o
     message = (
         r"^sleep= takes an async function of seconds, such as asyncio\.sleep "
         rf"\(got {re.escape(name)}, which is not async\): a sync sleep would block the event loop at every wait$"
+    )
+    with pytest.raises(TypeError, match=message):
+        Timing(sleep=cast("Any", sleep))
+
+
+async def _waits_no_time(_self: object, seconds: float, /) -> None:
+    """Wait no time, as a method of whatever it is set on."""
+    await asyncio.sleep(0 * seconds)
+
+
+class _CachedWaits:
+    """Sleeps whose async function is behind ``functools.cache``: a method, and the object's own ``__call__``."""
+
+    wait = functools.cache(_waits_no_time)
+    __call__ = functools.cache(_waits_no_time)
+
+
+def _awaited[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap *function* in an async one that awaits it, as an async tracing decorator does with ``functools.wraps``."""
+
+    @functools.wraps(function)
+    async def awaited(*args: P.args, **kwargs: P.kwargs) -> R:
+        return await function(*args, **kwargs)
+
+    return awaited
+
+
+@pytest.mark.parametrize(
+    ("sleep", "name", "cache"),
+    [
+        (functools.cache(asyncio.sleep), "sleep", "functools.cache"),
+        (functools.lru_cache(maxsize=8)(asyncio.sleep), "sleep", "functools.lru_cache"),
+        (functools.partial(functools.cache(asyncio.sleep)), "partial(sleep)", "functools.cache"),
+        (_CachedWaits().wait, "_waits_no_time", "functools.cache"),
+        (_CachedWaits(), "_CachedWaits", "functools.cache"),
+        (_awaited(functools.cache(asyncio.sleep)), "sleep", "functools.cache"),
+    ],
+    ids=["cache", "lru-cache", "partial-of-a-cache", "cached-method", "object-whose-call-is-cached", "under-async"],
+)
+def test_an_async_sleep_behind_functools_cache_is_refused_where_the_timing_is_built(
+    sleep: object, name: str, cache: str
+) -> None:
+    """Refuse an async sleep behind a functools cache anywhere among its layers, naming the cache and why.
+
+    Each was taken, and a second wait of the same seconds raised ``cannot reuse already awaited coroutine``: the cache
+    hands back the coroutine its first call made. One under an async decorator was taken here too, and an
+    ``lru_cache`` was named ``functools.cache``.
+    """
+    message = (
+        r"^sleep= takes an async function of seconds, such as asyncio\.sleep "
+        rf"\(got {re.escape(name)}, behind {re.escape(cache)}\): {re.escape(cache)} caches the coroutine a call "
+        r"makes, which can be awaited once$"
     )
     with pytest.raises(TypeError, match=message):
         Timing(sleep=cast("Any", sleep))
@@ -536,17 +602,44 @@ class _DecoratedSleep:
         await asyncio.sleep(0 * seconds)
 
 
+class _Awaiting:
+    """A decorator written as a class, whose async ``__call__`` awaits the method it holds, bound as methods are."""
+
+    def __init__(self, method: Callable[..., Awaitable[None]]) -> None:
+        """Hold *method*."""
+        self._method = method
+
+    def __get__(self, instance: object, owner: type | None = None) -> Callable[..., Coroutine[Any, Any, None]]:
+        """Bind to *instance*, as a function does."""
+        return self if instance is None else MethodType(self, instance)
+
+    async def __call__(self, *args: object) -> None:
+        """Await the method."""
+        await self._method(*args)
+
+
+class _ClassDecoratedWaits:
+    """A sleep method behind a decorator written as a class: a method whose function is an async callable object."""
+
+    @_Awaiting
+    async def wait(self, seconds: float, /) -> None:
+        """Wait no time."""
+        await asyncio.sleep(0 * seconds)
+
+
 async def test_an_async_sleep_of_any_shape_is_taken_and_awaited() -> None:
     """Take every shape that makes a coroutine, and wait through each.
 
     An async callable object, a partial of one or of an async function, an async function or ``__call__`` behind a
-    plain decorator, whose ``functools.wraps`` wrapper names it, a partial of that, and a test clock's sleep. A
-    decorated one, and a partial of an async callable object, were refused.
+    plain decorator, whose ``functools.wraps`` wrapper names it, a partial of that, a method behind a decorator written
+    as a class, whose ``__call__`` is async, and a test clock's sleep. A decorated one, and a partial of an async
+    callable object, were refused, and a method behind a decorator class was refused until it was judged through it.
     """
     recorded = _AsyncSleep()
     clock = TestClock()
     partials = (functools.partial(recorded), functools.partial(_scaled, 0.0), functools.partial(_decorated))
-    for sleep in (recorded, *partials, _decorated, _DecoratedSleep(), clock.sleep, asyncio.sleep):
+    shapes = (recorded, *partials, _decorated, _DecoratedSleep(), _ClassDecoratedWaits().wait, clock.sleep)
+    for sleep in (*shapes, asyncio.sleep):
         await Timing(sleep=sleep).sleep(1.0)
     with instant_waits():
         await current_timing().sleep(1.0)

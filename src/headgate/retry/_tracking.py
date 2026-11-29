@@ -26,13 +26,18 @@ read again, so it is never refused.
 
 A transport that neither calls the trace nor reads the body stream (a custom or test transport) reports nothing, and
 the retry layer falls back to judging by the exception's type.
+
+This is the one place a client calls the network transport it was given, so it is where a transport of your own is
+judged by what its send returns: one that cannot be awaited, and a response over a sync stream, raise ``TypeError``
+naming the transport.
 """
 
+import inspect
 from typing import TYPE_CHECKING, Final, override
 
 import httpx2
 
-from headgate._core import BodyLengthError, CallContext, SendProgress, Slot, declared_length, progress_of
+from headgate._core import BodyLengthError, CallContext, SendProgress, Slot, declared_length, named, progress_of
 from headgate.retry._policy import REPLAYABLE_BODY
 
 if TYPE_CHECKING:
@@ -162,7 +167,7 @@ class SendTrackingTransport(httpx2.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         context = CallContext.find(request)
         if context is None:
-            return await self._transport.handle_async_request(request)
+            return await self._send(request)
         progress = progress_of(context)
         stream = request.stream
         chained = request.extensions.get(_TRACE)
@@ -172,7 +177,7 @@ class SendTrackingTransport(httpx2.AsyncBaseTransport):
         request.extensions[_TRACE] = _tracer(request, progress, chained)
         progress.mark_dispatched(context.remaining())
         try:
-            response = await self._transport.handle_async_request(request)
+            response = await self._send(request)
         finally:
             request.stream = stream
             if chained is None:
@@ -183,6 +188,34 @@ class SendTrackingTransport(httpx2.AsyncBaseTransport):
             # The origin's pushback, which records nothing: the wait it asks for is the client's (see
             # CallContext.earliest_send_left).
             progress.mark_throttled()
+        return response
+
+    async def _send(self, request: httpx2.Request) -> httpx2.Response:
+        """Send *request* on the network transport, the one place a client calls the transport it was given.
+
+        A plain ``def`` may return the coroutine of another transport's send (``super()``'s), so the call is judged by
+        what it returns, not by how it is written.
+
+        :raises TypeError: naming the transport, for a call that returns what cannot be awaited (a ``Response``, from a
+            ``def`` that answers at once), and for a response whose stream is not async, where httpx2 raised a bare
+            ``AssertionError``.
+        """
+        sending = self._transport.handle_async_request(request)
+        if not inspect.isawaitable(sending):
+            msg = (
+                f"the transport {type(self._transport).__qualname__} returned {named(sending)} from "
+                "handle_async_request, which cannot be awaited: write async def handle_async_request(self, request), "
+                "since the client awaits the response it returns"
+            )
+            raise TypeError(msg)
+        response = await sending
+        if not isinstance(response.stream, httpx2.AsyncByteStream):
+            msg = (
+                f"the transport {type(self._transport).__qualname__} answered with a response whose stream is "
+                f"{named(response.stream)}, not an httpx2.AsyncByteStream: build it with content=, text= or json=, or "
+                "over an httpx2.AsyncByteStream, since the client reads the body without blocking"
+            )
+            raise TypeError(msg)
         return response
 
     @override

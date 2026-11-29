@@ -7,7 +7,8 @@
 send with the next step of its schedule::
 
     FaultyTransport(schedule=[ConnectFail(), Respond(503, retry_after=1), DropMidBody(after_bytes=100),
-                              Slow(seconds=2), RefusedStream(), Respond(200, json={"ok": True})])
+                              Slow(seconds=2), RefusedStream(), DropMidResponse(Respond(content=b"id,price")),
+                              Respond(200, json={"ok": True})])
 
 It reports each send's progress the way httpx2's own transport does through its trace: a connection obtained marks
 the call's current attempt connected, and the request head is counted as written when it starts to go out. The body
@@ -17,11 +18,14 @@ it as a frozen :class:`FaultCall`: the step, the request line and headers, wheth
 wrote, and the response it returned, if any, with whether that was closed.
 """
 
+import asyncio
+import enum
 import math
 from collections.abc import AsyncIterator, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from decimal import Decimal
-from typing import Final, final, override
+from types import MemberDescriptorType
+from typing import Final, cast, final, override
 
 import h2.errors
 import h2.events
@@ -45,6 +49,7 @@ from headgate.retry._tracking import head_size
 __all__ = [
     "ConnectFail",
     "DropMidBody",
+    "DropMidResponse",
     "FaultCall",
     "FaultyTransport",
     "PoolFull",
@@ -80,33 +85,77 @@ _JSON_TAKES: Final = "json= takes builtins: dict, list, tuple, str, int, float, 
 _JSON_INSTEAD: Final = "convert the value with a flavor's to_builtins, or pass its encoded bytes as content="
 
 
+class _NoJson(enum.Enum):
+    """A :class:`Respond`'s ``json`` when it is given none, where ``None`` is JSON's ``null``."""
+
+    NO_JSON = "no JSON"
+
+    @override
+    def __repr__(self) -> str:
+        return "<no JSON>"
+
+
+#: ``Respond(json=)`` when it is given none: no JSON body.
+_NO_JSON: Final = _NoJson.NO_JSON
+
+
+@final
+class _HeaderLines:
+    """How a :class:`Respond` holds its ``headers``: the field's slot keeps their raw lines, a read builds them anew.
+
+    The lines are the name and value pairs as given, each repeated line kept, in a tuple, so a step pickles and
+    deep-copies whatever it was given. A read hands out an ``httpx2.Headers`` of them, its own, so an edit to it
+    changes nothing the step answers, and two steps compare as those do: names in any case, each line counted.
+    """
+
+    __slots__ = ("_slot",)
+
+    def __init__(self, slot: MemberDescriptorType) -> None:
+        """Keep the lines in *slot*, the one the dataclass made for the field."""
+        self._slot = slot
+
+    def __get__(self, step: object, owner: type | None = None) -> object:
+        """Return a new ``httpx2.Headers`` of *step*'s lines, or this when read off the class."""
+        if step is None:
+            return self
+        return httpx2.Headers(list(self._slot.__get__(step, owner)))
+
+    def __set__(self, step: object, headers: Mapping[str, str]) -> None:
+        """Refuse *headers* a response cannot carry, and keep their lines in *step*'s slot."""
+        check_headers("headers", headers)
+        self._slot.__set__(step, tuple(httpx2.Headers(headers).raw))
+
+
 @final
 @dataclass(frozen=True, slots=True)
 class Respond:
     """Answer with ``status_code``, ``headers``, and a body: ``json``, sent as ``application/json``, or ``content``.
 
-    ``status_code`` is an HTTP status, 100 to 599: any other raises ``ValueError``. ``retry_after`` adds a
-    ``Retry-After`` header with that many seconds, in plain digits: whole seconds as RFC 9110's delta-seconds, and a
-    fraction as a decimal, which headgate reads too. A negative or non-finite one raises ``ValueError``, and so does
-    one beside a ``Retry-After`` in ``headers``. ``json`` must be builtins JSON can carry, as a :class:`~headgate.Json`
-    body's value must: anything else raises ``TypeError``, and ``NaN``, an infinity or a value that holds itself
-    ``ValueError``, where the step is built. It is encoded each time the step answers, and sent as the ``Content-Type``
-    that ``headers`` sets, if it sets one (``application/problem+json``, say). A body is given one way: a ``json``
-    beside a ``content`` raises ``ValueError``.
+    Every field but ``status_code`` is given by keyword. ``status_code`` is an HTTP status, 100 to 599: any other
+    raises ``ValueError``. ``headers`` is held as the lines it was given, each repeated line kept, and read as a new
+    ``httpx2.Headers`` of them each time, so an edit to it, or to what was given, changes nothing the step answers.
+    ``retry_after`` adds a ``Retry-After`` header with that many seconds, in plain digits: whole seconds as RFC 9110's
+    delta-seconds, and a fraction as a decimal, which headgate reads too. A negative or non-finite one raises
+    ``ValueError``, and so does one beside a ``Retry-After`` in ``headers``. ``json`` must be builtins JSON can carry,
+    as a :class:`~headgate.Json` body's value must, ``None`` sent as ``null``: anything else raises ``TypeError``, and
+    ``NaN``, an infinity or a value that holds itself ``ValueError``, where the step is built. It is encoded each time
+    the step answers, and sent as the ``Content-Type`` that ``headers`` sets, if it sets one
+    (``application/problem+json``, say). A body is given one way: a ``json`` beside a ``content`` raises
+    ``ValueError``.
     """
 
     status_code: int = 200
+    _: KW_ONLY
     headers: Mapping[str, str] = field(default_factory=dict)
-    json: object = None
+    json: object = _NO_JSON
     content: bytes = b""
     retry_after: float | None = None
 
     def __post_init__(self) -> None:
         """Refuse a field of the wrong kind, and a ``retry_after`` no ``Retry-After`` can say: negative or infinite."""
         check_status("status_code", self.status_code, "a status, an int")
-        check_headers("headers", self.headers)
         check_kind("content", self.content, bytes, "the body's bytes")
-        if self.json is not None:
+        if self.json is not _NO_JSON:
             if self.content:
                 msg = (
                     "Respond takes a body as json= or as content=, not both: json= is encoded and sent as "
@@ -137,6 +186,10 @@ class Respond:
         )
 
 
+# Set past the type checker, which sees the slot there: __init__, replace() and an unpickling all write through it.
+type.__setattr__(Respond, "headers", _HeaderLines(vars(Respond)["headers"]))
+
+
 @final
 @sealed("FaultyTransport acts a step out by its class and fields: set its fields, or schedule another step")
 @dataclass(frozen=True, slots=True)
@@ -163,11 +216,31 @@ class DropMidBody:
 @final
 @sealed("FaultyTransport acts a step out by its class and fields: set its fields, or schedule another step")
 @dataclass(frozen=True, slots=True)
+class DropMidResponse:
+    """Write the whole request, answer with ``respond``'s status, headers and body, then lose the connection.
+
+    The body is what arrived before the drop: a read past it raises ``httpx2.ReadError``, as httpx2 raises a
+    connection lost while a response arrives, so a stream is handed that body, then fails. ``DropMidResponse()`` drops
+    the connection once the head of an empty 200 has arrived.
+    """
+
+    respond: Respond = field(default_factory=Respond)
+
+    def __post_init__(self) -> None:
+        """Refuse an answer to cut short that is not a :class:`Respond`."""
+        check_kind("respond", self.respond, Respond, "a Respond")
+
+
+@final
+@sealed("FaultyTransport acts a step out by its class and fields: set its fields, or schedule another step")
+@dataclass(frozen=True, slots=True)
 class Slow:
     """Write the whole request, wait ``seconds`` for the server, then take step ``then``.
 
     The wait honors the request's read timeout: past it, the send raises ``httpx2.ReadTimeout`` after waiting the
-    timeout, so ``seconds=math.inf`` is a server that never answers. A negative or NaN wait raises ``ValueError``.
+    timeout. ``seconds=math.inf`` is a server that never answers: past a read timeout it times out, and without one it
+    waits until the send is cancelled, on a test clock and under ``instant_waits()`` too. A negative or NaN wait raises
+    ``ValueError``.
     """
 
     seconds: float
@@ -194,29 +267,31 @@ class RefusedStream:
     """
 
 
-type Step = ConnectFail | PoolFull | Respond | DropMidBody | Slow | RefusedStream
+type Step = ConnectFail | PoolFull | Respond | DropMidBody | DropMidResponse | Slow | RefusedStream
 """One scheduled answer to a send."""
 
 #: The classes a :data:`Step` is one of, and what a schedule takes, for the refusal of anything else.
-_STEPS: Final = (ConnectFail, PoolFull, Respond, DropMidBody, Slow, RefusedStream)
+_STEPS: Final = (ConnectFail, PoolFull, Respond, DropMidBody, DropMidResponse, Slow, RefusedStream)
 _SCHEDULE_WANTED: Final = "a list of steps, such as [ConnectFail(), Respond(200)]"
 
 
 @final
 @sealed("read what FaultyTransport.calls returns")
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class FaultCall:
     """One send :class:`FaultyTransport` answered, as it stood when read: the step, what was sent, what came back.
 
-    ``bytes_sent`` counts the head and the body bytes written; ``response_closed`` is ``None`` when the send returned
-    no response, else whether that response had been closed. A send goes on after it is read (its response is closed
-    later), so read :attr:`FaultyTransport.calls` again to see it as it stands then. Each read holds a copy of the
-    headers sent, so editing one changes neither the log nor another read.
+    ``url`` is the URL sent, an ``httpx2.URL`` as a ``FakeTransport`` call's is. ``bytes_sent`` counts the head and the
+    body bytes written; ``response_closed`` is ``None`` when the send returned no response, else whether that response
+    had been closed; ``error`` is what the send raised, or a :class:`DropMidResponse` body's read once it reached the
+    drop. A send goes on after it is read (its response is closed later), so read :attr:`FaultyTransport.calls` again
+    to see it as it stands then. Each read holds a copy of the headers sent, so editing one changes neither the log nor
+    another read.
     """
 
     step: Step
     method: str
-    url: str
+    url: httpx2.URL
     headers: httpx2.Headers
     connected: bool = False
     bytes_sent: int = 0
@@ -231,7 +306,7 @@ class _Send:
 
     step: Step
     method: str
-    url: str
+    url: httpx2.URL
     headers: httpx2.Headers
     connected: bool = False
     bytes_sent: int = 0
@@ -255,18 +330,24 @@ class _Send:
 
 
 class _TrackedBody(httpx2.AsyncByteStream):
-    """A response body that records in its send when it is closed."""
+    """A response body that records in its send when it is closed, and the read error of a connection lost after it."""
 
-    def __init__(self, content: bytes, call: _Send) -> None:
-        """Serve *content*, recording the close in *call*."""
+    def __init__(self, content: bytes, call: _Send, *, lost: httpx2.Request | None = None) -> None:
+        """Serve *content*, recording the close in *call*; then lose the connection, when *lost* names its request."""
         self._content = content
         self._call = call
+        self._lost = lost
         call.response_closed = False
 
     @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if self._content:
             yield self._content
+        if self._lost is not None:
+            msg = "scheduled connection drop while reading"
+            error = httpx2.ReadError(msg, request=self._lost)
+            self._call.error = error
+            raise error
 
     @override
     async def aclose(self) -> None:
@@ -338,7 +419,7 @@ class FaultyTransport(httpx2.AsyncBaseTransport):
             msg = f"FaultyTransport schedule exhausted after {len(self._schedule)} sends"
             raise AssertionError(msg)
         step = self._schedule[len(self._calls)]
-        call = _Send(step, request.method, str(request.url), request.headers.copy())
+        call = _Send(step, request.method, request.url, request.headers.copy())
         self._calls.append(call)
         try:
             return await self._take(step, request, call)
@@ -373,8 +454,14 @@ class FaultyTransport(httpx2.AsyncBaseTransport):
                     await self._sleep(read)
                     msg = "scheduled read timeout"
                     raise httpx2.ReadTimeout(msg, request=request)
+                if math.isinf(seconds):
+                    # No sleep ends it: a test clock refuses an endless one, and an instant one returns at once.
+                    await asyncio.get_running_loop().create_future()
                 await self._sleep(seconds)
                 return _respond(then, request, call)
+            case DropMidResponse(respond=respond):
+                await _write(request, call)
+                return _respond(respond, request, call, dropped=True)
             case _:
                 await _write(request, call)
                 return _respond(step, request, call)
@@ -414,13 +501,14 @@ async def _write(request: httpx2.Request, call: _Send, *, limit: int | None = No
 def response_parts(step: Respond) -> tuple[list[tuple[str, str]], bytes]:
     """Return the headers and the body *step* answers with, in :class:`FaultyTransport` and ``FakeTransport`` alike.
 
-    Headers given as an ``httpx2.Headers`` keep each line, as a response may repeat one (``Set-Cookie``).
+    Each line of the step's headers is kept, a repeated one (``Set-Cookie``) as often as it was given, under its name
+    as it was written.
     """
-    given = step.headers
-    headers = list(given.multi_items() if isinstance(given, httpx2.Headers) else given.items())
+    given = cast("httpx2.Headers", step.headers)
+    headers = [(name.decode(given.encoding), value.decode(given.encoding)) for name, value in given.raw]
     if step.retry_after is not None:
         headers.append(("Retry-After", _seconds(step.retry_after)))
-    if step.json is None:
+    if step.json is _NO_JSON:
         return headers, step.content
     if all(name.lower() != "content-type" for name, _ in headers):
         headers.append(("Content-Type", "application/json"))
@@ -436,9 +524,10 @@ def _json_body(value: object) -> bytes:
     return encoded_json(value, subject="json=", takes=_JSON_TAKES, instead=_JSON_INSTEAD, compact=False)
 
 
-def _respond(step: Respond, request: httpx2.Request, call: _Send) -> httpx2.Response:
-    """Return the response *step* describes, with a body that records its close in *call*."""
+def _respond(step: Respond, request: httpx2.Request, call: _Send, *, dropped: bool = False) -> httpx2.Response:
+    """Return the response *step* describes, whose body records its close in *call*, and is cut off when *dropped*."""
     headers, content = response_parts(step)
-    response = httpx2.Response(step.status_code, headers=headers, stream=_TrackedBody(content, call), request=request)
+    body = _TrackedBody(content, call, lost=request if dropped else None)
+    response = httpx2.Response(step.status_code, headers=headers, stream=body, request=request)
     call.response = response
     return response
