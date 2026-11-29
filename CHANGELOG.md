@@ -6,31 +6,15 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
-## [0.13.4] - 2026-11-29
-
-Correctness fixes from a full review of 0.13.1, and one security fix. A middleware's result is checked and the
-responses it drops are closed, so a mistake there no longer re-sends the request or leaks a rate-budget slot for good.
-A URL's own query is kept as written beside `params=`, and through every layer that edits a query. A deadline is kept
-on a `TestClock` too, and the breaker no longer counts a deadline cut that the client's own queue made. The security
-fix: two session tokens that differed only in an escape that is not UTF-8 shared one cache partition, so one session
-could be served the other's response. One behavior changes for tests: under a `TestClock`, a call waiting on real I/O
-is cut off once the clock passes its deadline.
-
 ### Security
 
-- The HTTP cache keyed a request with a secret-named query parameter (`token`, `session`, a name the auth declares) by
-  the rest of its query decoded and encoded again, and labeled the parameter by its value decoded, so two requests that
-  differed only in an escape that is not UTF-8 were one entry, and the second was served the first's response:
-  `search?q=r%E9sum%E9&token=T` and `search?q=r%EAsum%EA&token=T`, or two binary session tokens, `session=%FA%01` and
-  `session=%FB%01`, so that one session was served the other's. The key now keeps the query as the request sends it,
-  less the secret-named parameters, each of which labels it by its value as sent.
+- A `SecurityOptions(resolver=)` that answered with anything but IP addresses as text, such as `getaddrinfo`'s own
+  entries or a name, failed as a `ValueError` from `ipaddress` naming no option; and over the default transport,
+  under a check of your own that admitted a name, the connection looked that name up itself, unvetted. Such an answer
+  now raises `TypeError` naming the resolver at the lookup, before anything is judged or sent.
 
 ### Changed
 
-- Under a `TestClock`, a call waiting on real I/O (a database, a local server) is cut off once the test clock passes
-  its deadline, which another task's sleep or an `advance()` can do, as the clock's time is every call's; it ran on
-  before, the deadline kept in real seconds alone. Build a client that waits on real I/O beside calls that sleep on the
-  clock outside `TestClock.install()`, or give its calls no deadline.
 - An `Auth` subclass whose `async_auth_flow` is not an async generator function was accepted when the class was
   defined: a plain `def` that returns the request, an `async def` that forgets to `yield` it, or a sync generator. Each
   failed at its first call with an `AttributeError` from inside the client, and a plain `def` that returns an async
@@ -63,6 +47,99 @@ is cut off once the clock passes its deadline.
 - An observer whose `notify` is an object with an async `__call__` is refused by `Client()`, as one whose `notify` is a
   coroutine function is: `notify` is called and never awaited, so each of its events was dropped. The refusal now says
   the `notify` is async, where it said it is a coroutine function.
+
+### Fixed
+
+- A `CachedTokenAuth` mint whose token endpoint answered 503 or 429 failed the call with an error that was not
+  `retryable` and had no `retry_after`, even when the endpoint sent `Retry-After`, though nothing of the call had been
+  sent. A status the default retry policy re-sends (408, 425, 429, 500, 502, 503, 504) now makes the mint's error
+  `retryable`, with the endpoint's `retry-after-ms` or `Retry-After` as its `retry_after`. A 401 or 403 stays an
+  `AuthError` that is not retryable, as does any other 4xx.
+- A deadline that passed before anything of the call was sent, while it waited for a `max_in_flight` slot or for its
+  auth to mint a token, raised a `ClientTimeoutError` that was not `retryable`, though a call whose rate-budget turn
+  came after its deadline is. It is now retryable too. A deadline that cuts off an attempt on the network, or passes
+  once a send of the call may have reached it, is judged as before.
+- An empty or blank credential was sent as it was: `StaticHeaderAuth({"x-api-key": ""})` sent an empty header,
+  `QueryParamAuth({"api_key": ""})` sent `?api_key=`, and a token endpoint answering an empty `access_token` was cached
+  and sent as `Authorization: Bearer ` until it expired. `StaticHeaderAuth` and `QueryParamAuth` now raise `ValueError`
+  for an empty or blank value where they are built, naming the header or parameter but not the value, as `BearerAuth`
+  does for its token. `Minted` raises `ValueError` for an empty or blank `str` token, so such a mint fails as
+  `ResponseParseError` and no call is sent; a token of another type is left to the `attach` that sends it. An empty
+  value in a call's `headers=` or in `HttpOptions(headers=)` is still sent.
+- A token response a mint could not read failed as
+  `unreadable token response: Expecting value: line 1 column 1 (char 0)`, or as
+  `unreadable token response: 'access_token'` for a missing field, naming neither the token endpoint nor the field,
+  with no `method` or `url`. When the mint was reading a hop's response, the error now names that request, its
+  secrets redacted, and sets its `method` and `url`; a missing field is named as a key:
+  `unreadable token response for POST https://auth.example/token: missing key 'access_token'`.
+- A `CachedTokenAuth` mint that yielded its token bare (`yield token`), or as a tuple with its lifetime, rather than
+  `Minted(token, lifetime)`, failed with `AttributeError: 'str' object has no attribute 'token'`. It now raises
+  `TypeError` naming the mint and the type it yielded, never the value, and saying to wrap the token and its lifetime
+  in `Minted`. A hop with a relative URL (`httpx2.Request("POST", "/oauth/token")`) failed with httpx2's bare
+  `ValueError: URL must be absolute to have an origin`; it now raises `ValueError` naming the mint and the URL, its
+  secrets redacted, and saying a hop needs an absolute URL, since it is sent as it is, not joined onto `base_url`.
+- A mint's own mistake with headgate's API failed as an unreadable token response (`ResponseParseError`), though the
+  response was read: a lifetime that is no number (`Minted(token, "3600")`, an `expires_in` passed on as text, or
+  `None`), or `reject_credential_rotation()` given a credential that is no `str`. Each now raises its `TypeError` as
+  it is. A lifetime that is a number but not above 0 still fails as an unreadable token response, as an empty token
+  does, since it is what the endpoint sent.
+- A `credential_identity()` that returned the key as text, or `None`, failed only once the client had a cache, at its
+  first call, inside the cache's hash (`TypeError: Strings must be encoded before hashing`). It now raises `TypeError`
+  where it is read, as a client with a cache is built, naming the class's `credential_identity` and the type it
+  returned, never the value, and saying to return bytes, such as `key.encode()`. A client without a cache never reads
+  it.
+- A pager of your own whose `first` returned no `PageRequest`, `None` from a forgotten `return` above all, failed
+  `paginate()` with `AttributeError: 'NoneType' object has no attribute 'payload'`, and one whose `next_page` returned
+  neither a `PageRequest` nor `None`, the next page's `httpx2.URL` say, failed the walk with `AttributeError: 'URL'
+  object has no attribute 'url'`. Each now raises `TypeError` where the walk takes what it returned, `first` from
+  `paginate()` and `next_page` from the iteration, naming the pager's class, the method and the type it returned:
+  return the request, and a next page's URL as `PageRequest(url)`.
+- `expect=None` raised `TypeError` saying only that `expect=` takes a `Reader` or an `Expect`; it now says to pass
+  `expect=nothing`, the reader of a response whose body is ignored.
+- A `Cursor` or `BodyCursor` `next=` that returns a number, a numeric cursor read from the body, raised `TypeError`
+  saying only that a cursor is a `str`; it now says to return its text, `str(cursor)`, or `None` for the last page.
+- A `SecurityOptions(check=)` that returned neither why it refuses an address nor `None`, such as a `bool`, refused
+  every address, `False` too, as `a False address`. It now raises `TypeError` naming the check and what it must
+  return, at the first address it judges, before anything is sent.
+- An `OSError` or `TimeoutError` a `SecurityOptions(check=)` raised was taken for a failed lookup of the host: over a
+  custom transport and curl it read `could not resolve 203.0.113.9: <its message>`, of an IP literal nothing looks
+  up, or `resolving 203.0.113.9 timed out`, its message dropped, and over the default transport it failed the
+  connect. The guard now maps only its lookup's failures, so what a check raises fails the call as it is, the cause of
+  the error; an `OSError` is still a network failure, as any raised below the client is.
+- A `FakeTransport` reply function that returned no response (`None`, the body as a dict, a `Respond`, or the class
+  `Respond`) failed as `'NoneType' object can't be awaited` or the like, naming no route, and an async one as an
+  `AttributeError` from inside the client. Either now raises `TypeError` naming the route and what the function
+  returned.
+- An observer whose plain `notify` returns a coroutine (`lambda event: queue.put(event)` on an `asyncio.Queue`) lost
+  every event silently, but for Python's warning that a coroutine was never awaited. Each such event now counts as a
+  failure in `observer_failures()`, as an event `notify` raises on does, and the coroutine is closed unrun, so Python
+  no longer warns.
+
+## [0.13.4] - 2026-11-29
+
+Correctness fixes from a full review of 0.13.1, and one security fix. A middleware's result is checked and the
+responses it drops are closed, so a mistake there no longer re-sends the request or leaks a rate-budget slot for good.
+A URL's own query is kept as written beside `params=`, and through every layer that edits a query. A deadline is kept
+on a `TestClock` too, and the breaker no longer counts a deadline cut that the client's own queue made. The security
+fix: two session tokens that differed only in an escape that is not UTF-8 shared one cache partition, so one session
+could be served the other's response. One behavior changes for tests: under a `TestClock`, a call waiting on real I/O
+is cut off once the clock passes its deadline.
+
+### Security
+
+- The HTTP cache keyed a request with a secret-named query parameter (`token`, `session`, a name the auth declares) by
+  the rest of its query decoded and encoded again, and labeled the parameter by its value decoded, so two requests that
+  differed only in an escape that is not UTF-8 were one entry, and the second was served the first's response:
+  `search?q=r%E9sum%E9&token=T` and `search?q=r%EAsum%EA&token=T`, or two binary session tokens, `session=%FA%01` and
+  `session=%FB%01`, so that one session was served the other's. The key now keeps the query as the request sends it,
+  less the secret-named parameters, each of which labels it by its value as sent.
+
+### Changed
+
+- Under a `TestClock`, a call waiting on real I/O (a database, a local server) is cut off once the test clock passes
+  its deadline, which another task's sleep or an `advance()` can do, as the clock's time is every call's; it ran on
+  before, the deadline kept in real seconds alone. Build a client that waits on real I/O beside calls that sleep on the
+  clock outside `TestClock.install()`, or give its calls no deadline.
 
 ### Fixed
 
@@ -117,74 +194,6 @@ is cut off once the clock passes its deadline.
   breaker against an origin that answered every call it was given time for. Such a cut records nothing. Once the call
   has gone to the network, its attempts' time there is the origin's, so an origin that hangs still counts, a retry cut
   off after the first attempt timed out included; the wait a 429 asks for is the client's, as a 429 records nothing.
-- A `CachedTokenAuth` mint whose token endpoint answered 503 or 429 failed the call with an error that was not
-  `retryable` and had no `retry_after`, even when the endpoint sent `Retry-After`, though nothing of the call had been
-  sent. A status the default retry policy re-sends (408, 425, 429, 500, 502, 503, 504) now makes the mint's error
-  `retryable`, with the endpoint's `retry-after-ms` or `Retry-After` as its `retry_after`. A 401 or 403 stays an
-  `AuthError` that is not retryable, as does any other 4xx.
-- A deadline that passed before anything of the call was sent, while it waited for a `max_in_flight` slot or for its
-  auth to mint a token, raised a `ClientTimeoutError` that was not `retryable`, though a call whose rate-budget turn
-  came after its deadline is. It is now retryable too. A deadline that cuts off an attempt on the network, or passes
-  once a send of the call may have reached it, is judged as before.
-- An empty or blank credential was sent as it was: `StaticHeaderAuth({"x-api-key": ""})` sent an empty header,
-  `QueryParamAuth({"api_key": ""})` sent `?api_key=`, and a token endpoint answering an empty `access_token` was cached
-  and sent as `Authorization: Bearer ` until it expired. `StaticHeaderAuth` and `QueryParamAuth` now raise `ValueError`
-  for an empty or blank value where they are built, naming the header or parameter but not the value, as `BearerAuth`
-  does for its token. `Minted` raises `ValueError` for an empty or blank `str` token, so such a mint fails as
-  `ResponseParseError` and no call is sent; a token of another type is left to the `attach` that sends it. An empty
-  value in a call's `headers=` or in `HttpOptions(headers=)` is still sent.
-- A token response a mint could not read failed as
-  `unreadable token response: Expecting value: line 1 column 1 (char 0)`, or as
-  `unreadable token response: 'access_token'` for a missing field, naming neither the token endpoint nor the field,
-  with no `method` or `url`. When the mint was reading a hop's response, the error now names that request, its
-  secrets redacted, and sets its `method` and `url`; a missing field is named as a key:
-  `unreadable token response for POST https://auth.example/token: missing key 'access_token'`.
-- A `CachedTokenAuth` mint that yielded its token bare (`yield token`), or as a tuple with its lifetime, rather than
-  `Minted(token, lifetime)`, failed with `AttributeError: 'str' object has no attribute 'token'`. It now raises
-  `TypeError` naming the mint and the type it yielded, never the value, and saying to wrap the token and its lifetime
-  in `Minted`. A hop with a relative URL (`httpx2.Request("POST", "/oauth/token")`) failed with httpx2's bare
-  `ValueError: URL must be absolute to have an origin`; it now raises `ValueError` naming the mint and the URL, its
-  secrets redacted, and saying a hop needs an absolute URL, since it is sent as it is, not joined onto `base_url`.
-- A mint's own mistake with headgate's API failed as an unreadable token response (`ResponseParseError`), though the
-  response was read: a lifetime that is no number (`Minted(token, "3600")`, an `expires_in` passed on as text, or
-  `None`), or `reject_credential_rotation()` given a credential that is no `str`. Each now raises its `TypeError` as
-  it is. A lifetime that is a number but not above 0 still fails as an unreadable token response, as an empty token
-  does, since it is what the endpoint sent.
-- A `credential_identity()` that returned the key as text, or `None`, failed only once the client had a cache, at its
-  first call, inside the cache's hash (`TypeError: Strings must be encoded before hashing`). It now raises `TypeError`
-  where it is read, as a client with a cache is built, naming the class's `credential_identity` and the type it
-  returned, never the value, and saying to return bytes, such as `key.encode()`. A client without a cache never reads
-  it.
-- A pager of your own whose `first` returned no `PageRequest`, `None` from a forgotten `return` above all, failed
-  `paginate()` with `AttributeError: 'NoneType' object has no attribute 'payload'`, and one whose `next_page` returned
-  neither a `PageRequest` nor `None`, the next page's `httpx2.URL` say, failed the walk with `AttributeError: 'URL'
-  object has no attribute 'url'`. Each now raises `TypeError` where the walk takes what it returned, `first` from
-  `paginate()` and `next_page` from the iteration, naming the pager's class, the method and the type it returned:
-  return the request, and a next page's URL as `PageRequest(url)`.
-- `expect=None` raised `TypeError` saying only that `expect=` takes a `Reader` or an `Expect`; it now says to pass
-  `expect=nothing`, the reader of a response whose body is ignored.
-- A `Cursor` or `BodyCursor` `next=` that returns a number, a numeric cursor read from the body, raised `TypeError`
-  saying only that a cursor is a `str`; it now says to return its text, `str(cursor)`, or `None` for the last page.
-- A `SecurityOptions(check=)` that returned neither why it refuses an address nor `None`, such as a `bool`, refused
-  every address, `False` too, as `a False address`. It now raises `TypeError` naming the check and what it must
-  return, at the first address it judges, before anything is sent.
-- A `SecurityOptions(resolver=)` that answered with anything but IP addresses as text, such as `getaddrinfo`'s own
-  entries or a name, failed as a `ValueError` from `ipaddress` naming no option; and over the default transport,
-  under a check of your own that admitted a name, the connection looked that name up itself, unvetted. Such an answer
-  now raises `TypeError` naming the resolver at the lookup, before anything is judged or sent.
-- An `OSError` or `TimeoutError` a `SecurityOptions(check=)` raised was taken for a failed lookup of the host: over a
-  custom transport and curl it read `could not resolve 203.0.113.9: <its message>`, of an IP literal nothing looks
-  up, or `resolving 203.0.113.9 timed out`, its message dropped, and over the default transport it failed the
-  connect. The guard now maps only its lookup's failures, so what a check raises fails the call as it is, the cause of
-  the error; an `OSError` is still a network failure, as any raised below the client is.
-- A `FakeTransport` reply function that returned no response (`None`, the body as a dict, a `Respond`, or the class
-  `Respond`) failed as `'NoneType' object can't be awaited` or the like, naming no route, and an async one as an
-  `AttributeError` from inside the client. Either now raises `TypeError` naming the route and what the function
-  returned.
-- An observer whose plain `notify` returns a coroutine (`lambda event: queue.put(event)` on an `asyncio.Queue`) lost
-  every event silently, but for Python's warning that a coroutine was never awaited. Each such event now counts as a
-  failure in `observer_failures()`, as an event `notify` raises on does, and the coroutine is closed unrun, so Python
-  no longer warns.
 
 ## [0.13.3] - 2026-11-29
 
