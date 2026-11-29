@@ -478,6 +478,25 @@ class _ReAuthenticates(Auth):
             yield request
 
 
+class _Rebuilds(Auth):
+    """An auth of one's own that sends the call's request rebuilt, keeping the call's extensions."""
+
+    credential_headers: ClassVar = frozenset({"x-api-key"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"key"
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        headers = request.headers.copy()
+        headers["X-Api-Key"] = "key"
+        yield httpx2.Request(
+            request.method, request.url, headers=headers, content=request.content, extensions=request.extensions
+        )
+
+
 def _over(network: FaultyTransport, auth: Auth, policy: CallPolicy | None = None) -> Client:
     """Return a client with *auth* over *network*, re-sending once without waiting unless *policy* says otherwise."""
     return Client(
@@ -526,6 +545,16 @@ async def test_a_401_after_a_303_took_the_post_ends_the_flow_before_its_own_exch
         ("POST", f"{_BASE}/orders"),
         ("GET", f"{_BASE}/orders/1"),
     ]
+
+
+async def test_a_rebuilt_post_the_server_took_before_the_connection_dropped_is_not_retryable() -> None:
+    """Judge a request an auth flow sent in the call's place by its sends: this one is the call's POST, rebuilt."""
+    network = FaultyTransport(schedule=[DropMidBody(after_bytes=1_000_000)])
+
+    error = await _raised(_over(network, _Rebuilds()).post("orders", expect=nothing, body=_ORDER))
+
+    assert type(error) is TransportError
+    assert error.retryable is False
 
 
 @pytest.mark.parametrize(

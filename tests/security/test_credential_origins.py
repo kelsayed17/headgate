@@ -32,7 +32,6 @@ from headgate.errors import ForbiddenDestinationError
 from headgate.msgspec import reader
 from headgate.pagination import LinkHeader
 from headgate.security._credentials import CHAIN_ORIGIN, CredentialGuard
-from headgate.testing import FakeTransport
 from tests.security._web import BASE, Web
 from tests.support.responses import RESPONSE
 from tests.support.tokens import premint
@@ -366,12 +365,13 @@ class _ExchangingAuth(Auth):
     [(frozenset[str](), False), (frozenset({"https://login.example"}), True)],
     ids=["untrusted", "trusted"],
 )
-async def test_an_auths_own_exchange_carries_its_credentials_only_to_a_trusted_origin(
+async def test_an_auths_own_request_carries_its_credentials_only_to_a_trusted_origin(
     trusted: frozenset[str], *, carried: bool
 ) -> None:
-    """Withhold the credentials from an auth's own exchange to an origin you do not trust, as from any request.
+    """Withhold the credentials from an auth's own request to an origin you do not trust, as from any request.
 
-    The exchange was trusted at whatever origin it named, so a token host the server named got the Basic credentials.
+    The origin may be one the server named, such as a 401's ``Bearer realm``: trusting the request there would hand the
+    Basic credentials to whoever named it.
     """
     web = Web()
     http = HttpOptions(security=SecurityOptions(trusted_origins=trusted))
@@ -382,27 +382,6 @@ async def test_an_auths_own_exchange_carries_its_credentials_only_to_a_trusted_o
     assert [name in exchange.headers for name in ("Authorization", "X-Client-Secret")] == [carried] * 2
     assert CHAIN_ORIGIN not in exchange.extensions
     assert call.headers["Authorization"] == "Bearer ok"
-
-
-@pytest.mark.parametrize("trusted", [frozenset[str](), frozenset({"https://login.example"})], ids=["host", "trusted"])
-@pytest.mark.parametrize(
-    "target",
-    ["https://evil.example/steal", "https://api.example/token"],
-    ids=["foreign", "base-origin"],
-)
-async def test_an_auths_own_exchanges_redirect_off_its_origin_is_refused(target: str, trusted: frozenset[str]) -> None:
-    """Refuse an auth's own exchange's redirect to another origin, as a mint hop's, the token host trusted or not.
-
-    A 307 re-sent the exchange's form, the client secret in it, to whatever origin the token host named.
-    """
-    redirect = httpx2.Response(httpx2.codes.TEMPORARY_REDIRECT, headers={"Location": target})
-    fake = FakeTransport().reply("POST", "https://login.example/token", redirect).reply("POST", target, 200)
-    http = HttpOptions(transport=fake, security=SecurityOptions(trusted_origins=trusted))
-    async with Client(base_url=BASE, auth=_ExchangingAuth(), http=http) as client:
-        with pytest.raises(ForbiddenDestinationError, match=r"follow the redirect of an auth flow's own request"):
-            await client.get("data", expect=RESPONSE)
-
-    assert [str(call.url) for call in fake.calls] == ["https://login.example/token"]
 
 
 class _Rebuilds(Auth):
@@ -423,11 +402,11 @@ class _Rebuilds(Auth):
         yield httpx2.Request(request.method, request.url, headers={**request.headers, "X-Api-Key": "k"})
 
 
-async def test_a_flows_rebuild_of_the_calls_request_is_sent_as_the_call() -> None:
-    """Send a request a flow built in the call's place as the call, though it lacks the call's extensions.
+async def test_a_flows_rebuild_of_the_calls_request_is_sent_as_any_request() -> None:
+    """Send a request a flow built in the call's place as any request is: credentials only to trusted origins.
 
-    It was taken for the flow's own token exchange: trusted at the origin it named, so a call naming another origin's
-    URL carried the key and the client-wide header there, and held to it, so a redirect to a CDN was refused.
+    Neither trusted at the origin it names, which carried the key and the client-wide header to another origin's URL,
+    nor held to it, which refused a redirect to a CDN.
     """
     web = Web({f"{BASE}/download": "https://cdn.example/blob"})
     http = HttpOptions(headers={"X-Tenant": "acme"})
@@ -446,7 +425,6 @@ async def test_a_flows_rebuild_of_the_calls_request_is_sent_as_the_call() -> Non
         f"{BASE}/download",
         "https://cdn.example/blob",
     ]
-    assert all(hop.extensions.get("timeout") for hop in web.sent), "each went out with the call's timeouts"
 
 
 @pytest.mark.parametrize("marker", [None, 1, "https://other.example"], ids=["absent", "not-text", "other-origin"])

@@ -6,13 +6,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, override
+from typing import TYPE_CHECKING, override
 
 import httpx2
 import pytest
 
 from headgate import CachedTokenAuth, CallPolicy, Client, HttpOptions, Minted, Rate, as_bytes
-from headgate._auth import AUTH_SENDING
 from headgate.testing import CassetteFilter, FakeTransport
 
 if TYPE_CHECKING:
@@ -27,7 +26,6 @@ class _VcrRequest:
     """The part of a vcrpy request the filter reads and rewrites."""
 
     uri: str
-    body: bytes | None = None
 
 
 class _Stamper:
@@ -95,51 +93,6 @@ def test_a_recorded_redirect_has_its_signed_location_redacted(value: object, exp
     response: dict[str, object] = {"headers": {"Location": value, "content-location": value}}
     recorded = CassetteFilter().before_record_response(response)
     assert recorded == {"headers": {"Location": expected, "content-location": expected}}
-
-
-#: A token exchange's answer, as the cassette records it, before and after: its secret fields' values as ``***``.
-_EXCHANGE_ANSWERS = [
-    pytest.param(
-        b'{"tokens": [{"access_token": "a"}], "expires_in": 60}',
-        b'{"tokens": [{"access_token": "***"}], "expires_in": 60}',
-        id="json-at-any-depth",
-    ),
-    pytest.param(b"access_token=a&scope=read", b"access_token=***&scope=read", id="form"),
-    pytest.param(b'{"expires_in": 60}', b'{"expires_in": 60}', id="json-naming-no-secret"),
-    pytest.param(b"a-bare-token", b"a-bare-token", id="neither"),
-]
-
-
-@pytest.mark.parametrize(("body", "recorded"), _EXCHANGE_ANSWERS)
-def test_an_auths_own_exchange_is_answered_with_its_secret_fields_redacted(body: bytes, recorded: bytes) -> None:
-    """Record a token exchange's answer with each secret-named field's value as ``***``, for the flow to replay.
-
-    Its ``Content-Length`` goes once that changed the body's length.
-    """
-    length = str(len(body))
-    response: dict[str, object] = {"headers": {"Content-Length": [length]}, "body": {"string": body}}
-    with AUTH_SENDING.set("exchange"):
-        CassetteFilter().before_record_response(response)
-
-    kept = {"Content-Length": [length]} if recorded == body else {}
-    assert response == {"headers": kept, "body": {"string": recorded}}
-
-
-@pytest.mark.parametrize(
-    ("sending", "body"),
-    [
-        pytest.param(None, {"string": b"access_token=a"}, id="no-exchange"),
-        pytest.param("exchange", {"string": "access_token=a"}, id="a-body-not-bytes"),
-        pytest.param("exchange", None, id="no-body"),
-    ],
-)
-def test_any_other_answer_keeps_its_body(sending: Literal["exchange"] | None, body: object) -> None:
-    """Leave a body alone outside a token exchange, and one vcrpy did not record as bytes."""
-    response: dict[str, object] = {"body": body}
-    with AUTH_SENDING.set(sending):
-        CassetteFilter().before_record_response(response)
-
-    assert response == {"body": body}
 
 
 def test_a_response_without_headers_is_left_alone() -> None:

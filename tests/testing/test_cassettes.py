@@ -8,9 +8,8 @@ network here is an ``httpx2.MockTransport`` and every send that reaches it is re
 skips. The filter's vcrpy configuration alone does it all, as an SDK's tests set it up, since they cannot add
 middleware to the client the SDK builds; as the client's middleware too, it does the same.
 
-A ``CachedTokenAuth``'s mint, whatever it sends, is never recorded, since its auth can be seeded when replaying. An
-auth's own token exchange is recorded without its body, and its answer with every secret-named field as ``***``, so a
-client whose auth makes one replays without the network, and no secret is written down.
+A ``CachedTokenAuth``'s mint, whatever it sends, is never recorded, since its auth can be seeded when replaying. A
+request an auth of one's own sends, its own token exchange included, is recorded as it is sent, and replays.
 """
 
 from __future__ import annotations
@@ -140,28 +139,21 @@ async def _record(path: Path, auth: Auth, *, middleware: bool = False) -> str:
 
 @_SET_UPS
 @pytest.mark.parametrize(
-    ("auth", "exchange_recorded"),
-    [
-        pytest.param(_MintingAuth, False, id="mint"),
-        pytest.param(lambda: _VendorMint(_network), False, id="vendor-sdk-mint"),
-        pytest.param(_ExchangingAuth, True, id="own-exchange"),
-    ],
+    "auth", [pytest.param(_MintingAuth, id="mint"), pytest.param(lambda: _VendorMint(_network), id="vendor-sdk-mint")]
 )
 async def test_a_cassette_holds_the_call_and_no_credential(
-    tmp_path: Path, auth: Callable[[], Auth], *, exchange_recorded: bool, middleware: bool
+    tmp_path: Path, auth: Callable[[], Auth], *, middleware: bool
 ) -> None:
-    """Record the call itself; keep the bearer, the key, the token and the cookie out of the file.
+    """Record the call itself, not the mint; keep the bearer, the key, the token and the cookie out of the file.
 
-    A mint is left out whatever it sends: one that called through a client of its own, a vendor SDK's, was recorded
-    with the key in its body, as the configuration alone recorded every mint. An auth's own exchange is recorded, as
-    its auth has nothing to seed, with no body and the token as ``***``.
+    The configuration alone recorded the mint, its body holding the key and its response the token, and either set-up
+    recorded a mint that called through a client of its own, a vendor SDK's.
     """
     recorded = await _record(tmp_path / "call.yaml", auth(), middleware=middleware)
 
     assert f"{_BASE}/data" in recorded
     assert _BODY.decode() in recorded
-    assert (_MINT_URL in recorded) is exchange_recorded
-    for secret in (_API_KEY, _MINTED, _SESSION):
+    for secret in (_API_KEY, _MINTED, _SESSION, _MINT_URL):
         assert secret not in recorded
 
 
@@ -193,14 +185,13 @@ async def test_a_cassette_replays_without_the_network(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("replaying", [False, True])
-async def test_an_auths_own_exchange_replays_without_the_network(tmp_path: Path, *, replaying: bool) -> None:
-    """Replay an auth's own token exchange from the cassette, then the call, though no secret was recorded.
+async def test_an_auths_own_exchange_is_recorded_as_sent_and_replays(tmp_path: Path, *, replaying: bool) -> None:
+    """Record an auth's own token exchange as it was sent, and replay it, then the call, without the network.
 
-    The exchange was left out of the cassette, so a replay sent it, the key in its body, to the real network; and a
-    replaying filter refused it, saying to seed an auth that has nothing to seed.
+    Its auth has nothing to seed, so a replaying filter does not refuse it as it refuses a mint.
     """
     cassette = tmp_path / "call.yaml"
-    await _record(cassette, _ExchangingAuth())
+    assert _MINT_URL in await _record(cassette, _ExchangingAuth())
 
     filtered = CassetteFilter(auths=(_ExchangingAuth(),), replaying=replaying)
     with vcr.VCR(**filtered.vcr_config()).use_cassette(str(cassette), record_mode="none"):

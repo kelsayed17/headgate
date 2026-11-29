@@ -60,15 +60,7 @@ from typing import TYPE_CHECKING, Final, override
 
 import httpx2
 
-from headgate._auth import (
-    AUTH_SENDING,
-    CachedTokenAuth,
-    Stamped,
-    mark_hop,
-    refuse_names,
-    refuse_undeclared,
-    stamped_names,
-)
+from headgate._auth import CachedTokenAuth, Stamped, refuse_names, refuse_undeclared, stamped_names
 from headgate._core import (
     EXPLICIT_HEADERS,
     UNDECLARABLE,
@@ -138,14 +130,9 @@ class _CallerMarking(httpx2.Auth):
     :data:`~headgate.security._credentials.CHAIN_ORIGIN`) is not held to them: the guard keeps whatever it carries (a
     client secret, in a header or the body) to the origin its flow addressed, and refuses a redirect off it.
 
-    The call's request is the one the flow is given, one built with its extensions, or one built anew with its method
-    and URL, which is given the call's extensions where it lacks them, since the stack below reads the call from them.
-    Any other request a flow yields is its own token exchange: held to the names too, then marked as a mint's hop is
-    (:func:`~headgate._auth.mark_hop`), so the guard keeps it to its origin, and sent with
-    :data:`~headgate._auth.AUTH_SENDING` set to ``"exchange"``, for a recorder's hooks.
-
-    Once a redirect gave the call's request another method (a POST a 303 made a GET), its server answered it: whatever
-    the flow would send next, the call's request again or an exchange before it, is not sent, and that response is the
+    A 401 to the call's request that a redirect gave another method (a POST a 303 made a GET) answered the call: the
+    server took the POST. The flow may send the hop that 401 refused again (``response.request``, re-authenticated);
+    anything else it yields there (the POST again, or a request of its own before it) is not sent, and the 401 is the
     call's result, so no flow repeats a request the server processed.
     """
 
@@ -173,40 +160,24 @@ class _CallerMarking(httpx2.Auth):
         try:
             sent = await anext(flow)
             while True:
-                calls = False
-                if not (self._mints and CHAIN_ORIGIN in sent.extensions):
+                hop = self._mints and CHAIN_ORIGIN in sent.extensions
+                if not hop:
                     self._refuse_undeclared(hook, sent, held, carried)
-                    calls = self._is_the_calls(sent, request, caller, hook)
-                # A mint's mark, its flow's around the whole mint, is kept.
-                with AUTH_SENDING.set(AUTH_SENDING.get() or (None if calls else "exchange")):
-                    response = yield sent
-                answered = calls and response.request.method != sent.method
+                # A mint's hop built with the call's extensions is no request of the call's.
+                calls = not hop and sent.extensions.get(CALLER_CREDENTIALS) is caller
+                response = yield sent
+                answered = calls and _refused_elsewhere(sent, response)
                 held[id(sent)] = (sent, stamped_names(sent))
                 if sent is request:
                     carried[0].update(request.headers.keys())
                     carried[1].update(request.url.params)
                 sent = await flow.asend(response)
-                if answered:
+                if answered and sent is not response.request:
                     return
         except StopAsyncIteration:
             return
         finally:
             await flow.aclose()
-
-    def _is_the_calls(
-        self, sent: httpx2.Request, request: httpx2.Request, caller: CallerCredentials, hook: str
-    ) -> bool:
-        """Return whether *sent*, a request the flow yielded for *request*, is the call's; mark it its own if not.
-
-        See the class docstring. *caller* is the mark the call's extensions carry, and *hook* the flow's name.
-        """
-        if sent is request or sent.extensions.get(CALLER_CREDENTIALS) is caller:
-            return True
-        if sent.method == request.method and sent.url == request.url:
-            sent.extensions = {**request.extensions, **sent.extensions}
-            return True
-        mark_hop(sent, request, type(self._auth).__name__, hook)
-        return False
 
     def _refuse_undeclared(
         self,
@@ -228,6 +199,15 @@ class _CallerMarking(httpx2.Auth):
         headers = frozenset(sent.headers.keys()) - carried[0] - UNDECLARABLE - ALWAYS_SECRET_HEADERS - self._headers
         params = frozenset(sent.url.params) - carried[1] - self._params
         refuse_names(self._auth, hook, headers | params)
+
+
+def _refused_elsewhere(sent: httpx2.Request, response: httpx2.Response) -> bool:
+    """Return whether *response*, the answer to *sent*, is a 401 to a hop a redirect gave another method than *sent*'s.
+
+    httpx2 makes most requests a body-less GET on a 303 or a 302, and a POST one on a 301, and never makes a GET
+    anything else, so a hop of another method is one such a redirect made.
+    """
+    return response.status_code == httpx2.codes.UNAUTHORIZED and response.request.method != sent.method
 
 
 def _flow_name(auth: Auth) -> str:

@@ -269,3 +269,80 @@ async def test_a_token_auth_forgets_the_stale_token_a_401_it_cannot_re_send_reje
 
     assert [bearer for *_, bearer in sent] == ["Bearer stale"] * 2 + ["Bearer fresh"] * 2
     assert auth.mints == 1, "the fresh token's own 401 is a permissions problem: no second mint"
+
+
+class _Bearer(Auth):
+    """An auth of one's own that sends a stale bearer first, then does what *after* says on the call's response."""
+
+    credential_headers: ClassVar = frozenset({"authorization"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"bearer"
+
+
+class _ResendsTheRefused(_Bearer):
+    """On a 401, re-authenticates the request the 401 refused (the GET a 303 made of the POST) and sends it again."""
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["Authorization"] = "Bearer stale"
+        response = yield request
+        if response.status_code == httpx2.codes.UNAUTHORIZED:
+            refused = response.request
+            refused.headers["Authorization"] = "Bearer fresh"
+            yield refused
+
+
+class _RevokesAfter(_Bearer):
+    """Sends the call with a one-time bearer, then a request of its own revoking it, whatever the answer."""
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["Authorization"] = "Bearer fresh"
+        yield request
+        yield httpx2.Request("POST", "https://login.example/revoke")
+
+
+def _orders(sent: list[tuple[str, str, str | None]]) -> httpx2.MockTransport:
+    """Answer ``POST /orders`` 303 to ``/orders/1``, and that GET 401 unless it carries ``Bearer fresh``."""
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append((request.method, request.url.path, request.headers.get("Authorization")))
+        if request.url.path == "/orders":
+            return httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": f"{_BASE}/orders/1"})
+        if request.url.path == "/orders/1" and request.headers.get("Authorization") != "Bearer fresh":
+            return httpx2.Response(httpx2.codes.UNAUTHORIZED)
+        return httpx2.Response(httpx2.codes.OK)
+
+    return httpx2.MockTransport(answer)
+
+
+async def test_a_flow_may_send_again_the_hop_a_redirected_401_refused() -> None:
+    """Let a flow re-authenticate the GET a 303 made of the POST and send that again: it repeats nothing processed.
+
+    The client ended every flow after such a 401, so one that sent the refused GET again, as it should, failed.
+    """
+    sent: list[tuple[str, str, str | None]] = []
+    async with _client(_ResendsTheRefused(), _orders(sent)) as client:
+        await client.post("orders", body=_ORDER, expect=nothing)
+
+    assert sent == [
+        ("POST", "/orders", "Bearer stale"),
+        ("GET", "/orders/1", "Bearer stale"),
+        ("GET", "/orders/1", "Bearer fresh"),
+    ]
+
+
+async def test_a_flow_still_sends_what_it_yields_after_a_redirected_calls_success() -> None:
+    """Send a request a flow yields after its call succeeded through a 303, as any flow's: only a 401 ends it there."""
+    sent: list[tuple[str, str, str | None]] = []
+    async with _client(_RevokesAfter(), _orders(sent)) as client:
+        await client.post("orders", body=_ORDER, expect=nothing)
+
+    assert [(method, path) for method, path, _ in sent] == [
+        ("POST", "/orders"),
+        ("GET", "/orders/1"),
+        ("POST", "/revoke"),
+    ]

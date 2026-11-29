@@ -46,19 +46,11 @@ The flow is held to its declarations: a header or query parameter it sets that i
 naming it before the request is sent, as for a `sign` or an `attach`, since the guard withholds only declared names from
 an origin you do not trust. That holds for every request the flow sends: the call's own, one it builds in its place, and
 one of its own (a token exchange), which may carry the call's headers and parameters but no other undeclared one. A
-request built in the call's place is the call's: one built with its extensions (`extensions=request.extensions`), or
-anew with its method and URL, which is given them. Any other request the flow yields is its own exchange. It goes to
-the origin it names and no other: a redirect off it is refused as `ForbiddenDestinationError` (a 307 would send the
-form, and the client secret in it, again). Its credentials are withheld there, as from any request, unless that origin
-is `base_url`'s or in `SecurityOptions(trusted_origins=...)`, since a flow may take the origin from the server (a
-401's `Bearer realm`): trust the token host to send it the credentials. It is sent with the call's timeouts and
-`User-Agent` unless it sets its own, a network failure there is the exchange's, named for the auth class, and a
-[`CassetteFilter`](testing.md#recorded-cassettes) records it without its body, so a replay needs no network. A flow
-that sends the call's request again on a 401 (as httpx2's `DigestAuth` does) does not after a redirect that changed the
-method (a POST a 303 made a GET): the server answered the call's request, so the 401 is the call's result, raised as
-`AuthError`, and the request the flow yields next is not sent. The flow answers
-only for what it sets, in the names the client read when it was built: not for what a middleware or the guard changed
-on a request it sends again after a 401, nor for `Authorization`, `Proxy-Authorization` and `Cookie`, which the guard
+token exchange to a host the client does not trust therefore declares its names and trusts the host
+(`SecurityOptions(trusted_origins=...)`), since the guard withholds declared names from an origin it does not trust; a
+`CachedTokenAuth`'s mint needs neither, as its hops go to the origin they address, and no other. The flow answers only
+for what it sets, in the names the client read when it was built: not for what a middleware or the guard changed on a
+request it sends again after a 401, nor for `Authorization`, `Proxy-Authorization` and `Cookie`, which the guard
 withholds from every origin you do not trust whatever an auth declares (httpx2's `DigestAuth` sends back the cookies a
 401 sets). A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or
 whose names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
@@ -86,6 +78,22 @@ own `async_auth_flow` runs `auth_flow`, so an `auth_flow` override runs in an `A
 so a subclass of one that overrides `auth_flow` raises `TypeError` when it is defined. A header computed per request
 belongs in a [`SigningAuth`](#signingauth)'s `sign()`. For basic auth, `StaticHeaderAuth({"Authorization": "Basic " +
 base64.b64encode(b"user:pass").decode()})`.
+
+A request the flow builds of its own, rather than the call's, is sent as any request is, and gets nothing a
+[`CachedTokenAuth`](#cachedtokenauth) mint's hop gets: only the headers and extensions it is built with (a request
+built by hand has no `User-Agent` and no `timeout` extension, so give it `extensions={"timeout": {...}}`: otherwise
+only the call's deadline, if it has one, bounds a token host that never answers); its redirects followed as any
+request's, to whatever origin they name, its declared credentials withheld from one you do not trust, but its body, a
+client secret in a form, sent again on a 307 or 308; a network failure on it raised as the call's; and recorded in a
+cassette as it is sent. A request built in the call's place keeps the call's extensions
+(`extensions=request.extensions`), as a middleware's does, since the layers below read the call from them. A flow
+that exchanges a long-lived credential for a token is better written as a `CachedTokenAuth`, whose `mint` gets all of
+that.
+
+After a redirect that changed the call's method (a POST a 303 made a GET), a 401 to its last hop is the call's result:
+the server answered the call's request. A flow may answer it by sending that refused hop again, re-authenticated
+(`response.request`, the GET); anything else it yields then, the call's request again (as httpx2's `DigestAuth` would)
+or a request of its own, is not sent, and the 401 is raised as `AuthError`, so no flow places an order twice.
 
 Digest auth is httpx2's own flow with the declarations added, since `httpx2.DigestAuth` declares nothing:
 

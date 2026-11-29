@@ -34,7 +34,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import UnionType
-from typing import Any, ClassVar, Final, Literal, cast, final, get_args, get_origin, override
+from typing import Any, ClassVar, Final, cast, final, get_args, get_origin, override
 
 import httpx2
 
@@ -65,19 +65,13 @@ from headgate._failures import CallSite, loggable_url, mint_error, shorten, tran
 from headgate._url import redact_secrets, register_secret_params, with_query_pairs
 from headgate.errors import ClientConfigurationError, ResponseParseError
 from headgate.retry._policy import REPLAYABLE_BODY
-from headgate.security._credentials import (
-    BODY_STAMPED,
-    CHAIN_ORIGIN,
-    PINNED_ORIGIN,
-    check_declarations,
-    sends_body,
-)
+from headgate.security._credentials import BODY_STAMPED, CHAIN_ORIGIN, check_declarations, sends_body
 
 __all__ = [
     "AUTH_HOP",
-    "AUTH_SENDING",
     "FRESH_TOKEN_S",
     "MINTING",
+    "MINT_IN_FLIGHT",
     "SIGNED_HOP",
     "SIGNER_EXT",
     "Auth",
@@ -91,7 +85,6 @@ __all__ = [
     "derives_from",
     "failed_on_auth_hop",
     "hold_timing",
-    "mark_hop",
     "mint_hop_failure",
     "refuse_auth_headers",
     "refuse_jar_cookie",
@@ -116,15 +109,14 @@ def derives_from(value: object, base: type) -> bool:
 
 
 #: The request extension marking a request an auth flow yields to acquire a credential, as opposed to the call's own
-#: request. :class:`CachedTokenAuth` sets it on every request its :meth:`~CachedTokenAuth.mint` yields, and a client
-#: on every other request a flow yields that is not the call's, its own token exchange (:func:`mark_hop`).
+#: request. :class:`CachedTokenAuth` sets it on every request its :meth:`~CachedTokenAuth.mint` yields. A fixture
+#: recorder can read it to skip the hop, which is not the endpoint's answer.
 AUTH_HOP = "headgate.auth_hop"
 
-#: What an auth flow is sending in this context, for a recorder's hooks, which see a send below the whole stack without
-#: its extensions: ``"mint"`` while a :class:`CachedTokenAuth` mints (the hops it yields, and whatever else its code
-#: sends, a vendor SDK's request included), ``"exchange"`` while a client sends a flow's own token exchange, else
-#: ``None``.
-AUTH_SENDING: Final = ContextVar[Literal["mint", "exchange"] | None]("headgate_auth_sending", default=None)
+#: Whether a :class:`CachedTokenAuth` mints in this context: set for as long as its :meth:`~CachedTokenAuth.mint` runs,
+#: so a recorder's hooks, which see a send below the whole stack without its extensions, can tell whatever the mint
+#: sends, the hops it yields and a vendor SDK's request alike.
+MINT_IN_FLIGHT: Final = ContextVar[bool]("headgate_mint_in_flight", default=False)
 
 #: The request extension naming the auth class whose mint flow yielded the request, for :func:`mint_hop_failure`.
 _MINTED_BY: Final = "headgate.minted_by"
@@ -229,15 +221,13 @@ def mint_hop_failure(exc: httpx2.HTTPError | OSError) -> ClientError | None:
     """Return the ``ClientError`` a network failure on a mint flow's hop means, or ``None`` for any other failure.
 
     httpx2 raises a hop's network failure outside the auth flow, so the client maps it here: as the token endpoint's
-    failure, named for the auth class and the hop's request, never the API call's, and as a token mint's hop (the one
-    a mint's trust is set on, :data:`~headgate.security.CHAIN_ORIGIN`) or an auth flow's own token exchange.
+    failure, named for the auth class and the hop's request, never the API call's.
     """
     if not (isinstance(exc, httpx2.RequestError) and failed_on_auth_hop(exc)):
         return None
     request = exc.request
-    kind = "token mint" if CHAIN_ORIGIN in request.extensions else "token exchange"
-    source = str(request.extensions.get(_MINTED_BY, kind))
-    return transport_error(exc, CallSite(source, request.method, f"{loggable_url(str(request.url))} ({kind})"))
+    source = str(request.extensions.get(_MINTED_BY, "token mint"))
+    return transport_error(exc, CallSite(source, request.method, f"{loggable_url(str(request.url))} (token mint)"))
 
 
 def failed_on_auth_hop(exc: BaseException) -> bool:
@@ -303,12 +293,15 @@ async def _read_hop(response: httpx2.Response, source: str) -> httpx2.Response:
 def _prepare_hop(hop: object, call: httpx2.Request, source: str) -> httpx2.Request:
     """Return *hop*, a step *source*'s mint flow yielded for *call* before its ``Minted``, marked as its auth hop.
 
-    See :func:`mark_hop`. The mint's code chose the hop's origin, so the credential guard trusts it there too
-    (:data:`~headgate.security.CHAIN_ORIGIN`), with whatever the hop carries.
+    The marks are :data:`AUTH_HOP` and the :data:`~headgate.security.CHAIN_ORIGIN` the credential guard trusts for the
+    hop. A hop that sets no ``timeout`` extension of its own takes the call's: a request built by hand has none, and a
+    token host that never answered would hold the call, and the mint's lock, until the deadline. Either way the hop's
+    timeouts are cut to the time the call's deadline leaves. A hop that sets no ``User-Agent`` takes the call's, the
+    client's: httpx2 adds a client's own headers only to the requests it builds.
 
     :raises TypeError: for a step that is no request (the token alone, or a tuple of it and its lifetime), named by its
         type alone, since it may be the token.
-    :raises ValueError: for a hop to a relative URL (see :func:`mark_hop`).
+    :raises ValueError: for a hop to a relative URL: httpx2 sends a hop as it is, not joined onto ``base_url``.
     """
     if not isinstance(hop, httpx2.Request):
         msg = (
@@ -316,31 +309,14 @@ def _prepare_hop(hop: object, call: httpx2.Request, source: str) -> httpx2.Reque
             "wrap the token and the seconds it lives in Minted"
         )
         raise TypeError(msg)
-    mark_hop(hop, call, source, "mint")
-    hop.extensions[CHAIN_ORIGIN] = hop.extensions[PINNED_ORIGIN]
-    return hop
-
-
-def mark_hop(hop: httpx2.Request, call: httpx2.Request, source: str, flow: str) -> httpx2.Request:
-    """Return *hop*, a request *source*'s *flow* yielded for *call* to acquire a credential, marked as its auth hop.
-
-    The marks are :data:`AUTH_HOP` and the :data:`~headgate.security._credentials.PINNED_ORIGIN` the credential guard
-    holds the hop and its redirects to; they trust no origin. A hop that sets no ``timeout`` extension of its own takes
-    the call's: a request built by hand has none, and a token host that never answered would hold the call, and the
-    mint's lock, until the deadline. Either way the hop's timeouts are cut to the time the call's deadline leaves. A hop
-    that sets no ``User-Agent`` takes the call's, the client's: httpx2 adds a client's own headers only to the requests
-    it builds.
-
-    :raises ValueError: for a hop to a relative URL: httpx2 sends a hop as it is, not joined onto ``base_url``.
-    """
     if not hop.url.is_absolute_url:
         msg = (
-            f"{source}.{flow} yielded a request to a relative URL, {loggable_url(str(hop.url))}: a hop needs an "
-            "absolute URL, since it is sent as it is, not joined onto base_url, so write the token endpoint's in full, "
-            "such as https://login.example/token"
+            f"{source}.mint yielded a request to a relative URL, {loggable_url(str(hop.url))}: a hop needs an absolute "
+            "URL, since it is sent as it is, not joined onto base_url, so write the token endpoint's in full, such as "
+            "https://login.example/token"
         )
         raise ValueError(msg)
-    extensions = {**hop.extensions, AUTH_HOP: True, _MINTED_BY: source, PINNED_ORIGIN: origin_text(hop.url.origin)}
+    extensions = {**hop.extensions, AUTH_HOP: True, _MINTED_BY: source, CHAIN_ORIGIN: origin_text(hop.url.origin)}
     timeout = call.extensions.get("timeout")
     if "timeout" not in extensions and isinstance(timeout, dict):
         extensions["timeout"] = dict(timeout)
@@ -372,12 +348,9 @@ class Auth(httpx2.Auth, ABC):
     ``async_auth_flow`` must be an async generator function, checked when it is defined, and its identity ``bytes``
     (or another buffer), checked where a client's cache reads it, as the client is built.
 
-    The call's request is the one the flow is given, changed in place, or one built in its place: with the call's
-    extensions (``extensions=request.extensions``), or anew with its method and URL, which is given them. Any other
-    request the flow yields is its own (a token exchange): held to the origin it names, a redirect to another refused,
-    and sent with the call's timeouts and ``User-Agent`` unless it sets its own. Its credentials reach that origin only
-    when it is ``base_url``'s or a trusted one, as any request's do. After a redirect that gave the call's request
-    another method (a POST a 303 made a GET), the flow's next request is not sent: the server answered the call's.
+    A 401 to the call's request that a redirect gave another method (a POST a 303 made a GET) answered the call, since
+    the server took the POST: the flow may send the hop the 401 refused again (``response.request``), and anything else
+    it yields there is not sent, the 401 being the call's result.
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -1717,7 +1690,7 @@ class CachedTokenAuth[TokenT = str](Auth):
                         # Only this generator can yield to the client, so it drives the mint flow: httpx2 sends each
                         # request the mint yields and hands its response back in. Whatever the mint sends goes out
                         # marked as a mint's, its hops and a vendor SDK's request of its own alike.
-                        with AUTH_SENDING.set("mint"):
+                        with MINT_IN_FLIGHT.set(True):
                             mint = self.mint(request)
                             try:
                                 step = await self._mint_step(anext(mint))

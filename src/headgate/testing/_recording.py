@@ -6,15 +6,10 @@
 :class:`CassetteFilter` builds a vcrpy configuration from what headgate already knows is secret: the credential
 headers, the query parameters :func:`headgate._url.is_secret_param` names (the well-known ones and every name a
 ``QueryParamAuth`` registered), and what each auth or middleware declares
-(a :class:`~headgate.security.CredentialCarrier`). What an auth flow sends to acquire a credential, a client marks for
-as long as it sends it (:data:`headgate._auth.AUTH_SENDING`), and the hooks read that mark:
-
-* a ``CachedTokenAuth``'s mint is left out, whatever it sends (its hops, a vendor SDK's request of its own), since a
-  token response is a credential and the auth can be seeded with a token when replaying;
-* an auth's own token exchange, whose auth has nothing to seed, is recorded without its body, and its answer with the
-  value of every secret-named field (a JSON document's at any depth, a form's) as ``***``: a replay matches it by its
-  method and URL, and hands the flow a token it can send, so the client replays without the network, and no secret is
-  written down.
+(a :class:`~headgate.security.CredentialCarrier`). Its hooks skip whatever a ``CachedTokenAuth`` sends while it mints
+a token (the hops its mint yields, and a vendor SDK's request from inside the mint), which the auth marks for as long
+as the mint runs (:data:`headgate._auth.MINT_IN_FLIGHT`): a token response is a credential, and not the endpoint's
+answer. A request an auth of your own sends, its own token exchange included, is recorded as it is sent.
 
 The recipe, with pytest-recording::
 
@@ -27,8 +22,8 @@ The recipe, with pytest-recording::
 The configuration alone does it, so a client an SDK builds is tested as it is, with no middleware of the filter's. A
 skipped mint is not replayed, so seed the auth with a token when replaying (``CachedTokenAuth.seed``), and build the
 filter with ``replaying=True`` then: an unseeded mint fails the test instead of reaching the network. The filter is a
-:class:`~headgate.Middleware` too, which, given to a client, refuses such a mint's hop when replaying before the stack
-sends it.
+:class:`~headgate.Middleware` too, which, given to a client, refuses a mint's hop when replaying before the stack sends
+it.
 
 vcrpy 8.3 and later patch httpx2's own transports (``httpx2.AsyncHTTPTransport``, which headgate's default network
 transport is, and ``httpx2.MockTransport``), below headgate's whole stack: a cassette holds each send as it went on
@@ -39,17 +34,15 @@ record and replay through real vcrpy. The filter itself depends on neither vcrpy
 shape of their hooks.
 """
 
-import json
-from collections.abc import Callable, Collection, Iterable, Mapping, MutableMapping
+from collections.abc import Collection, Iterable, Mapping, MutableMapping
 from typing import ClassVar, Final, Protocol, final
-from urllib.parse import parse_qsl, urlencode
 
 import httpx2
 
-from headgate._auth import AUTH_SENDING
+from headgate._auth import AUTH_HOP, MINT_IN_FLIGHT
 from headgate._core import CredentialCarrier, check_kind, check_names, check_not_letters, sealed
 from headgate._middleware import Next
-from headgate._url import is_secret_param, sanitize_url
+from headgate._url import sanitize_url
 from headgate.security._credentials import check_declarations
 
 __all__ = ["CassetteFilter", "RecordedRequest"]
@@ -63,15 +56,11 @@ _URL_HEADERS = frozenset({"location", "content-location"})
 #: What ``auths=`` takes, for the refusal of anything else.
 _AUTHS_WANTED: Final = "auths or middleware that declare credential_headers and credential_params"
 
-#: What a secret-named field of a recorded token exchange's answer holds in its place.
-_REDACTED: Final = "***"
-
 
 class RecordedRequest(Protocol):
     """The part of a vcrpy request :meth:`CassetteFilter.before_record_request` reads and rewrites."""
 
     uri: str
-    body: bytes | None
 
 
 @final
@@ -95,9 +84,8 @@ class CassetteFilter:
         Each of *auths* is an auth or a middleware (a :class:`~headgate.security.CredentialCarrier`), which contributes
         the headers and parameters it declares; name any other credential in *headers* and *params*.
 
-        *replaying* (for ``record_mode="none"``) makes a ``CachedTokenAuth``'s mint fail the test with an
-        ``AssertionError``: a mint is never recorded, so vcrpy would let it reach the network, with the auth's secret.
-        An auth's own token exchange is recorded, and replayed, either way.
+        *replaying* (for ``record_mode="none"``) makes a mint fail the test with an ``AssertionError``: a mint is
+        never recorded, so vcrpy would let it reach the network, with the auth's secret.
         """
         check_kind("replaying", replaying, bool, "a bool")
         check_kind("auths", auths, Iterable, _AUTHS_WANTED)
@@ -133,20 +121,17 @@ class CassetteFilter:
         """Return *request* with every secret query value and URL userinfo redacted, or ``None`` for a mint's.
 
         vcrpy applies this hook to a request before matching it too, so a live request and its recording compare
-        equal however its credential changes. A ``CachedTokenAuth``'s mint, whatever sends it, is told by the mark its
-        client sets while it mints, so the configuration alone keeps it out of the cassette; an auth's own token
-        exchange, told the same way, is recorded and matched without its body, where its secret is.
+        equal however its credential changes. What a ``CachedTokenAuth`` sends while it mints, whatever sends it, is
+        told by the mark the auth sets for as long as the mint runs, so the configuration alone keeps it out of the
+        cassette.
 
         :raises AssertionError: for a mint's request, when replaying: vcrpy sends a request this skips on to the
             network.
         """
-        sending = AUTH_SENDING.get()
-        if sending == "mint":
+        if MINT_IN_FLIGHT.get():
             if self._replaying:
                 raise AssertionError(_unreplayable(request.uri))
             return None
-        if sending == "exchange":
-            request.body = b""
         request.uri = sanitize_url(request.uri)
         return request
 
@@ -154,19 +139,11 @@ class CassetteFilter:
         """Return the recorded *response* without its credentials, which a server may issue or echo.
 
         That drops ``Set-Cookie`` and every header the filter names, and redacts the secret query values in a
-        ``Location`` or ``Content-Location``, such as a signed download URL. An auth's own token exchange's answer has
-        the value of every secret-named field (a JSON document's, at any depth, or a form's) recorded as ``***``, and
-        no ``Content-Length`` once that changed its length.
+        ``Location`` or ``Content-Location``, such as a signed download URL.
         """
-        dropped = {"set-cookie", *self.filter_headers}
-        body = response.get("body")
-        if AUTH_SENDING.get() == "exchange" and isinstance(body, MutableMapping):
-            recorded = body.get("string")
-            if isinstance(recorded, bytes) and (redacted := _without_secrets(recorded, self._secret)) != recorded:
-                body["string"] = redacted
-                dropped.add("content-length")
         headers = response.get("headers")
         if isinstance(headers, Mapping):
+            dropped = {"set-cookie", *self.filter_headers}
             response["headers"] = {
                 name: _redacted(value) if str(name).lower() in _URL_HEADERS else value
                 for name, value in headers.items()
@@ -174,16 +151,12 @@ class CassetteFilter:
             }
         return response
 
-    def _secret(self, name: str) -> bool:
-        """Return whether a field named *name* holds a credential: a secret parameter's name, or one named here."""
-        return is_secret_param(name) or name in self.filter_query_parameters
-
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
-        """Send *request*, unless it is a mint's when replaying, which fails the test before it is sent.
+        """Send *request*, unless it is a mint's hop when replaying, which fails the test before it is sent.
 
         :raises AssertionError: for a ``CachedTokenAuth``'s mint hop, when replaying.
         """
-        if self._replaying and AUTH_SENDING.get() == "mint":
+        if self._replaying and request.extensions.get(AUTH_HOP):
             raise AssertionError(_unreplayable(str(request.url)))
         return await call_next(request)
 
@@ -194,31 +167,6 @@ def _unreplayable(url: str) -> str:
         f"a token mint ({sanitize_url(url)}) is never recorded, so it cannot be replayed: seed the auth with a token "
         "when replaying (CachedTokenAuth.seed)"
     )
-
-
-def _without_secrets(body: bytes, secret: Callable[[str], bool]) -> bytes:
-    """Return *body* with the value of each field *secret* names as ``***``: a JSON document's, else a form's.
-
-    A body that is neither, or names no such field, is returned as it is.
-    """
-    try:
-        document = json.loads(body)
-    except ValueError:
-        pairs = parse_qsl(body.decode("latin-1"), keep_blank_values=True)
-        if not any(secret(name) for name, _ in pairs):
-            return body
-        return urlencode([(name, _REDACTED if secret(name) else value) for name, value in pairs], safe="*").encode()
-    redacted = _json_without_secrets(document, secret)
-    return body if redacted == document else json.dumps(redacted).encode()
-
-
-def _json_without_secrets(value: object, secret: Callable[[str], bool]) -> object:
-    """Return a JSON *value* with the value of every member *secret* names, at any depth, as ``***``."""
-    if isinstance(value, dict):
-        return {key: _REDACTED if secret(key) else _json_without_secrets(item, secret) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_json_without_secrets(item, secret) for item in value]
-    return value
 
 
 def _redacted(value: object) -> object:
