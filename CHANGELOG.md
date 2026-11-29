@@ -6,6 +6,18 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-29
+
+Errors where they are made, from the rest of a full review of 0.13.1, and one security fix. A mistake in code you
+hand headgate (an auth flow, a mint, a pager, a codec, a reader, a sleep, a resolver, a check, an observer, a fake's
+reply) now raises `TypeError` or `ValueError` naming it, where it is given or first used, rather than failing later
+from inside the client, or running on wrongly. A token endpoint's transient failure is `retryable`, and a token
+response a mint cannot read names its request. Some code that ran before is now refused: an empty or blank
+credential, a sync sleep or resolver, a `refresh_margin` set on an instance, an `Auth` whose flow is not an async
+generator, a codec whose `errors` is a list, and an async reader or pager hook. The security fix: under a check of
+your own that admitted a name, a resolver that answered with one made the default transport look it up itself,
+unvetted. Added: `headgate.__version__` and `UploadContent`.
+
 ### Security
 
 - A `SecurityOptions(resolver=)` that answered with anything but IP addresses as text, such as `getaddrinfo`'s own
@@ -2530,7 +2542,8 @@ Python 3.14.
 - The `headgate.msgspec` and `headgate.pydantic` codec flavors, the optional `AsyncCurlTransport` (`headgate[curl]`),
   `headgate.health` snapshots and `headgate.policy.policy_disabled()`.
 
-[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.13.4...HEAD
+[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/kelsayed17/headgate/compare/v0.13.4...v0.14.0
 [0.13.4]: https://github.com/kelsayed17/headgate/compare/v0.13.3...v0.13.4
 [0.13.3]: https://github.com/kelsayed17/headgate/compare/v0.13.2...v0.13.3
 [0.13.2]: https://github.com/kelsayed17/headgate/compare/v0.13.1...v0.13.2
