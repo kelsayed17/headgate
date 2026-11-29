@@ -6,6 +6,16 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-11-29
+
+Security fixes from a full review of 0.13.1. An `Auth` of your own is held to what it declares, on every request its
+flow sends, as a `sign` and an `attach` already were, so a name it set without declaring it no longer follows a
+redirect or a next page to another origin. Over curl, the options that let a server's `Alt-Svc` or an HSTS upgrade
+pick the address are refused under the SSRF guard, and a transport that already sent unvetted requests refuses a
+guard. A header value no request can carry fails as headgate's own error, never as one that holds the value, a minted
+token included. One behavior changes: a plain flow's own token exchange declares the names it sends and trusts its
+host, or moves to `CachedTokenAuth`.
+
 ### Security
 
 - An `Auth` of your own is held to what it declares, as a `sign` and an `attach` are: a header or query parameter its
@@ -2306,7 +2316,8 @@ Python 3.14.
 - The `headgate.msgspec` and `headgate.pydantic` codec flavors, the optional `AsyncCurlTransport` (`headgate[curl]`),
   `headgate.health` snapshots and `headgate.policy.policy_disabled()`.
 
-[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.13.2...HEAD
+[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.13.3...HEAD
+[0.13.3]: https://github.com/kelsayed17/headgate/compare/v0.13.2...v0.13.3
 [0.13.2]: https://github.com/kelsayed17/headgate/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/kelsayed17/headgate/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/kelsayed17/headgate/compare/v0.12.1...v0.13.0
