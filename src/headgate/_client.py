@@ -75,6 +75,7 @@ from headgate._core import (
     Observer,
     Slot,
     Timing,
+    check_header_line,
     check_header_value,
     check_kind,
     check_options,
@@ -252,7 +253,7 @@ class _Call:
 
     method: Method
     url: CallUrl
-    options: CallOptions | RequestOptions | StreamOptions
+    options: CallOptions | RequestOptions | StreamOptions | EventOptions
 
 
 class _BlockError(Exception):
@@ -669,14 +670,16 @@ class Client:
         check_options("events", options, EVENT_KEYS, _EVENT_HINTS)
         check_kind("last_event_id", last_event_id, (str, type(None)), "the id of the last event seen, a str, or None")
         if last_event_id is not None:
-            check_header_value("last_event_id", last_event_id, "Last-Event-ID")
+            check_header_line("last_event_id", last_event_id, "Last-Event-ID")
         # Before the merge below, which would take a list of pairs as headers.
         check_overrides(options)
         # Merged case-insensitively, so Last-Event-ID replaces one however headers= spelled it.
         headers = httpx2.Headers(options.get("headers"))
         headers.setdefault("Accept", _EVENT_STREAM)
         if bool(last_event_id):
-            headers["Last-Event-ID"] = last_event_id
+            # As UTF-8, as the HTML standard sends it: an event's id is any text, which httpx2 would write as ASCII.
+            kept = [(name, value) for name, value in headers.raw if name.lower() != b"last-event-id"]
+            headers = httpx2.Headers([*kept, (b"Last-Event-ID", last_event_id.encode())])
         timeout = options.get("timeout")
         options = options.copy()
         options["headers"] = headers
@@ -686,7 +689,8 @@ class Client:
             check_kind("timeout", timeout, Timeouts, "a Timeouts, such as Timeouts(read=5.0)")
             if timeout.read is None:
                 options["timeout"] = replace(timeout, read=math.inf)
-        return self.stream(url, **options)
+        # Checked above; stream() would check the headers again, the Last-Event-ID too, which may be any text.
+        return self._streamed(_Call("GET", url, options))
 
     @overload
     def paginate[I, P](
@@ -1074,7 +1078,7 @@ class Client:
             return SEND_ONCE if retry is None else retry
         return None
 
-    def _follows(self, options: CallOptions | RequestOptions | StreamOptions) -> bool:
+    def _follows(self, options: CallOptions | RequestOptions | StreamOptions | EventOptions) -> bool:
         """Return whether a call with *options* follows redirects: its own choice, else the view's, the client's."""
         if "follow_redirects" in options:
             return options["follow_redirects"]
@@ -1102,6 +1106,7 @@ class Client:
             if not key.strip():
                 msg = f"IdempotencyKeys(factory=...) must return a key that is not empty or blank (got {key!r})"
                 raise ValueError(msg)
+            check_header_value("IdempotencyKeys(factory=...)", key, header)
         if key is not None:
             request.headers.setdefault(header, key)
         context.idempotency_key = request.headers.get(header)

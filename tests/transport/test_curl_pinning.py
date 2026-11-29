@@ -16,7 +16,7 @@ import copy
 import socket
 import types
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast, override
 
 import httpx2
 import pytest
@@ -375,6 +375,11 @@ async def test_clients_given_one_objects_method_may_share_a_transport() -> None:
         pytest.param(CurlOpt.UNIX_SOCKET_PATH, "/run/docker.sock", id="UNIX_SOCKET_PATH"),
         pytest.param(CurlOpt.ABSTRACT_UNIX_SOCKET, "internal", id="ABSTRACT_UNIX_SOCKET"),
         pytest.param(CurlOpt.PORT, 6379, id="PORT"),
+        # A server's Alt-Svc, and an HSTS upgrade to port 443, lead curl to an endpoint it resolves for itself.
+        pytest.param(CurlOpt.ALTSVC_CTRL, 1 << 3, id="ALTSVC_CTRL"),
+        pytest.param(CurlOpt.ALTSVC, "altsvc.txt", id="ALTSVC"),
+        pytest.param(CurlOpt.HSTS_CTRL, 1, id="HSTS_CTRL"),
+        pytest.param(CurlOpt.HSTS, "hsts.txt", id="HSTS"),
     ],
 )
 async def test_a_curl_option_choosing_the_address_is_refused_with_the_guard(option: CurlOpt, value: object) -> None:
@@ -383,4 +388,40 @@ async def test_a_curl_option_choosing_the_address_is_refused_with_the_guard(opti
     with pytest.raises(ValueError, match=f"cannot be combined with curl_options {option.name}"):
         _client(transport, _GUARDED)
     async with _client(transport):  # the refusal bound nothing: the transport still serves an unguarded client
+        pass
+
+
+class _Wraps(httpx2.AsyncBaseTransport):
+    """A transport of the caller's own that sends on *inner*, as a logging or metrics wrapper does."""
+
+    def __init__(self, inner: httpx2.AsyncBaseTransport) -> None:
+        """Send on *inner*."""
+        self._inner = inner
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        """Send *request* on the wrapped transport."""
+        return await self._inner.handle_async_request(request)
+
+
+async def test_a_guard_is_refused_on_a_transport_that_sent_requests_no_guard_vetted() -> None:
+    """Refuse a guarded client on a curl transport a wrapper sent unvetted requests on, which curl keeps connections of.
+
+    A client built on a wrapper never bound the curl transport inside it, so a guarded client built on that transport
+    later was accepted, and sent its vetted, pinned request down a connection the unguarded client had pooled.
+    """
+    transport = AsyncCurlTransport(impersonate="chrome")
+    async with serving() as server:
+        unguarded = Client(base_url=server.url("/v1"), http=HttpOptions(transport=_Wraps(transport)))
+        await unguarded.get("x", expect=RESPONSE)
+        with pytest.raises(ValueError, match=r"already sent requests no SSRF guard vetted"):
+            _client(transport, _GUARDED)
+    await transport.aclose()
+
+
+@pytest.mark.parametrize("option", [CurlOpt.ALTSVC_CTRL, CurlOpt.HSTS_CTRL], ids=["ALTSVC_CTRL", "HSTS_CTRL"])
+async def test_a_curl_option_turning_alt_svc_or_hsts_off_is_accepted_with_the_guard(option: CurlOpt) -> None:
+    """Accept ``ALTSVC_CTRL`` or ``HSTS_CTRL`` set to 0, which turns the engine off, as leaving it out does."""
+    transport = AsyncCurlTransport(impersonate="chrome", curl_options={option: 0})
+    async with _client(transport, _GUARDED):
         pass

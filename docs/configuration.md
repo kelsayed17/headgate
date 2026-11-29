@@ -165,7 +165,8 @@ curl is handed the addresses the guard vetted, and never looks a name up itself 
 It is final: a subclass raises `TypeError`. A change to each request (a header, a log line) belongs in a
 [middleware](#middleware), which runs on every attempt. A transport of your own that wraps it and sends through it
 works, but the guard does not pin a wrapper: it vets each hop before it is sent, as for any custom transport, and curl
-then looks the name up itself.
+then looks the name up itself, unless a guarded client built on the curl transport itself bound it to its guard:
+every request sent through it is then vetted and pinned by that guard, a wrapper's included.
 
 ## Middleware
 
@@ -388,9 +389,15 @@ httpx2 sends it.
 
 Every header given as an option (those four, a call's own `headers=`, and `IdempotencyKeys(header=)`) is one a request
 can carry: a name that is not an HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``, so no space, colon or line
-break), and a value holding CR, LF or NUL, raise `ValueError` where they are given, naming the option and the header,
-not the value. A transport that writes headers as given, as curl does, would end the header at the line break and send
-the rest as another.
+break), and a value holding CR, LF or NUL, or a `str` value with a character outside ASCII, raise `ValueError` where
+they are given, naming the option and the header, not the value. A transport that writes headers as given, as curl
+does, would end the header at the line break and send the rest as another, and httpx2 writes a `str` value as ASCII,
+so one outside it failed every call that sent it, with the value in the error: encode such a value as the API asks,
+percent-encoded say. A call's `headers=` given as an `httpx2.Headers` sends its bytes as given, so a value the API
+takes as raw bytes (UTF-8, say) goes there; default headers are kept as text, and refuse one. The same holds for
+`BearerAuth(token=)`, `StaticHeaderAuth`, `HttpOptions(user_agent=)` and the keys `IdempotencyKeys(factory=)` makes. A
+`CachedTokenAuth` drops a minted token its `attach` cannot send, and fails the call, and the calls waiting on that
+mint, as an unusable token response; a `sign` that writes such a value fails the call with `ValueError`.
 
 A header the client's auth sets (one it declares in `credential_headers`) cannot be a default: `HttpOptions(headers=)`
 or a view's `headers=` naming one raises `ValueError` where it is given. Every request would carry it before the auth

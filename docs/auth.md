@@ -42,26 +42,35 @@ class KeyAuth(Auth):
         yield request
 ```
 
-A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or whose
-names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
+The flow is held to its declarations: a header or query parameter it sets that it does not declare raises `TypeError`
+naming it before the request is sent, as for a `sign` or an `attach`, since the guard withholds only declared names from
+an origin you do not trust. That holds for every request the flow sends: the call's own, one it builds in its place, and
+one of its own (a token exchange), which may carry the call's headers and parameters but no other undeclared one. A
+token exchange to a host the client does not trust therefore declares its names and trusts the host
+(`SecurityOptions(trusted_origins=...)`), since the guard withholds declared names from an origin it does not trust; a
+`CachedTokenAuth`'s mint needs neither, as its hops go to the origin they address, and no other. The flow answers only
+for what it sets, in the names the client read when it was built: not for what a middleware or the guard changed on a
+request it sends again after a 401, nor for `Authorization`, `Proxy-Authorization` and `Cookie`, which the guard
+withholds from every origin you do not trust whatever an auth declares (httpx2's `DigestAuth` sends back the cookies a
+401 sets). A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or
+whose names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
 class is defined (or, for a property, when the client is built). A base class of your own whose `__init_subclass__`
-skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A
-declaration of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way, since each names the
-client, the body or the format it wants, never a credential; so does one that frames the request (`Host`,
-`Connection`, `Content-Length`, `Transfer-Encoding`), which httpx2 sets before an auth runs (the first two on every
-request, the others on one with a body), so a signer that declared one signed none of those. A hook may set
-`User-Agent`, `Content-Type` or an `Accept` header without declaring it, and leaves the ones that frame the request to
-httpx2; a fixed value goes in `HttpOptions(headers=...)` or a call's `headers=` (a `User-Agent` in
-`HttpOptions(user_agent=...)`). The
+skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A declaration
+of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way, since each names the client, the
+body or the format it wants, never a credential; so does one that frames the request (`Host`, `Connection`,
+`Content-Length`, `Transfer-Encoding`), which httpx2 sets before an auth runs (the first two on every request, the
+others on one with a body), so a signer that declared one signed none of those. A hook may set `User-Agent`,
+`Content-Type` or an `Accept` header without declaring it, and leaves the ones that frame the request to httpx2; a fixed
+value goes in `HttpOptions(headers=...)` or a call's `headers=` (a `User-Agent` in `HttpOptions(user_agent=...)`). The
 declared query parameters are registered as secret when a client is built with the auth, so every URL headgate shows
 redacts them, httpx2's own log line included. A fixed header needs no class: `StaticHeaderAuth`. Every auth class
 headgate ships may be subclassed too, as `BearerAuth` subclasses `StaticHeaderAuth`: the client calls an auth through
 its declarations and its async flow, `async_auth_flow`, which `SigningAuth` and `CachedTokenAuth` keep final. httpx2's
 own `async_auth_flow` runs `auth_flow`, so an `auth_flow` override runs in an `Auth` subclass that writes no
-`async_auth_flow`, as the `Digest` below does; every auth headgate ships writes its own, which never calls `auth_flow`, so a
-subclass of one that overrides `auth_flow` raises `TypeError` when it is defined. A header computed per request
-belongs in a [`SigningAuth`](#signingauth)'s `sign()`.
-For basic auth, `StaticHeaderAuth({"Authorization": "Basic " + base64.b64encode(b"user:pass").decode()})`.
+`async_auth_flow`, as the `Digest` below does; every auth headgate ships writes its own, which never calls `auth_flow`,
+so a subclass of one that overrides `auth_flow` raises `TypeError` when it is defined. A header computed per request
+belongs in a [`SigningAuth`](#signingauth)'s `sign()`. For basic auth, `StaticHeaderAuth({"Authorization": "Basic " +
+base64.b64encode(b"user:pass").decode()})`.
 
 Digest auth is httpx2's own flow with the declarations added, since `httpx2.DigestAuth` declares nothing:
 

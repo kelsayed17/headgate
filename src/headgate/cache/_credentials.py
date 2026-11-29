@@ -59,10 +59,18 @@ from typing import TYPE_CHECKING, Final, override
 
 import httpx2
 
-from headgate._core import EXPLICIT_HEADERS, CredentialCarrier, CredentialStamper, ExplicitHeaders
+from headgate._auth import CachedTokenAuth, Stamped, refuse_names, refuse_undeclared, stamped_names
+from headgate._core import (
+    EXPLICIT_HEADERS,
+    UNDECLARABLE,
+    CredentialCarrier,
+    CredentialStamper,
+    ExplicitHeaders,
+)
 from headgate._url import is_secret_param
 from headgate.cache._policy import Partition
 from headgate.security._addresses import deciders, forbidden_reason
+from headgate.security._credentials import CHAIN_ORIGIN
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable
@@ -107,13 +115,27 @@ _NOTHING_SET: Final = CallerCredentials(frozenset(), frozenset())
 
 
 class _CallerMarking(httpx2.Auth):
-    """Mark each request with the :class:`CallerCredentials` it carries, then run the auth's flow unchanged."""
+    """Mark each request with the :class:`CallerCredentials` it carries, then run the auth's flow, held to its names.
 
-    def __init__(self, auth: httpx2.Auth, *, headers: frozenset[str], params: frozenset[str]) -> None:
+    Every request the flow sends is held to what the auth declares, as a ``sign``'s and an ``attach``'s is: the guard
+    takes only declared names off a hop to an untrusted origin, so an undeclared one (a typo) would follow a redirect or
+    a next page anywhere. A request the flow built (in the call's place, or of its own: a token exchange) may carry the
+    call's names, and frames itself. The flow answers only for what it set while it held the request: what the send
+    changed on one it sends again (a middleware's header, the guard's ``Host`` for another origin) is not its own. The
+    headers the guard withholds from every untrusted origin, whatever an auth declares (:data:`ALWAYS_SECRET_HEADERS`),
+    need no declaration: httpx2's ``DigestAuth`` sends back the cookies a 401 sets. The names are the ones the guard
+    read when the client was built. A ``CachedTokenAuth``'s mint hop (marked with the
+    :data:`~headgate.security._credentials.CHAIN_ORIGIN`) is not held to them: the guard keeps whatever it carries (a
+    client secret, in a header or the body) to the origin its flow addressed, and refuses a redirect off it.
+    """
+
+    def __init__(self, auth: Auth, *, headers: frozenset[str], params: frozenset[str]) -> None:
         """Run *auth*, marking which of *headers* (lower case) and *params* each request carries before it does."""
         self._auth = auth
         self._headers = headers
         self._params = params
+        # Only a CachedTokenAuth's flow, which is final, marks its mint hops with a chain origin.
+        self._mints = isinstance(auth, CachedTokenAuth)
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
@@ -121,16 +143,55 @@ class _CallerMarking(httpx2.Auth):
             headers=frozenset(name for name in self._headers if name in request.headers),
             params=frozenset(name for name in self._params if name in request.url.params),
         )
+        hook = _flow_name(self._auth)
+        # Each request the flow sent, by identity, as the flow last held it: the call's before the flow ran, and each
+        # as it came back from its send. Each is kept alive here, so no other request takes its id.
+        held = {id(request): (request, stamped_names(request))}
+        # Every name the call's request carried, before a send changed it or after (a header the guard withheld).
+        carried = (set(request.headers.keys()), set(request.url.params))
         flow = self._auth.async_auth_flow(request)
         try:
             sent = await anext(flow)
             while True:
+                if not (self._mints and CHAIN_ORIGIN in sent.extensions):
+                    self._refuse_undeclared(hook, sent, held, carried)
                 response = yield sent
+                held[id(sent)] = (sent, stamped_names(sent))
+                if sent is request:
+                    carried[0].update(request.headers.keys())
+                    carried[1].update(request.url.params)
                 sent = await flow.asend(response)
         except StopAsyncIteration:
             return
         finally:
             await flow.aclose()
+
+    def _refuse_undeclared(
+        self,
+        hook: str,
+        sent: httpx2.Request,
+        held: dict[int, tuple[httpx2.Request, Stamped]],
+        carried: tuple[set[str], set[str]],
+    ) -> None:
+        """Refuse a name *sent* carries that the auth does not declare and it did not when the flow last held it.
+
+        A request the flow did not hold before (one it built) frames itself, and may carry any name the call's request
+        *carried*: its header names and its query parameter names.
+        """
+        own = held.get(id(sent))
+        declared = (self._headers, self._params)
+        if own is not None:
+            refuse_undeclared(self._auth, hook, sent, own[1], exempt=ALWAYS_SECRET_HEADERS, declared=declared)
+            return
+        headers = frozenset(sent.headers.keys()) - carried[0] - UNDECLARABLE - ALWAYS_SECRET_HEADERS - self._headers
+        params = frozenset(sent.url.params) - carried[1] - self._params
+        refuse_names(self._auth, hook, headers | params)
+
+
+def _flow_name(auth: Auth) -> str:
+    """Return the name of the flow *auth* wrote: ``auth_flow`` when the ``async_auth_flow`` it runs is httpx2's own."""
+    owner = next(cls for cls in type(auth).__mro__ if "async_auth_flow" in vars(cls))
+    return "auth_flow" if owner is httpx2.Auth else "async_auth_flow"
 
 
 def mark_caller_credentials(auth: Auth | None) -> httpx2.Auth | None:

@@ -37,6 +37,7 @@ from headgate._core._kinds import (
     check_callable,
     check_collection,
     check_default_headers,
+    check_header_line,
     check_header_name,
     check_header_value,
     check_headers,
@@ -58,6 +59,7 @@ from headgate._core._kinds import (
     refuse_subclass,
     refuse_undeclarable,
     sealed,
+    sendable_header_value,
     type_text,
 )
 from headgate._core._origin import origin_of, origin_text
@@ -130,6 +132,7 @@ __all__ = [
     "check_collection",
     "check_default_headers",
     "check_fragment",
+    "check_header_line",
     "check_header_name",
     "check_header_value",
     "check_headers",
@@ -163,6 +166,7 @@ __all__ = [
     "retry_after_of",
     "sealed",
     "segments_hold",
+    "sendable_header_value",
     "system_random",
     "timing_override",
     "type_text",

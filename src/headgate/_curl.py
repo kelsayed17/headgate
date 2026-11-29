@@ -111,6 +111,7 @@ except ImportError as exc:
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from io import BytesIO
 
+from curl_cffi.requests import Headers as _CurlHeaders
 from curl_cffi.requests import Response as _Response
 from curl_cffi.requests.impersonate import BrowserTypeLiteral
 
@@ -172,7 +173,21 @@ _ADDRESS_OPTIONS = (
     CurlOpt.ABSTRACT_UNIX_SOCKET,
     # The pin covers a host on the URL's port: another port is one curl resolves for itself.
     CurlOpt.PORT,
+    # A server's Alt-Svc, and an HSTS upgrade to port 443, lead curl to an endpoint it resolves for itself.
+    CurlOpt.ALTSVC_CTRL,
+    CurlOpt.ALTSVC,
+    CurlOpt.HSTS_CTRL,
+    CurlOpt.HSTS,
 )
+
+#: The address options that 0 turns off, as leaving them out does: no Alt-Svc or HSTS engine runs then.
+_OFF_AT_ZERO: Final = frozenset({CurlOpt.ALTSVC_CTRL, CurlOpt.HSTS_CTRL})
+
+
+def _sets(given: Mapping[CurlOpt, Any], option: CurlOpt) -> bool:
+    """Return whether *given* sets *option*: names it, but not as 0 for an option that 0 turns off."""
+    return option in given and not (option in _OFF_AT_ZERO and given[option] == 0)
+
 
 #: The curl options that put a header or a credential on requests below every hook, where it would reach the other
 #: origins a redirect leads to, past the credential guard and the redaction of secrets; a header list adds its lines to
@@ -264,12 +279,13 @@ class GuardBinding:
     for every copy of the transport, which shares the session.
     """
 
-    __slots__ = ("_address_options", "_bound", "_holds", "_lock", "closed", "guard")
+    __slots__ = ("_address_options", "_bound", "_holds", "_lock", "_sent_unbound", "closed", "guard")
 
     def __init__(self, address_options: Sequence[str] = ()) -> None:
         """Start unbound and open, with the names of the transport's own *address_options*, if it has any."""
         self._address_options = tuple(address_options)
         self._bound = False
+        self._sent_unbound = False
         self._holds = 0
         self._lock = threading.Lock()
         self.guard: AddressGuard | None = None
@@ -298,12 +314,24 @@ class GuardBinding:
             self.closed = True
             return was_open
 
+    def sending(self) -> AddressGuard | None:
+        """Return the guard a request is sent under, recording one sent while no client had bound the transport.
+
+        A client built on a transport of its own that wraps this one binds nothing, and curl keeps the connections its
+        requests open, which no guard vetted.
+        """
+        with self._lock:
+            if not self._bound:
+                self._sent_unbound = True
+            return self.guard
+
     def bind(self, guard: AddressGuard | None) -> None:
         """Serve only requests the SSRF *guard* vets (``None``: an unguarded client), pinning each to its addresses.
 
         :raises ValueError: when the transport is closed, so a client built on it could send nothing; when it already
-            serves another guard (or none, or one where *guard* is none); or when *guard* is given and
-            ``curl_options`` choose the connection's address (a proxy, a resolve or a connect-to entry, a Unix socket).
+            serves another guard (or none, or one where *guard* is none); when *guard* is given and the transport
+            already sent a request unbound, whose connection curl keeps; or when *guard* is given and ``curl_options``
+            choose the connection's address (a proxy, a resolve or a connect-to entry, a Unix socket).
         """
         with self._lock:
             if self.closed:
@@ -318,6 +346,13 @@ class GuardBinding:
                     "(SecurityOptions(block_private_hosts=..., resolver=..., check=...)): curl shares its DNS cache "
                     "and connections across requests, so give each client its own transport, or give them the same "
                     "guard: block_private_hosts alike, and the same check and resolver objects"
+                )
+                raise ValueError(msg)
+            if guard is not None and self._sent_unbound:
+                msg = (
+                    "this AsyncCurlTransport already sent requests no SSRF guard vetted (through a transport of yours "
+                    "that wraps it, say), and curl keeps the connections they opened: give the guarded client a "
+                    "transport of its own"
                 )
                 raise ValueError(msg)
             if guard is not None and self._address_options:
@@ -372,10 +407,13 @@ def _refuse_misframed(request: httpx2.Request, body: bytes) -> None:
 
 
 def _refuse_unsendable_headers(request: httpx2.Request) -> None:
-    """Refuse *request* when a header's name or value holds a line break or a NUL, as httpx2's own transport does.
+    """Refuse *request* when a header holds what curl cannot send as given, a line break or a NUL among them.
 
-    The options that set a header refuse one where it is given; a value set on the way (a minted token, a middleware's
-    or a signer's stamp, an idempotency key) reaches here. The value is not quoted, since it may be a credential.
+    That is also a value of bytes that are not UTF-8, or a name outside ASCII. The options that set a header refuse one
+    where it is given; a value set on the way (a minted token, a middleware's
+    or a signer's stamp, an idempotency key) reaches here. curl_cffi writes each header line as UTF-8 text, so bytes
+    that are not UTF-8 (Latin-1, say) would go out re-encoded, other bytes than the ones given. The value is not
+    quoted, since it may be a credential.
 
     :raises httpx2.LocalProtocolError: naming the header, before anything is sent.
     """
@@ -383,6 +421,18 @@ def _refuse_unsendable_headers(request: httpx2.Request) -> None:
         if _UNSENDABLE.search(name) or _UNSENDABLE.search(value):
             msg = f"the header {name.decode('latin-1')!r} holds a line break or a NUL, which no request can send"
             raise httpx2.LocalProtocolError(msg, request=request)
+        if not name.isascii():
+            msg = f"the header name {name.decode('latin-1')!r} holds a byte outside ASCII, which no header name holds"
+            raise httpx2.LocalProtocolError(msg, request=request)
+        if not value.isascii():
+            try:
+                value.decode()
+            except UnicodeDecodeError:
+                msg = (
+                    f"the header {name.decode('latin-1')!r} holds bytes that are not UTF-8, which curl cannot send as "
+                    "given: it writes each header line as UTF-8"
+                )
+                raise httpx2.LocalProtocolError(msg, request=request) from None
 
 
 def guard_binding(transport: httpx2.AsyncBaseTransport) -> GuardBinding | None:
@@ -486,7 +536,7 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
             **given,
         }
         self._default_headers = default_headers
-        self._guard = GuardBinding([option.name for option in _ADDRESS_OPTIONS if option in given])
+        self._guard = GuardBinding([option.name for option in _ADDRESS_OPTIONS if _sets(given, option)])
         self._session = _Session(
             max_clients=max_connections,
             impersonate=impersonate,
@@ -505,7 +555,7 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
             raise httpx2.UnsupportedProtocol(msg, request=request)
         _refuse_unsendable_headers(request)
         # Vetted before the body is read, so a lookup that fails leaves a one-shot body unread, and the call retryable.
-        guard = self._guard.guard
+        guard = self._guard.sending()
         resolve = None if guard is None else _resolve_entry(request, await vet_request(guard, request))
         # Read from the stream on every send, as a native transport does: `aread()` would keep the first read and send
         # it again, hiding a one-shot body sent twice.
@@ -527,7 +577,9 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
                 method=method,
                 url=str(request.url),
                 data=body,
-                headers=headers.raw,
+                # As UTF-8, which curl_cffi writes each line in: left to guess, it guesses from its own default
+                # headers, ASCII, and a value outside it fails to decode.
+                headers=_CurlHeaders(headers.raw, encoding="utf-8"),
                 # The call's own timeouts, not those its deadline cut: curl keeps them for the whole transfer, a
                 # stream's body included, while the call's deadline bounds waiting for the head.
                 timeout=_curl_timeout(dict(CallContext.requested_timeouts(request))),

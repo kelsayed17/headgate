@@ -361,7 +361,7 @@ async def test_a_request_goes_through_curl_and_comes_back_as_an_httpx_response(s
     assert call["data"] == b"payload"
     assert call["stream"] is True
     assert call["timeout"] == (_CONNECT_TIMEOUT, _READ_TIMEOUT)
-    assert (b"x-test", b"1") in [(k.lower(), v) for k, v in call["headers"]]
+    assert (b"x-test", b"1") in [(k.lower(), v) for k, v in call["headers"].raw]
 
 
 async def test_an_unknown_http_version_and_empty_reason_fall_back_to_httpxs_defaults(
@@ -511,7 +511,7 @@ async def test_default_headers_drop_httpxs_own_defaults_but_keep_one_the_caller_
     async with httpx2.AsyncClient(transport=transport) as client:
         await client.get(_URL, headers={"Accept": "application/vnd.test+json"})
     (call,) = session.calls
-    sent = {k.lower(): v for k, v in call["headers"]}
+    sent = {k.lower(): v for k, v in call["headers"].raw}
     assert b"user-agent" not in sent
     assert sent[b"accept"] == b"application/vnd.test+json"
 
@@ -533,7 +533,7 @@ async def test_default_headers_drop_headgates_own_user_agent(
     async with client:
         await client.get("x", expect=nothing)
     (call,) = session.calls
-    sent = {k.lower(): v for k, v in call["headers"]}
+    sent = {k.lower(): v for k, v in call["headers"].raw}
     assert (sent[b"user-agent"].decode().partition(" ")[0] if b"user-agent" in sent else None) == kept
 
 
@@ -562,7 +562,7 @@ async def test_default_headers_leave_a_retried_request_as_the_cache_stores_it(se
         await connection.close()
 
     assert len(session.calls) == len(("503", "200")), "the second call was served from the cache"
-    assert all(b"accept" not in {name.lower() for name, _ in call["headers"]} for call in session.calls)
+    assert all(b"accept" not in {name.lower() for name, _ in call["headers"].raw} for call in session.calls)
 
 
 async def test_without_default_headers_httpxs_defaults_are_sent(sessions: list[_Session]) -> None:
@@ -570,7 +570,7 @@ async def test_without_default_headers_httpxs_defaults_are_sent(sessions: list[_
     transport, session = _transport(sessions, default_headers=False)
     await _get(transport)
     (call,) = session.calls
-    assert b"user-agent" in {k.lower() for k, _ in call["headers"]}
+    assert b"user-agent" in {k.lower() for k, _ in call["headers"].raw}
 
 
 @pytest.mark.parametrize(
@@ -956,3 +956,42 @@ async def test_a_content_length_that_reads_as_the_bodys_length_is_sent_over_curl
         async with httpx2.AsyncClient(transport=transport) as client:
             response = await client.post(server.url("/x"), headers=headers, content=b"asset=XBT")
     assert (response.status_code, [seen.body for seen in server.requests]) == (httpx2.codes.OK, [b"asset=XBT"])
+
+
+async def test_curl_sends_a_header_value_outside_ascii_as_its_utf_8_bytes() -> None:
+    """Send UTF-8 bytes as given (an event stream's ``Last-Event-ID``, a value given as bytes), as httpx2's own does.
+
+    curl_cffi decoded the header lines in the encoding it guessed from its own default headers, ASCII, and raised
+    ``UnicodeDecodeError`` before sending anything.
+    """
+    value = "\u65e5\u672c-\u00e9t\u00e9-42".encode()
+    async with serving() as server:
+        transport = AsyncCurlTransport(impersonate="chrome")
+        async with httpx2.AsyncClient(transport=transport) as client:
+            response = await client.get(server.url("/x"), headers=httpx2.Headers([(b"Last-Event-ID", value)]))
+    [seen] = server.requests
+    assert (response.status_code, seen.headers["last-event-id"].encode("latin-1")) == (httpx2.codes.OK, value)
+
+
+async def test_curl_refuses_a_header_value_it_cannot_send_as_given() -> None:
+    """Refuse bytes that are not UTF-8, which curl_cffi would send re-encoded, naming the header, before sending."""
+    transport = AsyncCurlTransport(impersonate="chrome")
+    latin_1 = httpx2.Headers([(b"X-Name", "\u00e9t\u00e9".encode("latin-1"))])
+    request = httpx2.Request("GET", "https://api.example.test/", headers=latin_1)
+    try:
+        with pytest.raises(httpx2.LocalProtocolError, match=r"^the header 'X-Name' holds bytes that are not UTF-8"):
+            await transport.handle_async_request(request)
+    finally:
+        await transport.aclose()
+
+
+async def test_curl_refuses_a_header_name_outside_ascii() -> None:
+    """Refuse a header name holding a byte outside ASCII, which no header name holds, before curl_cffi decodes it."""
+    transport = AsyncCurlTransport(impersonate="chrome")
+    named = httpx2.Headers([("X-Näme".encode(), b"1")])
+    request = httpx2.Request("GET", "https://api.example.test/", headers=named)
+    try:
+        with pytest.raises(httpx2.LocalProtocolError, match=r"^the header name 'X-N.*' holds a byte outside ASCII"):
+            await transport.handle_async_request(request)
+    finally:
+        await transport.aclose()

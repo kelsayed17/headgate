@@ -18,6 +18,7 @@ __all__ = [
     "check_callable",
     "check_collection",
     "check_default_headers",
+    "check_header_line",
     "check_header_name",
     "check_header_value",
     "check_headers",
@@ -39,6 +40,7 @@ __all__ = [
     "refuse_subclass",
     "refuse_undeclarable",
     "sealed",
+    "sendable_header_value",
     "type_text",
 ]
 
@@ -239,19 +241,32 @@ def check_headers(option: str, value: object) -> None:
     """Refuse *value*, given as the headers *option*, unless it maps header names to ``str`` values a request can carry.
 
     A transport that writes each header as given (curl does) would end a header at a line break in its value or name,
-    and send what follows as a header the caller never wrote.
+    and send what follows as a header the caller never wrote. An ``httpx2.Headers`` holds bytes, which go out as
+    given, as httpx2 writes them, so a value outside ASCII given as bytes (UTF-8, say) is the caller's encoding.
 
     :raises TypeError: as :func:`check_str_mapping` does: for pairs, and a name or value that is not a ``str``.
     :raises ValueError: for a name that is not an HTTP token, and a value holding CR, LF or NUL, naming the header but
-        not the value, which may be a secret.
+        not the value, which may be a secret; and for a ``str`` value outside ASCII, as :func:`check_header_value`.
     """
     check_str_mapping(option, value, "a mapping of header names to str values, such as {'Accept-Language': 'en'}")
+    if isinstance(value, httpx2.Headers):
+        for raw_name, raw_value in value.raw:
+            # Latin-1 maps each byte to one character, so a line break reads as one.
+            name = raw_name.decode("latin-1")
+            check_header_name(option, name)
+            check_header_line(option, raw_value.decode("latin-1"), name)
+        return
     for name, text in cast("Mapping[str, str]", value).items():
         check_header_name(option, name)
         check_header_value(option, text, name)
 
 
-def check_header_value(option: str, value: str, header: str) -> None:
+def sendable_header_value(value: str) -> bool:
+    """Return whether *value* can go in a request's header: ASCII, as httpx2 writes a ``str``, with no line break."""
+    return value.isascii() and _LINE_BREAK.search(value) is None
+
+
+def check_header_line(option: str, value: str, header: str) -> None:
     """Refuse *value*, sent as the header *header* by *option*, when it holds CR, LF or NUL, which no header can carry.
 
     :raises ValueError: naming the option and the header but not the value, which may be a secret: a line break would
@@ -265,6 +280,22 @@ def check_header_value(option: str, value: str, header: str) -> None:
         raise ValueError(msg)
 
 
+def check_header_value(option: str, value: str, header: str) -> None:
+    """Refuse *value*, sent as the header *header* by *option*, unless a request can carry it: ASCII, no CR, LF or NUL.
+
+    :raises ValueError: naming the option and the header but not the value, which may be a secret: a line break would
+        end the header there, and send what follows as a header the caller never wrote; httpx2 writes a ``str`` value
+        as ASCII, and a character outside it failed the call that sent it, with the value in the error.
+    """
+    check_header_line(option, value, header)
+    if not value.isascii():
+        msg = (
+            f"{option_text(option)} takes header values in ASCII, as httpx2 writes them (got a character outside ASCII "
+            f"under {header!r}): encode the value as the API asks, percent-encoded say"
+        )
+        raise ValueError(msg)
+
+
 def check_default_headers(option: str, value: object) -> None:
     """Refuse *value*, given as the default headers *option*, unless it maps each header name, once, to a ``str``.
 
@@ -273,11 +304,23 @@ def check_default_headers(option: str, value: object) -> None:
     its values joined with ``", "``, or one of them alone: neither is what was written, and a server reads
     ``Cookie: a=1, b=2`` as the one cookie ``a``, since a cookie's pairs are joined with ``"; "``.
 
+    They are kept as text, so an ``httpx2.Headers`` value outside ASCII is refused here too: a call's own
+    ``headers=`` sends one's bytes as given.
+
     :raises TypeError: as :func:`check_headers` does.
-    :raises ValueError: as :func:`check_headers` does, and for a header named more than once, compared
-        case-insensitively, naming it.
+    :raises ValueError: as :func:`check_headers` does, for a value outside ASCII given as bytes, and for a header
+        named more than once, compared case-insensitively, naming it.
     """
     check_headers(option, value)
+    if isinstance(value, httpx2.Headers):
+        for raw_name, raw_value in value.raw:
+            if not raw_value.isascii():
+                msg = (
+                    f"{option_text(option)} takes header values in ASCII, which it keeps as text (got bytes outside "
+                    f"ASCII under {raw_name.decode('latin-1')!r}): a call's headers= sends an httpx2.Headers' bytes "
+                    "as given"
+                )
+                raise ValueError(msg)
     lines = value.multi_items() if isinstance(value, httpx2.Headers) else cast("Mapping[str, str]", value).items()
     seen: set[str] = set()
     for name in (name.lower() for name, _ in lines):

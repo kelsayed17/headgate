@@ -6,6 +6,51 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Security
+
+- An `Auth` of your own is held to what it declares, as a `sign` and an `attach` are: a header or query parameter its
+  flow sets that it does not declare (a typo, `x-api-key` for `x-key`) raises `TypeError` naming it before the request
+  is sent, on every request the flow sends: the call's own, one built in its place, and one of the flow's own (a token
+  exchange), which may carry the call's names. It followed a redirect or a next page to any origin, since the guard
+  withholds only declared names. The flow answers only for what it sets: not for what a middleware or the guard
+  changed on a request it sends again after a 401, nor for `Authorization`, `Proxy-Authorization` and `Cookie`, which
+  the guard withholds whatever an auth declares (httpx2's `DigestAuth` sends back the cookies a 401 sets).
+- Over curl, `CurlOpt.ALTSVC_CTRL`, `ALTSVC`, `HSTS_CTRL` and `HSTS` are refused under the SSRF guard, as the other
+  options that choose the address are (`ALTSVC_CTRL` and `HSTS_CTRL` at 0, which turns them off, are not): with them,
+  a server's `Alt-Svc`, or an HSTS upgrade to port 443, sent later requests to an endpoint curl resolved itself, which
+  the guard never vetted.
+- A curl transport that already sent requests no SSRF guard vetted, through a transport of your own that wraps it (so
+  no client bound it), refuses a guarded client built on it after, with `ValueError`: the guarded client's vetted,
+  pinned requests went down the connections the unguarded ones had opened.
+- A `str` header value outside ASCII, which httpx2 writes a `str` value in, raised `UnicodeEncodeError`, outside
+  headgate's errors, holding the whole value: a token, a key, a signature. `BearerAuth(token=)`, `StaticHeaderAuth`,
+  default headers, `HttpOptions(user_agent=)`, a call's `headers=` and `idempotency_key=`, and the keys
+  `IdempotencyKeys(factory=)` makes refuse one with `ValueError` where it is given or made, naming the option and the
+  header, not the value; a call's `headers=` given as an `httpx2.Headers` sends its bytes as given. A `sign` that
+  writes one fails the call with `ValueError` naming it, without the value. A minted token no header can carry stayed
+  cached and failed every call until it was due for refresh: the default `attach` refuses it, and an override's write
+  of one is caught, so the call raises `ResponseParseError` as an unusable token, without it; the calls waiting on
+  that mint share the failure, and the token is not kept, a held one (`seed()`) included, so no later call sends it.
+
+### Changed
+
+- A plain `Auth` flow's request of its own (a token exchange) is held to the auth's declarations, as the call's
+  request is: a header or query parameter on it that the call's request did not carry, and that the auth does not
+  declare, raises `TypeError` before it is sent, where it went out and followed a redirect anywhere. Declare those
+  names and trust the token host (`SecurityOptions(trusted_origins=...)`), since the guard withholds declared names
+  from an origin it does not trust, or subclass `CachedTokenAuth`, whose mint hops go to the origin their mint
+  addresses, and no other.
+
+### Fixed
+
+- `events(last_event_id=)` with an id outside ASCII raised `UnicodeEncodeError` before anything was sent: the
+  `Last-Event-ID` is sent UTF-8 encoded, as the HTML standard sends it.
+- Over curl, a header value given as UTF-8 bytes (a call's `headers=` as an `httpx2.Headers`) raised
+  `UnicodeDecodeError` before anything was sent: curl_cffi decoded the headers in the encoding it guessed from its own
+  defaults, ASCII. They go out as given, as an event stream's `Last-Event-ID` does. Bytes that are not UTF-8, and a
+  header name outside ASCII, fail the call before anything is sent, as a `TransportError` that is not retryable
+  ("the request could not be encoded"), since curl writes each header line as UTF-8.
+
 ## [0.13.2] - 2026-11-29
 
 A fix for a regression in 0.13.1: a `stream()` or `events()` read after the head timed out at the call's deadline
