@@ -66,7 +66,7 @@ from headgate._core import (
     origin_text,
     refuse_undeclarable,
 )
-from headgate._url import register_secret_params
+from headgate._url import register_secret_params, without_query_names
 from headgate.errors import ForbiddenDestinationError
 
 if TYPE_CHECKING:
@@ -230,10 +230,7 @@ def sends_body(request: httpx2.Request) -> bool:
 
 
 def _remove(request: httpx2.Request, headers: frozenset[str], params: frozenset[str]) -> None:
-    """Remove *headers* and the query parameters *params* from *request*."""
+    """Remove *headers* and the query parameters *params* (by decoded name) from *request*, the rest as written."""
     for name in headers:
         request.headers.pop(name, None)
-    present = request.url.params
-    for name in params:
-        if name in present:
-            request.url = request.url.copy_remove_param(name)
+    request.url = without_query_names(request.url, params)

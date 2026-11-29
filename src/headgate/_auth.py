@@ -60,7 +60,7 @@ from headgate._core import (
 )
 from headgate._errors import ClientError
 from headgate._failures import CallSite, loggable_url, mint_error, shorten, transport_error
-from headgate._url import redact_secrets, register_secret_params
+from headgate._url import redact_secrets, register_secret_params, with_query_pairs
 from headgate.errors import ClientConfigurationError, ResponseParseError
 from headgate.retry._policy import REPLAYABLE_BODY
 from headgate.security._credentials import BODY_STAMPED, CHAIN_ORIGIN, check_declarations, sends_body
@@ -881,9 +881,8 @@ class QueryParamAuth(Auth):
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         existing = request.url.params
-        additions = {k: v for k, v in self._params.items() if k not in existing}
-        if additions:
-            request.url = request.url.copy_merge_params(additions)
+        # The query is kept as written: copy_merge_params would decode it and encode it again, which loses bytes.
+        request.url = with_query_pairs(request.url, [(k, v) for k, v in self._params.items() if k not in existing])
         yield request
 
 

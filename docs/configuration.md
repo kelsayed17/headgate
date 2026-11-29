@@ -331,7 +331,9 @@ follow it, encoded as httpx2 encodes them: `get("items?limit=5&status=open", exp
 `items?status=open&limit=10`. A name is compared decoded (`li%6Dit` is `limit`, and a `+` a space), and nothing else in
 the URL's query is decoded or encoded again, so a percent-escape that is not UTF-8 (`q=r%E9sum%E9`), a name with no
 value (`?uploads`) and a `;` go out as the URL has them. Without `params=`, or with `params=` that add no parameter,
-the URL goes out as written.
+the URL goes out as written. A `QueryParamAuth` adds its parameters after the query the same way, and the credential
+guard takes a declared one off a request to another origin the same way (by decoded name, so `api%5Fkey` is
+`api_key`), so neither changes the rest of the query.
 
 `cache_ttl=None` removes headgate's lifetime only: the cache is TTL-only and never reads a response's own cache headers,
 so an entry stored with `cache_ttl=None` is served until its storage evicts it, past any `Cache-Control: max-age` and

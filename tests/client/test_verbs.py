@@ -384,15 +384,16 @@ async def test_params_replace_the_urls_own_parameters_of_their_names_compared_de
     """Drop each of the URL's own parameters whose name, decoded, ``params=`` give, and keep the rest as written."""
     wire = _Wire()
     async with _client(wire) as c:
-        await c.get("items?li%6Dit=5&a+b=1&%FA=x&n=1", expect=nothing, params={"limit": 10, "a b": 2})
+        await c.get("items?li%6Dit=5&a+b=1&%FA=x&n=1;m=2", expect=nothing, params={"limit": 10, "a b": 2})
 
-    assert wire.last.url.raw_path == b"/items?%FA=x&n=1&limit=10&a+b=2"
+    assert wire.last.url.raw_path == b"/items?%FA=x&n=1;m=2&limit=10&a+b=2"
 
 
-async def test_params_that_add_nothing_leave_the_urls_own_query_as_written() -> None:
+@pytest.mark.parametrize("url", ["items?ids=a,b", "items?"], ids=["a-query", "an-empty-query"])
+async def test_params_that_add_nothing_leave_the_urls_own_query_as_written(url: LiteralString) -> None:
     """Send the URL's own query byte for byte when ``params=`` adds no parameter, as a call without them does."""
     wire = _Wire()
     async with _client(wire) as c:
-        await c.get("items?ids=a,b", expect=nothing, params={})
+        await c.get(url, expect=nothing, params={})
 
-    assert wire.last.url.raw_path == b"/items?ids=a,b"
+    assert wire.last.url.raw_path == f"/{url}".encode()

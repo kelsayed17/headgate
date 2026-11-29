@@ -67,7 +67,7 @@ from headgate._core import (
     CredentialStamper,
     ExplicitHeaders,
 )
-from headgate._url import is_secret_param
+from headgate._url import is_secret_param, query_pairs, without_query_names
 from headgate.cache._policy import Partition
 from headgate.security._addresses import deciders, forbidden_reason
 from headgate.security._credentials import CHAIN_ORIGIN
@@ -272,20 +272,18 @@ class CredentialScope:
         caller = request.extensions.get(CALLER_CREDENTIALS, _NOTHING_SET)
         kept_headers, credentials = self._view_headers(request, caller)
         url = request.url
-        params = url.params.multi_items()
-        kept_params: list[tuple[str, str]] = []
+        secret: set[str] = set()
         secret_params: list[bytes] = []
-        for name, value in params:
-            if not (name in self._dropped_params or is_secret_param(name)):
-                kept_params.append((name, value))
-            elif name not in self._represented_params or name in caller.params:
-                secret_params.extend((b"param", name.encode(), value.encode()))
+        # The query is kept, and a secret labels, as sent: decoded, two that differ in a byte would be one entry.
+        for name, pair in query_pairs(url):
+            if name in self._dropped_params or is_secret_param(name):
+                secret.add(name)
+                if name not in self._represented_params or name in caller.params:
+                    secret_params.extend((b"param", name.encode(), pair.partition("=")[2].encode()))
         if url.userinfo:
             credentials.extend((b"userinfo", url.userinfo))
         stored = url.copy_with(userinfo=b"", fragment=self._label(credentials, secret_params))
-        if len(kept_params) != len(params):
-            stored = stored.copy_with(params=httpx2.QueryParams(tuple(kept_params)))
-        return stored, httpx2.Headers(kept_headers)
+        return without_query_names(stored, secret), httpx2.Headers(kept_headers)
 
     def _view_headers(
         self, request: httpx2.Request, caller: CallerCredentials

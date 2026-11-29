@@ -36,6 +36,20 @@ change the public API; such changes are listed under **Changed** and **Removed**
   a `Cursor`, `Offset` or `PageNumber` walk of a URL with a query lost it once the walk added its parameter. httpx2
   replaces a URL's query with `params=`; the client now keeps the URL's query as written, less each parameter whose
   name `params=` gives too, and sends `params=` after it.
+- A `QueryParamAuth` added its key by decoding the request's whole query and encoding it again, with or without
+  `params=`, which lost bytes: `search?q=r%E9sum%E9&uploads` went out as
+  `search?q=r%EF%BF%BDsum%EF%BF%BD&uploads=&api_key=…`, an escape that is not UTF-8 replaced and a name with no value
+  given an `=`. It now adds its parameters after the query as written.
+- The HTTP cache keyed a request with a secret-named query parameter (`token`, `session`, a name the auth declares) by
+  the rest of its query decoded and encoded again, and labeled the parameter by its value decoded, so two requests that
+  differed only in an escape that is not UTF-8 were one entry, and the second was served the first's response:
+  `search?q=r%E9sum%E9&token=T` and `search?q=r%EAsum%EA&token=T`, or two binary session tokens, `session=%FA%01` and
+  `session=%FB%01`, so that one session was served the other's. The key now keeps the query as the request sends it,
+  less the secret-named parameters, each of which labels it by its value as sent.
+- The credential guard took a declared parameter off a request to an origin the client does not trust by decoding the
+  rest of the query and encoding it again: `cursor=%FA%01&flag` went out as `cursor=%EF%BF%BD%01&flag=`. It now
+  removes those pairs alone, matched by decoded name as before (`api%5Fkey` is `api_key`), and sends the rest as
+  written.
 - A `Sunset` or `Deprecation` header naming a date on the last day `datetime` holds, in a zone west of UTC
   (`Fri, 31 Dec 9999 23:59:59 -2359`), made a call on a client with observers raise a bare `OverflowError`: the date
   runs past `datetime`'s range once converted to UTC, and that conversion was left out of the check that catches a

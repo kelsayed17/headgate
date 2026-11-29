@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING, Any, Unpack, cast
 
 import pytest
 
-from headgate import Auth, BearerAuth, CallPolicy, Client, Rate
+from headgate import Auth, BearerAuth, CallPolicy, Client, HttpOptions, Rate, nothing
 from headgate._auth import QueryParamAuth, StaticHeaderAuth
 from headgate._url import is_secret_param
+from headgate.testing import FakeTransport
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
@@ -76,6 +77,25 @@ class TestQueryParamAuth:
         req = await _sent(httpx2_mock, QueryParamAuth({"api_key": "K"}), params={"api_key": "CALLER"})
 
         assert req.url.params.get_list("api_key") == ["CALLER"]
+
+    @pytest.mark.parametrize(
+        ("params", "sent"),
+        [
+            (None, b"/search?q=r%E9sum%E9&uploads&api_key=K"),
+            ({"limit": 10}, b"/search?q=r%E9sum%E9&uploads&limit=10&api_key=K"),
+        ],
+        ids=["no-params", "params"],
+    )
+    async def test_the_param_goes_after_the_urls_own_query_as_written(
+        self, params: dict[str, int] | None, sent: bytes
+    ) -> None:
+        """Add the configured param after the URL's own query, every byte of which is sent as written."""
+        fake = FakeTransport().reply("GET", "/search")
+        auth = QueryParamAuth({"api_key": "K"})
+        async with Client(base_url="https://api.example", auth=auth, http=HttpOptions(transport=fake)) as client:
+            await client.get("search?q=r%E9sum%E9&uploads", expect=nothing, params=params)
+
+        assert fake.calls[0].url.raw_path == sent
 
     def test_the_param_names_are_registered_as_secret(self) -> None:
         """Register a name the well-known list lacks, so error messages and the cache redact it."""

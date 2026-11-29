@@ -188,6 +188,25 @@ async def test_only_the_stamped_query_parameter_is_removed() -> None:
     assert web.sent[0].url.params.multi_items() == [("cursor", "2"), ("series", "Y")]
 
 
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [
+        ("https://cdn.example/page?api_key=mine&cursor=%FA%01&flag", b"/page?cursor=%FA%01&flag"),
+        ("https://cdn.example/page?api%5Fkey=mine&q=1", b"/page?q=1"),
+        ("https://cdn.example/page?cursor=%FA%01&flag", b"/page?cursor=%FA%01&flag"),
+        ("https://cdn.example/page", b"/page"),
+    ],
+    ids=["the-urls-own-key", "an-encoded-spelling", "the-auths-own-stamp", "the-whole-query"],
+)
+async def test_the_stamped_parameter_leaves_the_rest_of_the_query_as_written(url: LiteralString, sent: bytes) -> None:
+    """Take the auth's parameter off a foreign URL, whatever its spelling, and send every other byte as written."""
+    web = Web()
+    async with web.client(auth=QueryParamAuth({"api_key": "k"})) as client:
+        await client.get(url, expect=RESPONSE)
+
+    assert web.sent[0].url.raw_path == sent
+
+
 @pytest.mark.parametrize("name", ["Authorization", "Proxy-Authorization", "Cookie"])
 async def test_a_credential_header_of_any_origin_is_withheld_whatever_the_auth(name: str) -> None:
     """Withhold the well-known credential headers from a foreign first request, whatever names the auth declares."""

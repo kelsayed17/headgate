@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Khaled Elsayed
 # SPDX-License-Identifier: MIT
 
-"""URL handling: path-segment escaping, and redacting credentials from a URL or a message.
+"""URL handling: path-segment escaping, queries kept as written, and redacting credentials from a URL or a message.
 
 **Escaping.** Interpolating a caller's value straight into an f-string path lets that value control the URL's
 structure rather than occupy one segment of it::
@@ -16,6 +16,12 @@ that builds URLs; every layer above it deals in real, unescaped identifiers (``B
 escaping up would corrupt the value for display, comparison and the response models. :func:`render_path` renders a
 t-string path and escapes every interpolation with :func:`escape_segment`. Query parameters need none of this: httpx2
 encodes ``params=`` itself.
+
+**Queries as written.** httpx2 changes a query's parameters by decoding the query and encoding it again, which loses a
+percent-escape that is not UTF-8 (``%E9`` becomes ``%EF%BF%BD``) and rewrites a name with no value (``uploads`` becomes
+``uploads=``) and a ``;``. :func:`without_query_names` and :func:`with_query_pairs` drop and add parameters on the
+query as written instead, for the call's ``params=``, a ``QueryParamAuth``'s key, the credential guard and the HTTP
+cache's key alike.
 
 **Redaction.** :data:`SECRET_QUERY_PARAMS` names the query parameters that carry a credential, and every client adds
 the names its auth and middleware declare (``credential_params``) with :func:`register_secret_params`, as a
@@ -34,7 +40,7 @@ from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
 import httpx2
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Container, Iterable, Sequence
 
 __all__ = [
     "SECRET_QUERY_PARAMS",
@@ -42,11 +48,14 @@ __all__ = [
     "escape_segment",
     "hide_userinfo",
     "is_secret_param",
+    "query_pairs",
     "redact_secrets",
     "register_secret_params",
     "render_path",
     "route_template",
     "sanitize_url",
+    "with_query_pairs",
+    "without_query_names",
 ]
 
 #: What a call takes as its URL: a literal, a t-string (escaped, and the call's route) or an absolute ``httpx2.URL`` (a
@@ -296,3 +305,31 @@ def sanitize_url(url: str) -> str:
             fragment=redact_secrets(parts.fragment),
         )
     )
+
+
+def query_pairs(url: httpx2.URL) -> list[tuple[str, str]]:
+    """Return the ``&``-separated pairs of *url*'s query, each as written beside its name as httpx2 decodes one.
+
+    The name is decoded (percent-escapes, ``+`` as a space, a byte that is not UTF-8 replaced) to be compared, and only
+    for that; the pair is kept as written. A URL without a query has no pairs.
+    """
+    query = url.query.decode()
+    return [(unquote_plus(part.partition("=")[0]), part) for part in query.split("&")] if query else []
+
+
+def without_query_names(url: httpx2.URL, names: Container[str]) -> httpx2.URL:
+    """Return *url* without the pairs of its query whose decoded name is in *names*, every other byte as written.
+
+    *url* itself is returned when no pair is dropped, and a URL with no query at all when every pair is.
+    """
+    pairs = query_pairs(url)
+    kept = [part for name, part in pairs if name not in names]
+    return url if len(kept) == len(pairs) else url.copy_with(query="&".join(kept).encode() or None)
+
+
+def with_query_pairs(url: httpx2.URL, pairs: Sequence[tuple[str, str | int | float | bool | None]]) -> httpx2.URL:
+    """Return *url* with *pairs* after its query as written, encoded as httpx2 encodes ``params=``; *url* for none."""
+    if not pairs:
+        return url
+    query, added = url.query.decode(), str(httpx2.QueryParams(list(pairs)))
+    return url.copy_with(query=(f"{query}&{added}" if query else added).encode())

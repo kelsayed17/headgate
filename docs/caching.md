@@ -123,12 +123,14 @@ entries only when that was before the fork. Processes started apart share no ent
 
 hishel persists the request with each entry, so it is handed a view of the request without `Authorization`,
 `Proxy-Authorization`, `Cookie`, every header and query parameter the auth or a middleware declares, every well-known
-secret query parameter, and the URL's userinfo. Every other header is stored as a keyed digest of its value, so a key
-in a header nothing declares (a client-wide one, a call's own) is not
-stored either, while a response's `Vary` still matches only requests with the same values. The digest key is per
-process too, and every lookup compares `Accept`, so no entry is found again after a restart. The real request goes to
-the network unchanged. A response's `Set-Cookie` is never stored either; the request that fetched it still receives
-it.
+secret query parameter, and the URL's userinfo. The rest of the query is kept as the request sends it, byte for byte,
+and a dropped parameter that keeps entries apart does so by its value as sent, so two requests that differ only in an
+escape that is not UTF-8 (`q=r%E9sum%E9` and `q=r%EAsum%EA`, or two binary tokens) are never one entry. Every other
+header is stored as a keyed digest of its value, so a key in a header nothing declares (a client-wide one, a call's
+own) is not stored either, while a response's `Vary` still matches only requests with the same values. The digest key
+is per process too, and every lookup compares `Accept`, so no entry is found again after a restart. The real request
+goes to the network unchanged. A response's `Set-Cookie` is never stored either; the request that fetched it still
+receives it.
 
 ## Identical requests share one download
 
