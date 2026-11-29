@@ -25,7 +25,7 @@ as a redirect would be. Both are the walk's, so they hold for every pager.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from string.templatelib import Template
 from types import MappingProxyType
@@ -95,7 +95,9 @@ class PageRequest[B = None]:
 class Pager[I, P, B = None](Protocol):
     """How pages of type ``P`` holding items of type ``I``, fetched with request bodies of type ``B``, link up.
 
-    ``read`` reads each page. The item type comes first, as in :class:`~headgate.Paginated`.
+    ``read`` reads each page. The item type comes first, as in :class:`~headgate.Paginated`. The hooks are synchronous
+    functions, which the walk calls without awaiting: one that returns a coroutine, an ``async def``, raises
+    ``TypeError`` saying it is async, and the coroutine is closed unrun.
 
     ``B`` is the type of the walk's body, ``None`` for a pager that only walks GETs. A pager typed with a body may walk
     GETs too, when ``paginate`` is given no payload (``payload=None``): the first request's ``payload`` is then
@@ -232,12 +234,31 @@ def returned(hook: str, value: object, kind: type | tuple[type, ...], wanted: st
     A hook is the caller's code, so what it returns is checked where the walk takes it, rather than failing in the walk,
     or reaching the wire, as something it is not.
 
-    :raises TypeError: naming *hook*, what it returns (*wanted*) and what it returned.
+    :raises TypeError: naming *hook*, what it returns (*wanted*) and what it returned; for a coroutine, saying the hook
+        is async, as :func:`_synchronous` does.
     """
     if (optional and value is None) or (isinstance(value, kind) and not isinstance(value, bool)):
         return
+    _synchronous(hook, value)
     msg = f"{hook} returns {wanted} (got {named(value)})"
     raise TypeError(msg)
+
+
+def _synchronous[T](hook: str, value: T) -> T:
+    """Return *value*, what *hook* returned, refusing a coroutine: an ``async def`` hook's, which the walk never awaits.
+
+    The coroutine is closed unrun, so Python does not warn that it was never awaited.
+
+    :raises TypeError: naming *hook*, saying it is async.
+    """
+    if isinstance(value, Coroutine):
+        value.close()
+        msg = (
+            f"{hook} is async (it returned a coroutine): a pager's hooks are synchronous functions, which the walk "
+            "calls without awaiting, so write def, not async def"
+        )
+        raise TypeError(msg)
+    return value
 
 
 def refuse_mapping(hook: str, items: object, wanted: str) -> None:
@@ -533,7 +554,8 @@ class PageNumber[I, P, B = None](WritingPager[I, P, B]):
         del response
         if self.stop_on_empty and not items:
             return None
-        if not self.more(page):
+        # A coroutine is truthy, so an async more= would say every page has another.
+        if not _synchronous("more=", self.more(page)):
             return None
         return request.with_param(self.param, _position(request, self.param, self.start, "a page number") + 1)
 
@@ -673,7 +695,7 @@ class BodyCursor[I, P, B](WritingPager[I, P, B]):
         returned("next=", cursor, str, _CURSOR)
         if cursor is None or not cursor:
             return None
-        return request.with_payload(self.put(_posted(request, "BodyCursor"), cursor))
+        return request.with_payload(_synchronous("put=", self.put(_posted(request, "BodyCursor"), cursor)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,7 +757,7 @@ class BodyOffset[I, P, B](WritingPager[I, P, B]):
         following = self._offset_of(body) + count
         if _last(page, count, self.page_size, self.total, following):
             return None
-        return request.with_payload(self.put(body, following))
+        return request.with_payload(_synchronous("put=", self.put(body, following)))
 
     def _offset_of(self, body: B) -> int:
         """Return the offset ``offset`` reads from *body*, refusing what is not an ``int``, naming ``offset=``."""

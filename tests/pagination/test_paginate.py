@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import itertools
 import re
 from dataclasses import dataclass, field
@@ -1631,6 +1632,56 @@ async def test_a_pagers_own_page_items_may_return_a_tuple() -> None:
     pager = _OwnHooks(page_items=lambda page: tuple(page.data))
 
     assert [item.id async for item in _Api(_one_page).client().paginate("items", pager=cast("Any", pager))] == [1, 2]
+
+
+async def _later(*args: object) -> None:
+    """Return nothing, as a coroutine: an ``async def`` hook's, which the walk never awaits."""
+    del args
+
+
+#: What a pager's hook that is an ``async def`` is told, after its name.
+_ASYNC_HOOK: Final = (
+    r" is async \(it returned a coroutine\): a pager's hooks are synchronous functions, which the walk calls without "
+    r"awaiting, so write def, not async def$"
+)
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("hook", ["first", "page_items", "next_page"])
+async def test_a_pagers_own_async_hook_is_refused_as_async_and_its_coroutine_closed(hook: str) -> None:
+    """Say a pager's own ``async def`` hook is async, and close its coroutine unrun, so Python warns of nothing."""
+    api = _Api(_one_page)
+
+    with pytest.raises(TypeError, match=rf"^_OwnHooks\.{hook}\(\){_ASYNC_HOOK}"):
+        await api.client().paginate("items", pager=cast("Any", _OwnHooks(**{hook: _later}))).collect()
+    gc.collect()
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    ("pager", "payload", "hook"),
+    [
+        (PageNumber(reader(Page), items=items_of, more=cast("Any", _later)), None, "more="),
+        (BodyCursor(reader(Page), items=items_of, next=cursor_of, put=_later), {"q": "x"}, "put="),
+        (BodyOffset(reader(Page), items=items_of, page_size=2, offset=_returning(0), put=_later), {"q": "x"}, "put="),
+        (Cursor(reader(Page), items=items_of, next=cast("Any", _later), param="after"), None, "next="),
+    ],
+    ids=["more", "body-cursor-put", "body-offset-put", "next"],
+)
+async def test_a_strategys_async_hook_is_refused_as_async_at_the_page_it_read(
+    pager: Pager[Any, Page, Any], payload: dict[str, object] | None, hook: str
+) -> None:
+    """Refuse an ``async def`` hook at the first page, closing its coroutine, so no page past it is fetched.
+
+    ``more=``'s coroutine is truthy, so the walk went on past the last page, and ``put=``'s became the next page's
+    body, refused as a ``payload=`` that is not builtins.
+    """
+    api = _Api(_one_page)
+
+    with pytest.raises(TypeError, match=rf"^{re.escape(hook)}{_ASYNC_HOOK}"):
+        await api.client().paginate("items", payload=payload, pager=pager).collect()
+    gc.collect()
+    assert len(api.sent) == 1, "no page past the first is fetched"
 
 
 def test_a_body_offset_whose_offset_returns_no_int_is_refused_naming_it() -> None:

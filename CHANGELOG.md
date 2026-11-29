@@ -38,7 +38,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - `Reader` and `body_reader` refuse an `async def` function, and an object whose `__call__` is one, with `TypeError`
   where they are given: a reader is called once the body has arrived and never awaited, so such a reader made each
   call return a coroutine in place of its value, and Python warned that it was never awaited. Write the reader, or the
-  function that decodes the bytes, with `def`.
+  function that decodes the bytes, with `def`. A pager's hooks are synchronous too: a `PageNumber` whose `more=`
+  returns a coroutine, an `async def`, raises `TypeError` saying it is async at the first page, where the coroutine,
+  which is truthy, took the walk on past the last page. Write it with `def`.
 - A pager of your own whose `page_items` returns a mapping (the page itself, say) raises `TypeError` from the walk,
   naming it as `Class.page_items()`, as a strategy's `items=` does: the walk yielded the mapping's keys as items.
   Return the list inside it, or its `.values()` (`.keys()` where the keys are the items).
@@ -102,7 +104,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
   neither a `PageRequest` nor `None`, the next page's `httpx2.URL` say, failed the walk with `AttributeError: 'URL'
   object has no attribute 'url'`. Each now raises `TypeError` where the walk takes what it returned, `first` from
   `paginate()` and `next_page` from the iteration, naming the pager's class, the method and the type it returned:
-  return the request, and a next page's URL as `PageRequest(url)`.
+  return the request, and a next page's URL as `PageRequest(url)`. A pager hook that returns a coroutine, an
+  `async def` (a pager of your own's `first`, `next_page` or `page_items`, or a strategy's `items=`, `next=`, `total=`,
+  `offset=` or `write=`), raised `TypeError` saying only that it got one, and a `put=`'s became the next page's body,
+  refused as a `payload=` that is not builtins, or as one its writer cannot encode, each with Python's warning that it
+  was never awaited. Each now raises `TypeError` saying the hook is async, and the coroutine is closed unrun, so Python
+  no longer warns: write `def`.
 - A `Cursor` or `BodyCursor` `next=` that returns a number, a numeric cursor read from the body, raised `TypeError`
   saying only that a cursor is a `str`; it now says to return its text, `str(cursor)`, or `None` for the last page.
 - A `SecurityOptions(check=)` that returned neither why it refuses an address nor `None`, such as a `bool`, refused
