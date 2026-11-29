@@ -37,7 +37,7 @@ from headgate._errors import (
 )
 from headgate._url import redact_secrets, sanitize_url
 from headgate.errors import DecodeError, ErrorDetails, Problem, ResponseParseError
-from headgate.retry._policy import UNRETRYABLE_ERRORS
+from headgate.retry._policy import RETRY_STATUSES, UNRETRYABLE_ERRORS
 
 if TYPE_CHECKING:
     from headgate._core import Clock
@@ -437,7 +437,7 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
     return kind(message, status_code=code, body=_summary(resp, problem), problem=problem, **details)
 
 
-def mint_error(exc: Exception, *, source: str) -> Exception:
+def mint_error(exc: Exception, *, source: str, reading: httpx2.Request | None = None) -> Exception:
     """Map a failure raised while a :class:`~headgate.CachedTokenAuth` minted its token onto the ``ClientError`` tree.
 
     The mint usually runs on a client of its own, so its failure names the token endpoint, never the API URL of the
@@ -446,11 +446,14 @@ def mint_error(exc: Exception, *, source: str) -> Exception:
 
     * a ``ClientError`` is returned as it is;
     * ``httpx2.HTTPStatusError`` (a mint's ``raise_for_status()``) becomes the status ladder's error for the token
-      endpoint: ``AuthError`` for 401/403, ``UpstreamStatusError`` otherwise;
+      endpoint: ``AuthError`` for 401/403, ``UpstreamStatusError`` otherwise. Nothing of the call was sent, so it is
+      retryable for a status the default retry policy re-sends (:data:`~headgate.retry._policy.RETRY_STATUSES`), after
+      the endpoint's ``retry-after-ms`` or ``Retry-After``;
     * any other ``httpx2.HTTPError`` or an ``OSError`` becomes ``TransportError`` / ``ClientTimeoutError``;
     * one of :data:`SHAPE_ERRORS` (an unreadable token response), or an ``httpx2.StreamError`` or
       ``httpx2.CookieConflict`` (a response handled out of order, a cookie name two cookies share), becomes
-      ``ResponseParseError``; a ``RecursionError`` is described as ``nested too deeply``.
+      ``ResponseParseError``, naming *reading*, the request whose response the mint was reading, when there is one,
+      and the key a ``KeyError`` says is missing; a ``RecursionError`` is described as ``nested too deeply``.
 
     Anything else is returned as it is, for the caller to re-raise: it is a bug in the mint, not a failure to report.
     """
@@ -471,15 +474,28 @@ def mint_error(exc: Exception, *, source: str) -> Exception:
             source=source,
             method=method,
             url=log_url,
+            retryable=resp.status_code in RETRY_STATUSES,
+            retry_after=retry_after_of(resp),
         )
     if isinstance(exc, httpx2.HTTPError | OSError):
         method, log_url = _request_line(exc)
         return transport_error(exc, CallSite(source, method, f"{log_url} (token mint)"))
     if isinstance(exc, SHAPE_ERRORS + _MISREAD_RESPONSE_ERRORS) and not is_reader_misuse(exc):
-        too_deep = isinstance(exc, RecursionError)
-        detail = NESTED_TOO_DEEPLY if too_deep else shorten(redact_secrets(str(exc))) or type(exc).__name__
-        return ResponseParseError(f"unreadable token response: {detail}", source=source)
+        return _unreadable_token_response(exc, source, reading)
     return exc
+
+
+def _unreadable_token_response(exc: Exception, source: str, reading: httpx2.Request | None) -> ResponseParseError:
+    """Return the ``ResponseParseError`` for a token response a mint could not read, naming *reading* if it has one."""
+    too_deep = isinstance(exc, RecursionError)
+    detail = NESTED_TOO_DEEPLY if too_deep else shorten(redact_secrets(str(exc))) or type(exc).__name__
+    if isinstance(exc, KeyError) and exc.args:
+        detail = f"missing key {detail}"
+    if reading is None:
+        return ResponseParseError(f"unreadable token response: {detail}", source=source)
+    method, log_url = reading.method, loggable_url(str(reading.url))
+    message = f"unreadable token response for {method} {log_url}: {detail}"
+    return ResponseParseError(message, source=source, method=method, url=log_url)
 
 
 def _request_line(exc: httpx2.HTTPError | OSError) -> tuple[str, str]:

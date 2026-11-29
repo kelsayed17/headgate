@@ -1156,7 +1156,9 @@ class Client:
 
         The deadline is absolute on the client's clock, and the block is cancelled once that clock reads it
         (:func:`~headgate._core.keep_deadline`), so everything in it (rate-budget waits, every attempt and backoff, auth
-        hops, the body read) counts.
+        hops, the body read) counts. The error is retryable when the call's last attempt never went to the network and
+        no send of the call may have reached it (it waited for a ``max_in_flight`` slot, say, or for its auth to mint),
+        as after a rate-budget turn past the deadline; otherwise it is the retry policy's verdict on the last attempt.
         """
         deadline = prepared.context.deadline
         if deadline is None:
@@ -1175,7 +1177,10 @@ class Client:
             else:
                 site, unsent = self._unsent_site(prepared), f", before attempt {context.attempt} was sent"
             msg = f"{site.method} {site.url}: deadline exceeded after {_seconds(context.elapsed())}{unsent}"
-            raise ClientTimeoutError(msg, **site.details()) from None
+            details = site.details()
+            if not (context.progress.dispatched or context.sent):
+                details["retryable"] = True
+            raise ClientTimeoutError(msg, **details) from None
 
     # The exchange: one send under the origin's breaker.
 

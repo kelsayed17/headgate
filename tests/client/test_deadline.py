@@ -12,14 +12,31 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from typing import override
+from typing import TYPE_CHECKING, ClassVar, override
 
 import httpx2
 import pytest
 
-from headgate import CallPolicy, Client, ClientTimeoutError, HttpOptions, Rate, Route, nothing
+from headgate import (
+    CachedTokenAuth,
+    CallPolicy,
+    Client,
+    ClientTimeoutError,
+    HttpOptions,
+    Json,
+    Minted,
+    Rate,
+    Route,
+    nothing,
+)
+from headgate._core import CallContext
 from headgate.testing import TestClock
 from tests.support.breakers import failures
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from headgate import Next
 
 _HOST = "slow.example.test"
 _SHORT = 0.05
@@ -60,6 +77,80 @@ async def test_the_policy_deadline_bounds_a_call_that_hangs() -> None:
     assert (error.method, error.url, error.attempts) == ("GET", "series", 1)
     assert error.retryable is False
     assert failures(client, _HOST) == 1, "the host never answered the attempt the deadline cut off"
+
+
+class _MintsForever(CachedTokenAuth):
+    """A mint whose token never comes, so a call's deadline passes while its auth mints, before anything is sent."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        await asyncio.Event().wait()
+        yield Minted("never", 60.0)
+
+
+async def test_a_deadline_passing_while_the_auth_mints_is_retryable() -> None:
+    """Say ``retryable`` for a call whose deadline passed before anything of it was sent: sending it again is safe.
+
+    It is a POST without an idempotency key, which is safe to send again only because nothing of it was sent.
+    """
+    client = Client(base_url=f"https://{_HOST}", auth=_MintsForever(), http=HttpOptions(transport=_Network(0.0)))
+
+    with pytest.raises(ClientTimeoutError, match="deadline exceeded") as raised:
+        await client.post("orders", expect=nothing, body=Json({"sku": "a"}), deadline=_SHORT)
+
+    error = raised.value
+    assert (error.attempts, error.sent, error.retryable) == (0, False, True)
+
+
+class _HoldsTheRedirect:
+    """A middleware that passes a call's first send on, and holds its redirect until the deadline cancels it."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Hold any send but the first, to ``/orders``."""
+        if request.url.path != "/orders":
+            await asyncio.Event().wait()
+        return await call_next(request)
+
+
+async def test_a_deadline_passing_once_part_of_the_call_was_sent_keeps_the_verdict_on_it() -> None:
+    """Leave ``retryable`` to the retry policy's verdict once a send of the call reached the server.
+
+    The POST's first send was answered with a redirect, and the deadline passed while the redirect's send waited in a
+    middleware: the POST reached the server, so without an idempotency key it is not safe to send again.
+    """
+    network = httpx2.MockTransport(lambda _r: httpx2.Response(307, headers={"Location": "/orders/new"}))
+    client = Client(base_url=f"https://{_HOST}", http=HttpOptions(transport=network), middleware=(_HoldsTheRedirect(),))
+
+    with pytest.raises(ClientTimeoutError, match="before attempt 2 was sent") as raised:
+        await client.post("orders", expect=nothing, body=Json({"sku": "a"}), deadline=_SHORT)
+
+    assert (raised.value.sent, raised.value.retryable) == (True, False)
+
+
+class _ConnectsThenHangs(httpx2.AsyncBaseTransport):
+    """A network that obtains a connection for the attempt, then writes none of it and never answers."""
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        CallContext.of(request).progress.mark_connected()
+        return await asyncio.Future[httpx2.Response]()  # never resolved: the deadline cancels it
+
+
+async def test_a_deadline_cutting_off_an_attempt_on_the_network_keeps_the_verdict_though_nothing_was_written() -> None:
+    """Leave ``retryable`` to the verdict on the call for an attempt the deadline cut off once it was on the network.
+
+    The attempt had its connection and had written no byte, so ``sent`` is ``False``; it was still a send the host did
+    not answer in time, judged as one the deadline cut off rather than as one that never left.
+    """
+    client = Client(base_url=f"https://{_HOST}", http=HttpOptions(transport=_ConnectsThenHangs()))
+
+    with pytest.raises(ClientTimeoutError, match="deadline exceeded after") as raised:
+        await client.post("orders", expect=nothing, body=Json({"sku": "a"}), deadline=_SHORT)
+
+    assert (raised.value.attempts, raised.value.sent, raised.value.retryable) == (1, False, False)
 
 
 async def test_a_route_deadline_applies_to_its_paths() -> None:

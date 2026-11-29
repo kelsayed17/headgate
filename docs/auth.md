@@ -107,8 +107,9 @@ query_key = QueryParamAuth({"api_key": api_key})
 ```
 
 Each stamps something: an empty mapping raises `ValueError`, so a builder with no key configured passes `auth=None`.
-`BearerAuth` refuses an empty or blank token (the unset environment variable) and one that already starts with
-`Bearer `, which it adds itself.
+An empty or blank value (the unset environment variable) raises it too, naming its header or parameter, as
+`BearerAuth` does for an empty or blank token. `BearerAuth` also refuses a token that already starts with `Bearer `,
+which it adds itself.
 `QueryParamAuth` registers its parameter names as secret, so they are redacted from every error message and kept out of
 the cache; prefer a header where the provider allows one (see [security](security.md#redaction)).
 
@@ -272,7 +273,12 @@ A failed mint is reported as the token endpoint's failure, never the API call's:
 `AuthError` (401, 403) or `UpstreamStatusError`, a network failure (in the send or reading the body) `TransportError`,
 an oversized token response `ResponseTooLargeError`, and an unreadable one (a body that is not the expected shape, a
 response read out of order, an ambiguous cookie) `ResponseParseError`, each naming the auth class and the token
-endpoint. The API host's breaker records nothing for it.
+endpoint. The API host's breaker records nothing for it. Nothing of the call was sent, so a token endpoint's status
+that the default retry policy re-sends (a 429, a 503) is `retryable`, with the endpoint's `Retry-After` as its
+`retry_after`; a 401, a 403 or another 4xx is not. An unreadable response names the hop it came back to and the key it
+lacked: `unreadable token response for POST https://login.partner.example/token: missing key 'access_token'`.
+`Minted` refuses an empty or blank token, so an endpoint that answers an empty `access_token` fails the mint the same
+way, and no call goes out with `Bearer ` alone.
 
 ### Other credential shapes
 

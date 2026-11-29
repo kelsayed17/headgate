@@ -895,6 +895,19 @@ def test_a_minted_lifetime_may_be_infinite() -> None:
     assert Minted("tok", math.inf).lifetime == math.inf
 
 
+@pytest.mark.parametrize("token", ["", "   ", "\t"], ids=["empty", "blank", "tab"])
+def test_a_minted_token_is_not_empty(token: str) -> None:
+    """Refuse an empty or blank token, a token endpoint's empty ``access_token``, which would send ``Bearer `` alone."""
+    message = r"^Minted takes a token that is not empty or blank: is the value it was read from set\?$"
+    with pytest.raises(ValueError, match=message):
+        Minted(token, 60.0)
+
+
+def test_a_minted_token_of_another_type_is_left_to_attach() -> None:
+    """Take a token that is not a ``str`` as it is, empty or not: the ``attach`` that sends it judges it."""
+    assert Minted(b"", 60.0).token == b""
+
+
 def test_an_infinite_refresh_margin_is_refused() -> None:
     """Refuse ``math.inf``: a margin is a finite number of seconds (R9)."""
     with pytest.raises(ValueError, match=r"_Bad\.refresh_margin takes the seconds before expiry .*\(got inf\)$"):

@@ -170,11 +170,15 @@ sending again later could help.
 
 The refusals headgate makes itself, before the request leaves, are retryable after their `retry_after`: a
 `CircuitOpenError` after the breaker's cooldown, a `RateLimitError` from a [rate budget](rate-budgets.md) paused past
-the deadline, and a `ClientTimeoutError` whose budget turn came after it. Errors that sending again cannot cure are not:
-`ForbiddenDestinationError`, `ResponseTooLargeError`, `ResponseParseError`, `ClientConfigurationError` and
-`PageLimitError`. A network failure a token mint raises itself (from a vendor SDK it calls), which no retry layer
-judged, is retryable for any failure but those re-sending cannot cure. Whether a call that is not retryable may still
-have been processed is [`sent`](errors.md#what-every-error-carries).
+the deadline, and a `ClientTimeoutError` whose budget turn came after it. So is a `ClientTimeoutError` whose deadline
+passed before the call reached the network (while it waited for a `max_in_flight` slot, say, or for its auth to mint a
+token), which has no `retry_after`. Errors that sending again cannot cure are not: `ForbiddenDestinationError`,
+`ResponseTooLargeError`, `ResponseParseError`, `ClientConfigurationError` and `PageLimitError`. No retry layer judged
+a token mint's failure, and nothing of the call was sent: a network failure the mint raises itself (from a vendor SDK
+it calls) is retryable for any failure but those re-sending cannot cure, and a status the token endpoint answers is
+retryable when the default policy re-sends it (a 429, a 503), after the endpoint's `Retry-After`; a 401, a 403 or
+another 4xx is not. Whether a call that is not retryable may still have been processed is
+[`sent`](errors.md#what-every-error-carries).
 
 ## Attempt history
 

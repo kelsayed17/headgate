@@ -85,6 +85,28 @@ is cut off once the clock passes its deadline.
   breaker against an origin that answered every call it was given time for. Such a cut records nothing. Once the call
   has gone to the network, its attempts' time there is the origin's, so an origin that hangs still counts, a retry cut
   off after the first attempt timed out included; the wait a 429 asks for is the client's, as a 429 records nothing.
+- A `CachedTokenAuth` mint whose token endpoint answered 503 or 429 failed the call with an error that was not
+  `retryable` and had no `retry_after`, even when the endpoint sent `Retry-After`, though nothing of the call had been
+  sent. A status the default retry policy re-sends (408, 425, 429, 500, 502, 503, 504) now makes the mint's error
+  `retryable`, with the endpoint's `retry-after-ms` or `Retry-After` as its `retry_after`. A 401 or 403 stays an
+  `AuthError` that is not retryable, as does any other 4xx.
+- A deadline that passed before anything of the call was sent, while it waited for a `max_in_flight` slot or for its
+  auth to mint a token, raised a `ClientTimeoutError` that was not `retryable`, though a call whose rate-budget turn
+  came after its deadline is. It is now retryable too. A deadline that cuts off an attempt on the network, or passes
+  once a send of the call may have reached it, is judged as before.
+- An empty or blank credential was sent as it was: `StaticHeaderAuth({"x-api-key": ""})` sent an empty header,
+  `QueryParamAuth({"api_key": ""})` sent `?api_key=`, and a token endpoint answering an empty `access_token` was cached
+  and sent as `Authorization: Bearer ` until it expired. `StaticHeaderAuth` and `QueryParamAuth` now raise `ValueError`
+  for an empty or blank value where they are built, naming the header or parameter but not the value, as `BearerAuth`
+  does for its token. `Minted` raises `ValueError` for an empty or blank `str` token, so such a mint fails as
+  `ResponseParseError` and no call is sent; a token of another type is left to the `attach` that sends it. An empty
+  value in a call's `headers=` or in `HttpOptions(headers=)` is still sent.
+- A token response a mint could not read failed as
+  `unreadable token response: Expecting value: line 1 column 1 (char 0)`, or as
+  `unreadable token response: 'access_token'` for a missing field, naming neither the token endpoint nor the field,
+  with no `method` or `url`. When the mint was reading a hop's response, the error now names that request, its
+  secrets redacted, and sets its `method` and `url`; a missing field is named as a key:
+  `unreadable token response for POST https://auth.example/token: missing key 'access_token'`.
 
 ## [0.13.3] - 2026-11-29
 

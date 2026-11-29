@@ -768,6 +768,14 @@ def _refuse_empty(auth: Auth, stamped: Mapping[str, str], what: str) -> None:
         raise ValueError(msg)
 
 
+def _refuse_blank(option: str, stamped: Mapping[str, str]) -> None:
+    """Refuse a static auth's empty or blank value, an unset environment variable say, naming its name in *option*."""
+    for name, value in stamped.items():
+        if not value.strip():
+            msg = f"{option} takes a value for {name!r} that is not empty or blank: is the variable holding it set?"
+            raise ValueError(msg)
+
+
 class StaticHeaderAuth(Auth):
     """Stamp a fixed set of headers onto every request, without overriding a header the caller set.
 
@@ -781,12 +789,14 @@ class StaticHeaderAuth(Auth):
         :raises TypeError: for *headers* that do not map names to ``str`` values, such as a list of pairs.
         :raises ValueError: for no headers, which would stamp nothing: pass ``auth=None`` for a client without a key;
             for a header named more than once, in any case; for a name that is not an HTTP token, or a value holding
-            CR, LF or NUL, which no request can carry; and for ``User-Agent``, ``Content-Type``, an ``Accept`` header
-            or one httpx2 sets itself (``Host``, ``Connection``, ...), never a credential.
+            CR, LF or NUL, which no request can carry; for an empty or blank value (an unset environment variable),
+            which would send no credential, named by its header; and for ``User-Agent``, ``Content-Type``, an
+            ``Accept`` header or one httpx2 sets itself (``Host``, ``Connection``, ...), never a credential.
         """
         check_default_headers("headers", headers)
         refuse_undeclarable("StaticHeaderAuth(headers=)", headers)
         _refuse_empty(self, headers, "header")
+        _refuse_blank("StaticHeaderAuth(headers=)", headers)
         self._headers = dict(headers)
 
     @property
@@ -854,10 +864,13 @@ class QueryParamAuth(Auth):
         """Copy *params* and register their names as secret, for redaction from error messages and the cache.
 
         :raises TypeError: for *params* that do not map names to ``str`` values, such as a bare ``str``.
-        :raises ValueError: for no parameters, which would stamp nothing: pass ``auth=None`` for a client without a key.
+        :raises ValueError: for no parameters, which would stamp nothing: pass ``auth=None`` for a client without a key;
+            and for an empty or blank value (an unset environment variable), which would send ``?api_key=``, named by
+            its parameter.
         """
         check_str_mapping("params", params, "a mapping of parameter names to str values, such as {'api_key': key}")
         _refuse_empty(self, params, "parameter")
+        _refuse_blank("QueryParamAuth(params=)", params)
         self._params = dict(params)
         register_secret_params(self._params)
 
@@ -1027,11 +1040,18 @@ class Minted[TokenT]:
     lifetime: float
 
     def __post_init__(self) -> None:
-        """Refuse a lifetime that is not a number of seconds above 0; ``math.inf`` is a token that never expires.
+        """Refuse an empty token, and a lifetime that is not a number of seconds above 0 (``math.inf`` never expires).
+
+        A token that is not a ``str`` is left to the ``attach`` that sends it.
 
         :raises TypeError: for a lifetime that is not a number, a ``bool`` included.
-        :raises ValueError: for a number not above 0, NaN included.
+        :raises ValueError: for an empty or blank ``str`` token (a token endpoint's empty ``access_token``), which would
+            be sent as ``Bearer `` alone; and for a lifetime not above 0, NaN included.
         """
+        if isinstance(self.token, str) and not self.token.strip():
+            # Not "Minted(token=)": a mint's failure is redacted on its way out, which reads "token=)" as a secret.
+            msg = "Minted takes a token that is not empty or blank: is the value it was read from set?"
+            raise ValueError(msg)
         wanted = "the seconds the token lives, a number above 0"
         check_number("Minted(lifetime=)", self.lifetime, wanted)
         if not self.lifetime > 0:
@@ -1383,7 +1403,8 @@ class CachedTokenAuth[TokenT = str](Auth):
         deadline leaves. A mint with no request of its own yields only the :class:`Minted`. *request* is the call that
         needs the credential, for a hop that wants another of its extensions. Called with its event loop's lock held,
         so an implementation need not guard against concurrent mints on one loop; an auth shared by clients on several
-        loops (threads) may mint on two at once. Raise rather than yield an empty token. A mint whose
+        loops (threads) may mint on two at once. ``Minted`` refuses an empty or blank ``str`` token, which fails the
+        mint as an unreadable token response (``ResponseParseError``) naming the hop it was read from. A mint whose
         provider may rotate its long-lived credential calls :meth:`reject_credential_rotation` with the returned value.
         """
 
@@ -1501,17 +1522,18 @@ class CachedTokenAuth[TokenT = str](Auth):
         held = self.__state.held
         return held is not None and token == held.token and self.__state.clock() - held.minted_at < FRESH_TOKEN_S
 
-    async def _mint_step[T](self, step: Awaitable[T]) -> T:
+    async def _mint_step[T](self, step: Awaitable[T], reading: httpx2.Request | None = None) -> T:
         """Await a *step* of the mint, raising a failure in it as the ``ClientError`` it means.
 
-        The mapped error is raised outside the ``except`` block, with no cause: the original's message (httpx2's names
-        the URL as sent) may carry the token URL's secrets, and a traceback prints the whole chain. A note names the
-        original by its type and redacted message instead.
+        *reading* is the hop whose response the step reads, which an unreadable token response is named for. The mapped
+        error is raised outside the ``except`` block, with no cause: the original's message (httpx2's names the URL as
+        sent) may carry the token URL's secrets, and a traceback prints the whole chain. A note names the original by
+        its type and redacted message instead.
         """
         try:
             return await step
         except Exception as exc:
-            mapped = mint_error(exc, source=type(self).__name__)
+            mapped = mint_error(exc, source=type(self).__name__, reading=reading)
             if mapped is exc:
                 raise
             detail = " ".join(redact_secrets(str(exc)).split())
@@ -1553,7 +1575,7 @@ class CachedTokenAuth[TokenT = str](Auth):
                                 _prepare_hop(step, request, type(self).__name__)
                                 hop_response = yield step
                                 hop_response = await self._mint_step(_read_hop(hop_response, type(self).__name__))
-                                step = await self._mint_step(mint.asend(hop_response))
+                                step = await self._mint_step(mint.asend(hop_response), hop_response.request)
                         except StopAsyncIteration:
                             msg = f"{type(self).__name__}.mint ended without yielding Minted"
                             raise RuntimeError(msg) from None
