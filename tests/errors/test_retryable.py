@@ -12,12 +12,14 @@ sending again cannot cure says ``False``. The two rate-budget refusals are pinne
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, override
+import socket
+from typing import TYPE_CHECKING, ClassVar, override
 
 import httpx2
 import pytest
 
 from headgate import (
+    Auth,
     AuthError,
     BreakerPolicy,
     CachedTokenAuth,
@@ -47,7 +49,7 @@ from headgate.errors import (
 )
 from headgate.pagination import Offset
 from headgate.retry import Backoff
-from headgate.testing import ConnectFail, FakeTransport, FaultyTransport, Respond
+from headgate.testing import ConnectFail, DropMidBody, FakeTransport, FaultyTransport, Respond
 from tests.support.tokens import premint
 
 if TYPE_CHECKING:
@@ -438,3 +440,159 @@ async def test_a_post_redirected_elsewhere_that_was_answered_there_is_not_retrya
     error = await _raised(_client(503, http=HttpOptions(transport=network)).post("orders", expect=nothing, body=_ORDER))
 
     assert (error.retryable, error.sent) == (False, True)
+
+
+# A hop an auth flow sends for itself fails: judged by the call as it stands, and by the hop's own sends.
+
+#: Where every mint and exchange here sends its hop.
+_EXCHANGE_URL = "https://login.example.test/token"
+
+
+class _MintsByHop(CachedTokenAuth):
+    """Mints with one hop, failing on an error status as a mint that calls ``raise_for_status`` does."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        response = yield httpx2.Request("POST", _EXCHANGE_URL)
+        response.raise_for_status()
+        yield Minted("fresh", 3600.0)
+
+
+class _ReAuthenticates(Auth):
+    """An auth of one's own that answers a 401 with a token exchange of its own, then sends the request again."""
+
+    credential_headers: ClassVar = frozenset({"authorization"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"session"
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["Authorization"] = "Bearer old"
+        response = yield request
+        if response.status_code == httpx2.codes.UNAUTHORIZED:
+            yield httpx2.Request("POST", _EXCHANGE_URL)
+            request.headers["Authorization"] = "Bearer new"
+            yield request
+
+
+class _Rebuilds(Auth):
+    """An auth of one's own that sends the call's request rebuilt, without the call's extensions."""
+
+    credential_headers: ClassVar = frozenset({"x-api-key"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"key"
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        headers = request.headers.copy()
+        headers["X-Api-Key"] = "key"
+        yield httpx2.Request(request.method, request.url, headers=headers, content=request.content)
+
+
+def _over(network: FaultyTransport, auth: Auth, policy: CallPolicy | None = None) -> Client:
+    """Return a client with *auth* over *network*, re-sending once without waiting unless *policy* says otherwise."""
+    return Client(
+        base_url=_BASE, auth=auth, policy=policy or CallPolicy(retry=_ONCE_MORE), http=HttpOptions(transport=network)
+    )
+
+
+@pytest.mark.parametrize(
+    ("mint", "kind"),
+    [
+        pytest.param(ConnectFail(), TransportError, id="hop-refused"),
+        pytest.param(Respond(503), UpstreamStatusError, id="503"),
+    ],
+)
+async def test_a_re_mint_after_the_post_may_have_been_processed_is_not_retryable(
+    mint: Step, kind: type[ClientError]
+) -> None:
+    """Judge a re-mint's failure by the call as it stands: its POST may have been processed, under the policy's key.
+
+    The first send was answered 503, the policy re-sent it under its own key, that send was answered 401, and the
+    re-mint failed: rescheduling the call would send the POST again under another key.
+    """
+    network = FaultyTransport(schedule=[Respond(503), Respond(401), mint, mint])
+    policy = CallPolicy(retry=_ONCE_MORE, idempotency=IdempotencyKeys())
+    client = _over(network, premint(_MintsByHop(), "seeded"), policy)
+
+    error = await _raised(client.post("orders", expect=nothing, body=_ORDER))
+
+    assert type(error) is kind
+    assert (error.retryable, error.sent) == (False, True)
+
+
+async def test_an_exchange_after_a_303_took_the_post_is_not_retryable() -> None:
+    """Judge an auth's own exchange that failed after a 303 took the POST by the call: not retryable."""
+    see_other = Respond(303, headers={"Location": "/orders/1"})
+    network = FaultyTransport(schedule=[see_other, Respond(401), ConnectFail(), ConnectFail()])
+
+    error = await _raised(_over(network, _ReAuthenticates()).post("orders", expect=nothing, body=_ORDER))
+
+    assert type(error) is TransportError
+    assert error.retryable is False
+
+
+async def test_a_rebuilt_post_the_server_took_before_the_connection_dropped_is_not_retryable() -> None:
+    """Judge a request an auth flow sent for itself by its own sends too: this one is the call's POST, rebuilt."""
+    network = FaultyTransport(schedule=[DropMidBody(after_bytes=1_000_000)])
+
+    error = await _raised(_over(network, _Rebuilds()).post("orders", expect=nothing, body=_ORDER))
+
+    assert type(error) is TransportError
+    assert error.retryable is False
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_a_mint_hop_refused_before_anything_of_the_call_was_sent_stays_retryable(method: str) -> None:
+    """Say a call whose mint could not connect is retryable, whatever its method: nothing of it was sent."""
+    client = _over(FaultyTransport(schedule=[ConnectFail(), ConnectFail()]), _MintsByHop())
+
+    call = (
+        client.get("orders", expect=nothing) if method == "GET" else client.post("orders", expect=nothing, body=_ORDER)
+    )
+    error = await _raised(call)
+
+    assert (type(error), error.retryable, error.sent) == (TransportError, True, False)
+
+
+# A request hook's failure on a redirect's hop: nothing of that hop was written.
+
+
+async def _resolves(host: str, port: int) -> tuple[str, ...]:
+    """Resolve every host to a public address, but ``nowhere.example.test``, which does not resolve."""
+    del port
+    if host == "nowhere.example.test":
+        raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+    return ("93.184.216.34",)
+
+
+@pytest.mark.parametrize(
+    ("status", "retryable"),
+    [pytest.param(307, True, id="307-asked-for-it-elsewhere"), pytest.param(303, False, id="303-took-the-POST")],
+)
+async def test_a_redirect_whose_host_does_not_resolve_is_judged_as_the_call_stands(
+    status: int, *, retryable: bool
+) -> None:
+    """Judge a redirect's hop the SSRF guard's lookup refused before it was sent as one that wrote nothing.
+
+    The lookup runs in a request hook, before the hop's first attempt: after a 307 the call is as safe to send again as
+    when the new host refuses the connection, and after a 303 that took the POST it is not.
+    """
+    moved = httpx2.Response(status, headers={"Location": "https://nowhere.example.test/orders"})
+    fake = FakeTransport().reply("POST", "/orders", moved)
+    security = SecurityOptions(block_private_hosts=True, resolver=_resolves)
+    client = Client(
+        base_url=_BASE, policy=CallPolicy(retry=_ONCE_MORE), http=HttpOptions(transport=fake, security=security)
+    )
+
+    error = await _raised(client.post("orders", expect=nothing, body=_ORDER))
+
+    assert type(error) is TransportError
+    assert "could not resolve nowhere.example.test" in str(error)
+    assert (error.retryable, error.sent) == (retryable, True)

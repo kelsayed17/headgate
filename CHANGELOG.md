@@ -55,14 +55,16 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - The `ClientTimeoutError` a call's deadline raised was judged by the retry policy's verdict on the last attempt it
   had judged, and was not `retryable` when it had judged none: a GET the deadline cut off on its first attempt, or in
   its body read, was not retryable, though one cut off after a 503 was; a POST whose one attempt the deadline cut off
-  before it wrote a byte was not, though nothing of it had reached the server, nor was one a 307 answered whose
-  deadline passed before the redirect's send left, though no server took it; and a POST whose first attempt never
-  connected stayed retryable after its retry wrote the whole body and the deadline cut it off, so rescheduling it could
-  repeat the write. A deadline is now judged as a timeout of the call as it stands, wherever it cut: `retryable` while
-  no send of the call may have been processed (a `max_in_flight` wait, a token mint, a connection that wrote no byte,
-  a send a 401, a 307 or a 308 answered), whatever its method, and otherwise when its method is idempotent or it
-  carries an idempotency key you gave it. A GET's deadline is now retryable on any attempt: code that reschedules on
-  `retryable` and must not reschedule a call that ran out of time checks `isinstance(exc, ClientTimeoutError)` first.
+  once it had its connection, before it wrote a byte, was not, though nothing of it had reached the server, nor was
+  one a 307 answered whose deadline passed before the redirect's send left, though no server took it; and a POST whose
+  first attempt never connected stayed retryable after its retry wrote the whole body and the deadline cut it off, so
+  rescheduling it could repeat the write. A deadline is now judged as a timeout of the call as it stands, wherever it
+  cut: `retryable` while no send of the call may have been processed (a `max_in_flight` wait, a token mint, a
+  connection that wrote no byte, a send a 401, a 307 or a 308 answered), whatever its method, and otherwise when its
+  method is idempotent or it carries an idempotency key you gave it. A send the deadline cut off once it was handed to
+  the network, with no connection reported yet, may have been processed, so a POST's stays not retryable. A GET's
+  deadline is now retryable on any attempt: code that reschedules on `retryable` and must not reschedule a call that
+  ran out of time checks `isinstance(exc, ClientTimeoutError)` first.
 
 ### Fixed
 
@@ -105,7 +107,16 @@ change the public API; such changes are listed under **Changed** and **Removed**
   orders: the rate budget's turn in 60s comes after the call's deadline, before attempt 2 was sent`. The GET is still
   re-sent as any GET is. A 401, which an auth answers by sending the request again, and a 307 or 308, which asks for
   it elsewhere, say no server took it, so a send after one is judged as the call's earlier sends left it: a POST
-  whose re-send, or whose send to the new URI, failed before writing anything stays retryable.
+  whose re-send, or whose send to the new URI, failed before writing anything stays retryable, a new URI whose host
+  the SSRF guard's lookup could not resolve included.
+- A token mint's failure, or an auth flow's own exchange's, was `retryable` whatever the call had sent before it: a
+  POST keyed by `IdempotencyKeys()` answered 503, then, re-sent under its key, 401, whose re-mint could not connect or
+  got the token endpoint's 503, raised a `TransportError` or an `UpstreamStatusError` that was retryable, as did a
+  POST a 303 took whose GET's 401 started an exchange that could not connect, so rescheduling the call repeated the
+  write. Every error a call raises is now retryable only while sending the call again is safe as it stands: no send
+  of it may have been processed, or its method is idempotent, or it carries a key you gave it. A request an auth flow
+  sends for itself is judged by its own sends too, since it may be the call's own request, rebuilt: one the server may
+  have taken, which wrote its body and lost its connection, is not retryable, a token request's included.
 - A one-shot request body's limits followed the call past a redirect that turned it into a GET, which carries no body:
   for a POST of `Raw(chunks())` answered 303, a 503 to the GET was not re-sent (`the request body is a one-shot stream,
   so it is not sent again`), and a 307 answering the GET was not followed (`did not follow the 307 redirect: it asks

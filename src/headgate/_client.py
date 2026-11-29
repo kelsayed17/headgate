@@ -1126,7 +1126,10 @@ class Client:
         """Emit ``CallStarted`` and, on the way out, ``CallFinished``; add the call's notes to a ``ClientError``.
 
         A ``ClientError`` leaving the call takes the call's :attr:`~headgate.ClientError.sent`, whichever layer
-        raised it, since what a caller needs to know is whether the call's own request can have left.
+        raised it, since what a caller needs to know is whether the call's own request can have left. For the same
+        reason it is :attr:`~headgate.ClientError.retryable` only while sending the call again is safe as it stands
+        (:meth:`_safe_to_send_again`): a token mint's failure after a send of a POST that may have been processed is
+        not, though the token endpoint's own status would be.
         """
         context = prepared.context
         if context.observed:
@@ -1143,6 +1146,8 @@ class Client:
                     exc.add_note(note)
                 # What the call's own request sent, whichever layer raised the error: a token mint, a middleware.
                 vars(exc)["_sent"] = context.sent
+                if exc.retryable and not self._safe_to_send_again(context, prepared.request):
+                    vars(exc)["_retryable"] = False
             raise
         finally:
             if context.observed:
@@ -1187,7 +1192,7 @@ class Client:
                 site, unsent = self._unsent_site(prepared), f", before attempt {context.attempt} was sent"
             msg = f"{site.method} {site.url}: deadline exceeded after {_seconds(context.elapsed())}{unsent}"
             details = site.details()
-            details["retryable"] = self._safe_to_send_again(prepared)
+            details["retryable"] = self._safe_to_send_again(context, prepared.request)
             raise ClientTimeoutError(msg, **details) from None
 
     # The exchange: one send under the origin's breaker.
@@ -1229,7 +1234,7 @@ class Client:
             # the call later will be admitted. A redirect's hop follows the call's own request, which was sent.
             site = self._site(prepared)
             details = site.details(retry_after=exc.retry_after)
-            details["retryable"] = self._safe_to_send_again(prepared)
+            details["retryable"] = self._safe_to_send_again(context, prepared.request)
             if context.sent:
                 msg = f"{site.method} {site.url}: {exc}, before attempt {context.attempt + 1} was sent"
             else:
@@ -1239,7 +1244,7 @@ class Client:
             # Not the retry policy's call: the budget says when sending again will be admitted. The call got no
             # response, so it carries no status, rather than the one the response that caused the pause had.
             details = self._site(prepared).details(retry_after=exc.retry_after)
-            details["retryable"] = self._safe_to_send_again(prepared)
+            details["retryable"] = self._safe_to_send_again(context, prepared.request)
             raise RateLimitError(str(exc), status_code=None, **details) from None
         except ForbiddenDestinationError as exc:
             # The SSRF guard refused a hop before it was sent; it names the destination, the site names the call.
@@ -1296,15 +1301,24 @@ class Client:
             raise
 
     def _network_failure(self, prepared: _Prepared, verdict: Verdict, exc: httpx2.HTTPError | OSError) -> ClientError:
-        """Charge the network failure *exc* to the origin on *verdict*, and return the ``ClientError`` it becomes."""
-        if (mint_failure := mint_hop_failure(exc)) is not None:
+        """Charge the network failure *exc* to the origin on *verdict*, and return the ``ClientError`` it becomes.
+
+        It is retryable as the call stands (:meth:`_reported` holds every error to that), not by the retry layer's
+        verdict on the last attempt it judged, which may be an earlier hop's: a request hook's failure on a redirect's
+        hop (the SSRF guard's lookup of its host) comes before any attempt of that hop, which wrote nothing. A request
+        an auth flow sent for itself is judged by its own sends too, since it may be the call's own, rebuilt: one the
+        server may have taken is not retryable.
+        """
+        if isinstance(exc, httpx2.RequestError) and (mint_failure := mint_hop_failure(exc)) is not None:
+            if not self._safe_to_send_again(CallContext.of(exc.request), exc.request):
+                vars(mint_failure)["_retryable"] = False
             return mint_failure
         # The attempt that failed is the call's last: a failure raised before it reached the network tested no origin.
         # shortcut: a request hook's failure on a later hop (the SSRF guard's lookup of a redirect target) reads the
         # hop before's progress, so it is charged; mark each hop's progress in the hooks if that matters.
         if prepared.context.progress.dispatched and _network_failure_charges_origin(exc):
             verdict.mark_failed()
-        return transport_error(exc, self._site(prepared))
+        return transport_error(exc, replace(self._site(prepared), retry=None))
 
     def _breaker_for(self, url: httpx2.URL) -> Breaker:
         """Return *url*'s origin's breaker from the client's registry, or a no-op one when the client has no breaker."""
@@ -1391,17 +1405,16 @@ class Client:
         """Return the policy the retry layer runs the call *context* under: its own, else the client's, or SEND_ONCE."""
         return context.get(RETRY_POLICY) or self._policy.retry or SEND_ONCE
 
-    def _safe_to_send_again(self, prepared: _Prepared) -> bool:
-        """Return whether sending *prepared*'s call again is safe as it stands, for a failure re-sending may cure.
+    def _safe_to_send_again(self, context: CallContext, request: httpx2.Request) -> bool:
+        """Return whether sending *request* again is safe as its call, *context*, stands, after a failure it may cure.
 
         It is while no send of the call may have been processed (:data:`~headgate.retry._policy.PROCESSED`: none
         reached the server, or a 401, a 307 or a 308 answered what did), whatever its method; once one may have been
         (a 303 answered it, say), only when its method is idempotent or it carries a key the caller gave it
         (``repeatable``).
         """
-        context = prepared.context
         unprocessed = context.get(PROCESSED) is not True
-        return unprocessed or repeatable(context, prepared.request, self._retry_under(context))
+        return unprocessed or repeatable(context, request, self._retry_under(context))
 
 
 def _mark_body(context: CallContext, body: Lowered, *, given: bool) -> None:

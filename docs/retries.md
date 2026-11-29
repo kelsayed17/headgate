@@ -167,18 +167,19 @@ reschedule is given a fresh key of the policy's. So a surviving 503 on a GET is 
 `IdempotencyKeys()` keyed and re-sent included), and a redirect loop are not. A POST without a key of yours stays
 retryable while no send of it may have been processed: each wrote nothing, was answered 425 or refused as an HTTP/2
 stream, or was answered with what no server sends once it took a request (a 401, which an auth answers by sending the
-request again, or a 307 or 308, which asks for it elsewhere). Once one may have been, the POST stays not retryable
-whatever a later send proves. Past a redirect, the call is judged, not its last hop: a failure of the GET a 303 made of
-a POST is retryable only as the POST would be. The message of a surviving 429 or 5xx says what the policy made of it: it
-calls the status `transient` when the policy counts it as a failure to retry (`transient 503 for GET orders`), and
-`upstream` when it does not (`upstream 501 for GET orders`). When a policy that allows more than one send did not
-re-send a transient status because of the call's method, the message says so in the policy's terms (`transient 503 for
-POST orders, not re-sent: the retry policy re-sends a POST only with an idempotency key`), as it does for a PUT the
-policy's `methods` leave out. It adds nothing under `retry=None`, which sends a keyed call once too, nor when the server
-marked the status `x-should-retry: false`, which no key would have had re-sent, nor for a request that was re-sent (a
-POST the policy keyed, the GET a 303 made). A network failure while reading the body is judged as one in the send would
-be: retryable for an idempotent or keyed request, not for a POST that was written in full. The flag ignores what stopped
-the sequence (spent attempts, the budget, the deadline), since it answers whether sending again later could help.
+request again, or a 307 or 308, which asks for it elsewhere), or never left (a redirect's hop whose host the SSRF
+guard's lookup could not resolve). Once one may have been, the POST stays not retryable whatever a later send proves.
+Past a redirect, the call is judged, not its last hop: a failure of the GET a 303 made of a POST is retryable only as
+the POST would be. The message of a surviving 429 or 5xx says what the policy made of it: it calls the status
+`transient` when the policy counts it as a failure to retry (`transient 503 for GET orders`), and `upstream` when it
+does not (`upstream 501 for GET orders`). When a policy that allows more than one send did not re-send a transient
+status because of the call's method, the message says so in the policy's terms (`transient 503 for POST orders, not
+re-sent: the retry policy re-sends a POST only with an idempotency key`), as it does for a PUT the policy's `methods`
+leave out. It adds nothing under `retry=None`, which sends a keyed call once too, nor when the server marked the status
+`x-should-retry: false`, which no key would have had re-sent, nor for a request that was re-sent (a POST the policy
+keyed, the GET a 303 made). A network failure while reading the body is judged as one in the send would be: retryable
+for an idempotent or keyed request, not for a POST that was written in full. The flag ignores what stopped the sequence
+(spent attempts, the budget, the deadline), since it answers whether sending again later could help.
 
 The refusals headgate makes itself, before the request leaves, are retryable after their `retry_after` while no send of
 the call may have been processed: a `CircuitOpenError` after the breaker's cooldown, a `RateLimitError` from a [rate
@@ -199,7 +200,11 @@ endpoint's `x-should-retry: true` or `false` says, else when it is one of the de
 501) is not. Before that, the client's own policy re-sent the hop where its rules allow, as for any request, so a POST
 token request answered 429 or 503 was re-sent only if it carried an idempotency key (see
 [auth](auth.md#cachedtokenauth)). Whether a call that is not retryable may still have been processed is
-[`sent`](errors.md#what-every-error-carries).
+[`sent`](errors.md#what-every-error-carries). Like any error a call raises, a token mint's is retryable only while
+sending the call again is safe as it stands: once a send of a POST may have been processed (a 503 under the policy's
+key, a 303 that took it), the failure of its re-mint, or of an auth flow's own exchange after it, is not. A request an
+auth flow sends for itself is judged by its own sends too, since it may be the call's own request, rebuilt: one that
+wrote its body and lost its connection is not retryable, a token request's included.
 
 ## Attempt history
 
