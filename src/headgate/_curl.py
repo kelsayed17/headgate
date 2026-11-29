@@ -354,6 +354,20 @@ class _Hold(httpx2.AsyncBaseTransport):
 _UNSENDABLE: Final = re.compile(rb"[\r\n\0]")
 
 
+def _refuse_misframed(request: httpx2.Request, body: bytes) -> None:
+    """Raise ``LocalProtocolError`` when *request*'s ``Content-Length`` is not the length of *body*, as h11 does.
+
+    curl sends the header as given and the whole body after it, so a server that reads the declared length takes the
+    rest as the start of the next request on the connection.
+
+    :raises httpx2.LocalProtocolError: before anything is sent.
+    """
+    declared = request.headers.get_list("content-length")
+    if declared and declared != [str(len(body))]:
+        msg = f"Content-Length {', '.join(declared)} is not the body's length, {len(body)} bytes"
+        raise httpx2.LocalProtocolError(msg, request=request)
+
+
 def _refuse_unsendable_headers(request: httpx2.Request) -> None:
     """Refuse *request* when a header's name or value holds a line break or a NUL, as httpx2's own transport does.
 
@@ -495,6 +509,7 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
         # shortcut: the body counts as written before curl connects, so an unkeyed POST that never connected is not
         # retried; stream it to curl once curl_cffi's read-callback errors are tested to reach the caller.
         body = b"".join([chunk async for chunk in cast("httpx2.AsyncByteStream", request.stream)])
+        _refuse_misframed(request, body)
         headers = request.headers
         if self._default_headers:
             # From a copy: a retry sends this request again, and a cache stores it, each with the headers it was given.

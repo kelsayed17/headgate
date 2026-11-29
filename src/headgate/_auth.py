@@ -449,7 +449,7 @@ def _check_mint(cls: type[CachedTokenAuth[Any]]) -> None:
 
 #: What a request carries before a hook stamps it: its header names (lower case, as httpx2 keys them), its raw query,
 #: the values of the headers that frame it, and its body's stream.
-type Stamped = tuple[frozenset[str], bytes, tuple[tuple[str, ...], ...], object]
+type Stamped = tuple[frozenset[str], bytes, tuple[tuple[str, ...], ...], httpx2.SyncByteStream | httpx2.AsyncByteStream]
 
 #: The headers that frame a request, in one order, so a hook's change to any of them is seen.
 _FRAMING_ORDER: Final = tuple(sorted(FRAMING))
@@ -476,8 +476,14 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
     headers, query, framing, stream = before
     now = tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)
     changed = [name for name, was, is_ in zip(_FRAMING_ORDER, framing, now, strict=True) if was != is_]
-    # A body the hook rewrote (a fresh nonce in a form) carries its new length; beside a chunked body, HTTP forbids it.
-    if changed == ["content-length"] and "transfer-encoding" not in request.headers and request.stream is not stream:
+    if changed == ["content-length"]:
+        if "transfer-encoding" in request.headers:
+            msg = (
+                f"{type(auth).__name__}.{hook} set Content-Length on a chunked request, which HTTP forbids beside "
+                "Transfer-Encoding: leave it out, and the body streams chunked"
+            )
+            raise TypeError(msg)
+        # settled holds it to the length of the body the request sends.
         changed = []
     if changed:
         msg = (
@@ -505,32 +511,41 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
 
 
 async def settled(auth: Auth, hook: str, request: httpx2.Request, before: Stamped) -> httpx2.Request:
-    """Return *request* as it goes on once *hook* ran: itself, or a copy holding the body the hook wrote.
+    """Return *request* framed as it goes on once *hook* ran: itself, or a copy holding a body the hook rewrote.
 
-    httpx2 keeps a request's body twice, as the ``stream`` a transport sends and the ``content`` it read when the
-    request was built, and a hook that rewrites the body replaces only the stream. The copy holds the hook's body as
-    both, so a hedge and a middleware that copy the request send what the hook wrote, under its ``Content-Length``,
-    which the client sets, so a hook need not. A chunked body streams as the hook left it. *before* is
-    :func:`stamped_names` of *request* before the hook ran.
+    *before* is :func:`stamped_names` of *request* before the hook ran. A body that was in memory is framed in place:
+    its ``Content-Length`` is the length it sends, but on a chunked request, or for an empty body that had none. httpx2
+    keeps a request's body twice, as the ``stream`` a transport sends and the ``content`` it read when the request was
+    built, and a hook that rewrites the body replaces only the stream, so a body the hook rewrote goes on as a copy
+    holding it as both: a hedge, a middleware or a transport that copies or reads the request sends what the hook
+    wrote. A streamed body (an upload) goes on as the hook left it, unread.
 
-    :raises TypeError: when the hook set a ``Content-Length`` other than the length of the body it wrote.
+    :raises TypeError: when the hook set a ``Content-Length`` other than the length of the body the request sends.
     """
-    framing, stream = before[2], before[3]
-    if request.stream is stream or "transfer-encoding" in request.headers:
+    _, _, framing, stream = before
+    was, declared = framing[_CONTENT_LENGTH], tuple(request.headers.get_list("content-length"))
+    rewritten = request.stream is not stream
+    if not isinstance(stream, httpx2.ByteStream) or (not rewritten and declared == was):
         return request
-    copy = httpx2.Request(
-        request.method, request.url, headers=request.headers, stream=request.stream, extensions=request.extensions
-    )
-    length = str(len(await copy.aread()))
-    declared = tuple(copy.headers.get_list("content-length"))
-    if declared not in {(), framing[_CONTENT_LENGTH], (length,)}:
+    body = b"".join([chunk async for chunk in cast("httpx2.AsyncByteStream", request.stream)])
+    length = str(len(body))
+    if declared not in {(), was, (length,)}:
         msg = (
-            f"{type(auth).__name__}.{hook} set Content-Length {', '.join(declared)}, but the body it wrote is {length} "
+            f"{type(auth).__name__}.{hook} set Content-Length {', '.join(declared)}, but the body it sends is {length} "
             "bytes: leave Content-Length out, and the client sets it"
         )
         raise TypeError(msg)
-    copy.headers["Content-Length"] = length
-    return copy
+    if "transfer-encoding" not in request.headers and declared != (length,) and (body or was):
+        request.headers["Content-Length"] = length
+    if not rewritten:
+        return request
+    # In place too, for what a redirect sends again: the body as the hook wrote it, read once.
+    request.stream = httpx2.ByteStream(body)
+    rewrite = httpx2.Request(
+        request.method, request.url, headers=request.headers, stream=request.stream, extensions=request.extensions
+    )
+    rewrite.read()
+    return rewrite
 
 
 def refuse_moved(auth: Auth, hook: str, request: httpx2.Request, origin: httpx2.Origin) -> None:
@@ -557,9 +572,16 @@ def _carries(auth: Auth, request: httpx2.Request) -> bool:
     )
 
 
-def _reached(auth: Auth, request: httpx2.Request) -> bool:
-    """Return whether *request* went out with *auth*'s credential: a name it declares, or a body its hook rewrote."""
-    return _carries(auth, request) or (BODY_STAMPED in request.extensions and sends_body(request))
+def _reached(auth: Auth, sent: httpx2.Request, answered: httpx2.Request) -> bool:
+    """Return whether *answered*, the hop a response came back for, carried *auth*'s credential as *sent* did.
+
+    *sent* is the request *auth*'s hook stamped. The credential rides in the names *auth* declares when *sent* carries
+    one, and in the body the hook rewrote when it carries none: a hop that dropped the names, or the body, went out
+    without it.
+    """
+    if _carries(auth, sent):
+        return _carries(auth, answered)
+    return BODY_STAMPED in answered.extensions and sends_body(answered)
 
 
 def _takes_a_carried_credential_for_the_callers(auth: Auth) -> bool:
@@ -848,9 +870,27 @@ class SigningAuth(Auth):
         response = yield request
         # A 401 to a hop sent unsigned (one to an origin the credential guard does not trust) judged no signature, so it
         # is not re-sent.
-        if response.status_code == httpx2.codes.UNAUTHORIZED and _reached(self, response.request):
+        if response.status_code == httpx2.codes.UNAUTHORIZED and _reached(self, request, response.request):
             await _drop_body(response)
             yield request
+
+
+async def _attached[T](
+    auth: CachedTokenAuth[T],
+    request: httpx2.Request,
+    token: T,
+    call: tuple[httpx2.SyncByteStream | httpx2.AsyncByteStream, httpx2.Headers],
+) -> httpx2.Request:
+    """Return *request* with *token* attached, as it goes on: its body and headers are first put back as *call*'s.
+
+    A re-send after a 401 attaches to the call's own body, as the first send did, not to what that one's ``attach``
+    wrote; :func:`settled` frames what it writes.
+    """
+    request.stream, request.headers = call[0], call[1].copy()
+    before = stamped_names(request)
+    auth.attach(request, token)
+    refuse_undeclared(auth, "attach", request, before)
+    return await settled(auth, "attach", request, before)
 
 
 @final
@@ -1224,7 +1264,7 @@ class CachedTokenAuth[TokenT = str](Auth):
         """
 
     def attach(self, request: httpx2.Request, token: TokenT) -> None:
-        """Put *token* on *request*, replacing any earlier one: the re-send after a 401 calls this a second time.
+        """Put *token* on *request*: the re-send after a 401 calls this a second time, on the call's own body again.
 
         An override declares the headers it sets in :attr:`credential_headers`. The default sends a ``str`` token as
         ``Authorization: Bearer <token>``, and raises ``TypeError`` for any other, before setting anything: a token of
@@ -1355,6 +1395,8 @@ class CachedTokenAuth[TokenT = str](Auth):
 
         context = CallContext.find(request)
         await _buffer_unless_headgate(request, context)
+        # The call's own body and headers, which each round's attach starts from, not what an earlier round wrote.
+        body, headers = request.stream, request.headers.copy()
         # The token a 401 came back for, rather than a "force" flag: each waiter on the lock re-checks the cache
         # against the token it was rejected for, so concurrent 401s share the first replacement instead of each minting.
         rejected: TokenT | None = None
@@ -1395,15 +1437,12 @@ class CachedTokenAuth[TokenT = str](Auth):
                     finally:
                         flight.minting = False
             _mark_minting(context, minting=False)
-            before = stamped_names(request)
-            self.attach(request, token)
-            refuse_undeclared(self, "attach", request, before)
-            sent = await settled(self, "attach", request, before)
+            sent = await _attached(self, request, token, (body, headers))
             response = yield sent
             # ``rejected`` is set only after the first 401, so this re-sends at most once. A 401 to a request the token
             # never reached (the credential guard withheld it from an untrusted origin, or httpx2 from a cross-origin
             # redirect) judged no token, so it rejects none.
-            if not await self._re_sends(response, token, rejected, context):
+            if not await self._re_sends(response, sent, token, rejected, context):
                 return
             rejected = token
 
@@ -1433,9 +1472,14 @@ class CachedTokenAuth[TokenT = str](Auth):
         return token
 
     async def _re_sends(
-        self, response: httpx2.Response, token: TokenT, rejected: TokenT | None, context: CallContext | None
+        self,
+        response: httpx2.Response,
+        sent: httpx2.Request,
+        token: TokenT,
+        rejected: TokenT | None,
+        context: CallContext | None,
     ) -> bool:
-        """Return whether the flow re-sends its request after *response*, the answer to it carrying *token*.
+        """Return whether the flow re-sends its request after *response*, the answer to *sent*, carrying *token*.
 
         Only a first 401 that rejected a long-held token is re-sent (see the class docstring), and only with a body
         that can be sent again: a one-shot stream's 401 reaches the caller, and the token is dropped so the next call
@@ -1444,7 +1488,7 @@ class CachedTokenAuth[TokenT = str](Auth):
         if (
             response.status_code != httpx2.codes.UNAUTHORIZED
             or rejected is not None
-            or not _reached(self, response.request)
+            or not _reached(self, sent, response.request)
             or self._is_fresh(token)
         ):
             return False

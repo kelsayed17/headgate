@@ -12,21 +12,34 @@ and a credential carried only in the body was never sent again after a 401.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar, override
+from typing import TYPE_CHECKING, ClassVar, cast, override
 
 import httpx2
 import pytest
 
-from headgate import CallPolicy, Client, Raw, RetryPolicy, SigningAuth, nothing
+from headgate import (
+    AuthError,
+    CachedTokenAuth,
+    CallPolicy,
+    Client,
+    HttpOptions,
+    Minted,
+    Raw,
+    RetryPolicy,
+    SecurityOptions,
+    SigningAuth,
+    nothing,
+)
 from headgate.retry import Hedge
 from headgate.testing import FakeTransport, TestClock
-from tests.integration._support import client
+from tests.integration._support import BASE, client
 from tests.security._servers import serving
 from tests.support.body_auths import NonceInBody, TokenInBody, UnframedNonceInBody, UnframedTokenInBody
+from tests.support.responses import RESPONSE
 from tests.support.tokens import premint
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator
 
     from headgate import Auth, Next
 
@@ -35,6 +48,14 @@ _FORM = b"asset=XBT"
 
 #: The body a ``TokenInBody`` sends with a minted token.
 _WITH_TOKEN = b"access_token=tok&" + _FORM
+
+#: The body an ``UnframedNonceInBody`` sends for the call's own, with its first nonce.
+_SIGNED = b"nonce=1700000000001&" + _FORM
+
+
+async def _upload() -> AsyncIterator[bytes]:
+    """Stream the call's own body, once."""
+    yield _FORM
 
 
 async def test_a_hedge_sends_the_body_attach_wrote() -> None:
@@ -70,15 +91,52 @@ class _Rebuilds:
         return await call_next(copy)
 
 
-async def test_a_middleware_that_rebuilds_the_request_sends_the_body_attach_wrote() -> None:
-    """Read the token ``attach`` put in the body from ``request.content``, as the request sends it."""
+@pytest.mark.parametrize(
+    ("auth", "headers", "framing"),
+    [
+        (TokenInBody, {}, ("Content-Length", str(len(_WITH_TOKEN)))),
+        (UnframedTokenInBody, {"Transfer-Encoding": "chunked"}, ("Transfer-Encoding", "chunked")),
+    ],
+    ids=["framed", "chunked"],
+)
+async def test_a_middleware_that_rebuilds_the_request_sends_the_body_attach_wrote(
+    auth: type[Auth], headers: dict[str, str], framing: tuple[str, str]
+) -> None:
+    """Read the token ``attach`` put in the body from ``request.content``, as the request sends it, chunked or not."""
     fake = FakeTransport().reply("POST", "/v1/x", 200)
 
-    await client(fake, auth=TokenInBody(), middleware=(_Rebuilds(),)).post("x", body=Raw(_FORM), expect=nothing)
+    await client(fake, auth=auth(), middleware=(_Rebuilds(),)).post(
+        "x", body=Raw(_FORM), headers=headers, expect=nothing
+    )
 
-    assert [(request.content, request.headers["Content-Length"]) for request in fake.calls] == [
-        (_WITH_TOKEN, str(len(_WITH_TOKEN)))
-    ]
+    [sent] = fake.calls
+    name, value = framing
+    assert (sent.content, sent.headers[name]) == (_WITH_TOKEN, value)
+
+
+class _ReadsContent(httpx2.AsyncBaseTransport):
+    """A network that records each request's ``content`` beside the body its stream sends."""
+
+    def __init__(self) -> None:
+        """Record nothing yet."""
+        self.seen: list[tuple[bytes, bytes]] = []
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        streamed = b"".join([chunk async for chunk in cast("httpx2.AsyncByteStream", request.stream)])
+        self.seen.append((request.content, streamed))
+        return httpx2.Response(200, request=request)
+
+
+@pytest.mark.parametrize("body", [_FORM, None], ids=["bytes", "streamed-upload"])
+async def test_a_transport_that_reads_content_sees_the_body_sign_wrote(body: bytes | None) -> None:
+    """Hand the network a request whose ``content`` is the body ``sign`` wrote, a streamed upload's included."""
+    network = _ReadsContent()
+    built = Client(base_url=BASE, auth=UnframedNonceInBody(), http=HttpOptions(transport=network))
+
+    await built.post("x", body=Raw(_upload() if body is None else body), expect=nothing)
+
+    assert network.seen == [(_SIGNED, _SIGNED)]
 
 
 class _SignatureInBody(SigningAuth):
@@ -112,6 +170,257 @@ async def test_a_signature_carried_in_the_body_is_signed_again_after_a_401() -> 
     assert [request.content for request in fake.calls] == [b"signature=s&" + _FORM] * 2
 
 
+class _BearerAndStamp(CachedTokenAuth):
+    """A token auth that sends the token as a bearer and stamps the form with a timestamp, which is no credential."""
+
+    credential_headers: ClassVar = frozenset({"authorization"})
+
+    def __init__(self) -> None:
+        """Start with no mints."""
+        self.mints = 0
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        self.mints += 1
+        yield Minted("tok", 3600.0)
+
+    @override
+    def attach(self, request: httpx2.Request, token: str) -> None:
+        super().attach(request, token)
+        request.stream = httpx2.ByteStream(b"ts=1700000000&" + request.content)
+
+
+async def test_a_401_from_a_hop_the_bearer_never_reached_mints_nothing() -> None:
+    """Hand the caller the 401 of a trusted origin a 307 led to, sent no ``Authorization`` by httpx2: keep the token.
+
+    The body the hook stamped went there, but held no credential: the token went in the header the auth declares.
+    """
+    auth = premint(_BearerAndStamp(), "held")
+    upload = "https://upload.example.test/x"
+    fake = (
+        FakeTransport()
+        .reply("POST", f"{BASE}/x", httpx2.Response(307, headers={"Location": upload}))
+        .reply("POST", upload, 401)
+    )
+    trusting = HttpOptions(security=SecurityOptions(trusted_origins=frozenset({"https://upload.example.test"})))
+
+    with pytest.raises(AuthError):
+        await client(fake, auth=auth, http=trusting).post("x", body=Raw(_FORM), expect=nothing)
+
+    assert ([request.headers.get("Authorization") for request in fake.calls], auth.mints) == (["Bearer held", None], 0)
+
+
+class _Prefixed(httpx2.AsyncByteStream):
+    """A stream that sends *prefix* before what *inner* sends."""
+
+    def __init__(self, prefix: bytes, inner: httpx2.AsyncByteStream) -> None:
+        """Send *prefix*, then *inner*."""
+        self._prefix, self._inner = prefix, inner
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._prefix
+        async for chunk in self._inner:
+            yield chunk
+
+
+class _TokenAhead(TokenInBody):
+    """A token auth that puts the token in front of the body by wrapping its stream, never reading it."""
+
+    credential_params: ClassVar = frozenset({"access_token"})
+
+    @override
+    def attach(self, request: httpx2.Request, token: str) -> None:
+        stream = request.stream
+        assert isinstance(stream, httpx2.AsyncByteStream)
+        request.stream = _Prefixed(b"access_token=%s&" % token.encode(), stream)
+
+
+async def test_the_re_send_after_a_401_attaches_to_the_calls_own_body() -> None:
+    """Hand ``attach`` the body the call sent on the re-send too, so the new token replaces the one the 401 rejected."""
+    auth = premint(_TokenAhead(), "old")
+    fake = FakeTransport().reply("POST", "/v1/x", 401, 200)
+
+    await client(fake, auth=auth).post("x", body=Raw(_FORM), expect=nothing)
+
+    sent = [(request.content, request.headers["Content-Length"]) for request in fake.calls]
+    assert sent == [(b"access_token=old&" + _FORM, "26"), (_WITH_TOKEN, "26")]
+
+
+class _TokenInStream(_TokenAhead):
+    """The same token auth, framing the stream it wraps by the call's length and its own."""
+
+    credential_params: ClassVar = frozenset({"access_token"})
+
+    @override
+    def attach(self, request: httpx2.Request, token: str) -> None:
+        length = int(request.headers["Content-Length"])
+        super().attach(request, token)
+        request.headers["Content-Length"] = str(length + len(b"access_token=%s&" % token.encode()))
+
+
+class _Streams(httpx2.AsyncBaseTransport):
+    """A network that records when it starts sending, and each chunk of the body it sends."""
+
+    def __init__(self, log: list[str]) -> None:
+        """Record into *log*."""
+        self._log = log
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self._log.append("sending")
+        async for chunk in cast("httpx2.AsyncByteStream", request.stream):
+            self._log.append(f"sent {chunk!r}")
+        return httpx2.Response(200, request=request)
+
+
+async def test_a_streamed_upload_a_hook_wrapped_streams() -> None:
+    """Send the upload chunk by chunk as the network takes it, rather than read it into memory first."""
+    log: list[str] = []
+
+    async def upload() -> AsyncIterator[bytes]:
+        for chunk in (b"asset=", b"XBT"):
+            log.append(f"read {chunk!r}")
+            yield chunk
+
+    built = Client(base_url=BASE, auth=_TokenInStream(), http=HttpOptions(transport=_Streams(log)))
+
+    await built.post("x", body=Raw(upload()), headers={"Content-Length": str(len(_FORM))}, expect=nothing)
+
+    assert log[0] == "sending"
+
+
+class _Once(httpx2.AsyncByteStream):
+    """A stream of *body* that can be read once, as a generator's is."""
+
+    def __init__(self, body: bytes) -> None:
+        """Send *body*, once."""
+        self._body: bytes | None = body
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        body, self._body = self._body, None
+        if body is None:
+            msg = "read twice"
+            raise RuntimeError(msg)
+        yield body
+
+
+class _SignsOnce(SigningAuth):
+    """A signer that writes the signed body as a stream it can be read from once."""
+
+    credential_headers: ClassVar = frozenset({"x-signature"})
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        form = request.content.partition(b"&")[2] if request.content.startswith(b"sig=") else request.content
+        request.stream = _Once(b"sig=s&" + form)
+        request.headers["X-Signature"] = "sig"
+
+
+async def test_a_body_a_hook_wrote_as_a_one_shot_stream_is_sent_again_on_a_307() -> None:
+    """Send a 307's hop the body ``sign`` wrote, though its stream was read once to frame it."""
+    fake = (
+        FakeTransport()
+        .reply("POST", "/v1/x", httpx2.Response(307, headers={"Location": f"{BASE}/y"}))
+        .reply("POST", "/v1/y", 200)
+    )
+
+    await client(fake, auth=_SignsOnce()).post("x", body=Raw(_FORM), expect=nothing)
+
+    assert [request.content for request in fake.calls] == [b"sig=s&" + _FORM] * 2
+
+
+class _SignsLength(SigningAuth):
+    """A signer whose scheme covers the body's length, so it sets ``Content-Length`` on every request, to the truth."""
+
+    credential_headers: ClassVar = frozenset({"x-signature"})
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        request.headers["Content-Length"] = str(len(request.content))
+        request.headers["X-Signature"] = f"length={request.headers['Content-Length']}"
+
+
+class _AttachesLength(CachedTokenAuth):
+    """A token auth whose scheme covers the body's length, so it sets the true ``Content-Length`` on every request."""
+
+    credential_headers: ClassVar = frozenset({"authorization"})
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        yield Minted("tok", 3600.0)
+
+    @override
+    def attach(self, request: httpx2.Request, token: str) -> None:
+        super().attach(request, token)
+        request.headers["Content-Length"] = str(len(request.content))
+
+
+@pytest.mark.parametrize("auth", [_SignsLength, _AttachesLength])
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+async def test_a_hook_that_sets_the_true_length_of_a_body_it_leaves_alone_sends_it(
+    auth: type[Auth], method: str
+) -> None:
+    """Send a bodyless request a hook gave ``Content-Length: 0``, its true length, as given."""
+    fake = FakeTransport().reply(method, "/v1/x", 200)
+
+    await getattr(client(fake, auth=auth()), method.lower())("x", expect=nothing)
+
+    [sent] = fake.calls
+    assert sent.headers["Content-Length"] == "0"
+
+
+async def test_a_303_to_a_hop_a_hook_frames_with_its_true_length_is_followed() -> None:
+    """Follow a 303 from a POST to the GET it leads to, which ``sign`` gives ``Content-Length: 0``, as it should."""
+    fake = (
+        FakeTransport()
+        .reply("POST", "/v1/orders", httpx2.Response(303, headers={"Location": f"{BASE}/orders/1"}))
+        .reply("GET", "/v1/orders/1", 200)
+    )
+
+    await client(fake, auth=_SignsLength()).post("orders", body=Raw(_FORM), expect=nothing)
+
+    sent = [(request.method, request.url.path, request.headers["Content-Length"]) for request in fake.calls]
+    assert sent == [("POST", "/v1/orders", str(len(_FORM))), ("GET", "/v1/orders/1", "0")]
+
+
+class _ReassignsBody(SigningAuth):
+    """A signer that puts the body back as it found it, on every request."""
+
+    credential_headers: ClassVar = frozenset({"x-signature"})
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        request.stream = httpx2.ByteStream(request.content)
+        request.headers["X-Signature"] = "sig"
+
+
+@pytest.mark.parametrize(("method", "length"), [("GET", None), ("POST", str(len(_FORM)))], ids=["get", "post"])
+async def test_a_body_a_hook_reassigns_keeps_the_framing_it_had(method: str, length: str | None) -> None:
+    """Send a bodyless GET without a ``Content-Length``, as RFC 9110 asks, and a POST under its body's length."""
+    fake = FakeTransport().reply(method, "/v1/x", 200)
+    built = client(fake, auth=_ReassignsBody())
+
+    if method == "GET":
+        await built.get("x", expect=nothing)
+    else:
+        await built.post("x", body=Raw(_FORM), expect=nothing)
+
+    [sent] = fake.calls
+    assert sent.headers.get("Content-Length") == length
+
+
+async def test_the_answered_request_holds_the_length_its_signed_body_went_out_under() -> None:
+    """Show, in ``response.request``, the ``Content-Length`` the wire carried for the body ``sign`` wrote."""
+    fake = FakeTransport().reply("POST", "/v1/x", 200)
+
+    response = await client(fake, auth=UnframedNonceInBody()).post("x", body=Raw(_FORM), expect=RESPONSE)
+
+    [sent] = fake.calls
+    assert response.request.headers["Content-Length"] == sent.headers["Content-Length"] == str(len(_SIGNED))
+
+
 class _DropsLength(TokenInBody):
     """A token auth that takes the ``Content-Length`` off the body it writes."""
 
@@ -128,7 +437,7 @@ class _DropsLength(TokenInBody):
     [
         (UnframedTokenInBody, "POST", _WITH_TOKEN),
         (_DropsLength, "POST", _WITH_TOKEN),
-        (UnframedNonceInBody, "POST", b"nonce=1700000000001&" + _FORM),
+        (UnframedNonceInBody, "POST", _SIGNED),
         (UnframedNonceInBody, "GET", b"nonce=1700000000001&"),
     ],
     ids=["attach", "attach-drops-it", "sign", "sign-adds-a-body"],
@@ -149,23 +458,30 @@ async def test_a_body_a_hook_leaves_unframed_goes_out_under_its_own_length(
 
 async def test_a_chunked_body_a_hook_rewrites_streams_on_without_a_length() -> None:
     """Send a streamed upload a signer rewrote chunked, as it was: HTTP forbids a ``Content-Length`` beside chunking."""
-
-    async def upload() -> AsyncIterator[bytes]:
-        yield _FORM
-
     fake = FakeTransport().reply("POST", "/v1/x", 200)
 
-    await client(fake, auth=UnframedNonceInBody()).post("x", body=Raw(upload()), expect=nothing)
+    await client(fake, auth=UnframedNonceInBody()).post("x", body=Raw(_upload()), expect=nothing)
 
     [sent] = fake.calls
     assert (sent.content, sent.headers.get("Transfer-Encoding"), "Content-Length" in sent.headers) == (
-        b"nonce=1700000000001&" + _FORM,
+        _SIGNED,
         "chunked",
         False,
     )
 
 
-#: A length no body these hooks write has.
+async def test_a_hook_that_frames_a_chunked_body_by_a_length_is_refused() -> None:
+    """Refuse a ``sign`` that sets a ``Content-Length`` on a chunked upload, naming what to write instead."""
+    fake = FakeTransport().reply("POST", "/v1/x", 200)
+
+    with pytest.raises(
+        TypeError, match=r"^NonceInBody\.sign set Content-Length on a chunked request, which HTTP forbids"
+    ):
+        await client(fake, auth=NonceInBody()).post("x", body=Raw(_upload()), expect=nothing)
+    assert fake.calls == ()
+
+
+#: A length no body these hooks send has.
 _WRONG_LENGTH = "1"
 
 
@@ -191,17 +507,6 @@ class _MisframedNonce(NonceInBody):
         request.headers["Content-Length"] = _WRONG_LENGTH
 
 
-@pytest.mark.parametrize(("auth", "hook"), [(_MisframedToken, "attach"), (_MisframedNonce, "sign")])
-async def test_a_hook_that_frames_its_body_by_another_length_is_refused(auth: type[Auth], hook: str) -> None:
-    """Refuse it before anything is sent, naming the hook and both lengths, rather than send a request cut short."""
-    fake = FakeTransport().reply("POST", "/v1/x", 200)
-    pattern = rf"^{auth.__name__}\.{hook} set Content-Length {_WRONG_LENGTH}, but the body it wrote is \d+ bytes: "
-
-    with pytest.raises(TypeError, match=pattern):
-        await client(fake, auth=auth()).post("x", body=Raw(_FORM), expect=nothing)
-    assert fake.calls == ()
-
-
 class _ReframesOnly(SigningAuth):
     """A signer that changes the request's ``Content-Length`` and leaves its body alone."""
 
@@ -213,10 +518,16 @@ class _ReframesOnly(SigningAuth):
         request.headers["Content-Length"] = _WRONG_LENGTH
 
 
-async def test_a_hook_that_changes_the_length_of_a_body_it_leaves_alone_is_refused() -> None:
-    """Refuse it before anything is sent: a hook frames only a body it rewrites."""
+@pytest.mark.parametrize(
+    ("auth", "hook"),
+    [(_MisframedToken, "attach"), (_MisframedNonce, "sign"), (_ReframesOnly, "sign")],
+    ids=["attach-rewrites", "sign-rewrites", "sign-leaves-it"],
+)
+async def test_a_hook_that_frames_a_body_by_another_length_is_refused(auth: type[Auth], hook: str) -> None:
+    """Refuse it before anything is sent, naming the hook and both lengths, rather than send a request cut short."""
     fake = FakeTransport().reply("POST", "/v1/x", 200)
+    pattern = rf"^{auth.__name__}\.{hook} set Content-Length {_WRONG_LENGTH}, but the body it sends is \d+ bytes: "
 
-    with pytest.raises(TypeError, match=r"^_ReframesOnly\.sign changed content-length, which frames the request"):
-        await client(fake, auth=_ReframesOnly()).post("x", body=Raw(_FORM), expect=nothing)
+    with pytest.raises(TypeError, match=pattern):
+        await client(fake, auth=auth()).post("x", body=Raw(_FORM), expect=nothing)
     assert fake.calls == ()
