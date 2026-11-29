@@ -384,7 +384,7 @@
 # name: test_the_public_surface_matches_the_snapshot[headgate.testing]
   '''
   module headgate.testing
-  __all__ = ['CassetteFilter', 'ConnectFail', 'DropMidBody', 'FakeNetwork', 'FakeTransport', 'FaultCall', 'FaultyTransport', 'PoolFull', 'RecordedRequest', 'RefusedStream', 'Reply', 'Respond', 'Slow', 'Step', 'TestClock', 'UnmatchedRequestError', 'breakers_of', 'budget_for', 'cache_of', 'check_codec', 'fake_network', 'instant_waits', 'policy_disabled']
+  __all__ = ['CassetteFilter', 'ConnectFail', 'DropMidBody', 'DropMidResponse', 'FakeNetwork', 'FakeTransport', 'FaultCall', 'FaultyTransport', 'PoolFull', 'RecordedRequest', 'RefusedStream', 'Reply', 'Respond', 'Slow', 'Step', 'TestClock', 'UnmatchedRequestError', 'breakers_of', 'budget_for', 'cache_of', 'check_codec', 'fake_network', 'instant_waits', 'policy_disabled']
   class CassetteFilter(object)(*, auths: 'Iterable[CredentialCarrier]' = (), headers: 'Collection[str]' = (), params: 'Collection[str]' = (), replaying: 'bool' = False) -> 'None'
       def __call__(self, request: 'httpx2.Request', call_next: 'Next') -> 'httpx2.Response'
       def before_record_request(self, request: 'R') -> 'R | None'
@@ -396,6 +396,8 @@
       field timeout: bool = False
   class DropMidBody(object)(after_bytes: 'int') -> 'None'
       field after_bytes: int
+  class DropMidResponse(object)(respond: 'Respond' = <factory>) -> 'None'
+      field respond: Respond = <factory>
   class FakeNetwork(Generic)()
       property clients
       def resolve(self, host: 'str', *addresses: 'str') -> 'Self'
@@ -434,7 +436,7 @@
   class Slow(object)(seconds: 'float', then: 'Respond' = <factory>) -> 'None'
       field seconds: float
       field then: Respond = <factory>
-  type Step = ConnectFail | PoolFull | Respond | DropMidBody | Slow | RefusedStream
+  type Step = ConnectFail | PoolFull | Respond | DropMidBody | DropMidResponse | Slow | RefusedStream
   class TestClock(object)(start: 'float' = 0.0, *, epoch: 'float' = 1800000000.0, random: 'RandomSource' = <bound method SystemRandom.random of <random.SystemRandom object at 0x…>>) -> 'None'
       def __call__(self) -> 'float'
       def advance(self, seconds: 'float') -> 'None'

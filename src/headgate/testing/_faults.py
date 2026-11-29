@@ -7,7 +7,8 @@
 send with the next step of its schedule::
 
     FaultyTransport(schedule=[ConnectFail(), Respond(503, retry_after=1), DropMidBody(after_bytes=100),
-                              Slow(seconds=2), RefusedStream(), Respond(200, json={"ok": True})])
+                              Slow(seconds=2), RefusedStream(), DropMidResponse(Respond(content=b"id,price")),
+                              Respond(200, json={"ok": True})])
 
 It reports each send's progress the way httpx2's own transport does through its trace: a connection obtained marks
 the call's current attempt connected, and the request head is counted as written when it starts to go out. The body
@@ -48,6 +49,7 @@ from headgate.retry._tracking import head_size
 __all__ = [
     "ConnectFail",
     "DropMidBody",
+    "DropMidResponse",
     "FaultCall",
     "FaultyTransport",
     "PoolFull",
@@ -224,6 +226,24 @@ class DropMidBody:
 @final
 @sealed("FaultyTransport acts a step out by its class and fields: set its fields, or schedule another step")
 @dataclass(frozen=True, slots=True)
+class DropMidResponse:
+    """Write the whole request, answer with ``respond``'s status, headers and body, then lose the connection.
+
+    The body is what arrived before the drop: a read past it raises ``httpx2.ReadError``, as httpx2 raises a
+    connection lost while a response arrives, so a stream is handed that body, then fails. ``DropMidResponse()`` drops
+    the connection once the head of an empty 200 has arrived.
+    """
+
+    respond: Respond = field(default_factory=Respond)
+
+    def __post_init__(self) -> None:
+        """Refuse an answer to cut short that is not a :class:`Respond`."""
+        check_kind("respond", self.respond, Respond, "a Respond")
+
+
+@final
+@sealed("FaultyTransport acts a step out by its class and fields: set its fields, or schedule another step")
+@dataclass(frozen=True, slots=True)
 class Slow:
     """Write the whole request, wait ``seconds`` for the server, then take step ``then``.
 
@@ -257,11 +277,11 @@ class RefusedStream:
     """
 
 
-type Step = ConnectFail | PoolFull | Respond | DropMidBody | Slow | RefusedStream
+type Step = ConnectFail | PoolFull | Respond | DropMidBody | DropMidResponse | Slow | RefusedStream
 """One scheduled answer to a send."""
 
 #: The classes a :data:`Step` is one of, and what a schedule takes, for the refusal of anything else.
-_STEPS: Final = (ConnectFail, PoolFull, Respond, DropMidBody, Slow, RefusedStream)
+_STEPS: Final = (ConnectFail, PoolFull, Respond, DropMidBody, DropMidResponse, Slow, RefusedStream)
 _SCHEDULE_WANTED: Final = "a list of steps, such as [ConnectFail(), Respond(200)]"
 
 
@@ -273,9 +293,10 @@ class FaultCall:
 
     ``url`` is the URL sent, an ``httpx2.URL`` as a ``FakeTransport`` call's is. ``bytes_sent`` counts the head and the
     body bytes written; ``response_closed`` is ``None`` when the send returned no response, else whether that response
-    had been closed. A send goes on after it is read (its response is closed later), so read
-    :attr:`FaultyTransport.calls` again to see it as it stands then. Each read holds a copy of the headers sent, so
-    editing one changes neither the log nor another read.
+    had been closed; ``error`` is what the send raised, or a :class:`DropMidResponse` body's read once it reached the
+    drop. A send goes on after it is read (its response is closed later), so read :attr:`FaultyTransport.calls` again
+    to see it as it stands then. Each read holds a copy of the headers sent, so editing one changes neither the log nor
+    another read.
     """
 
     step: Step
@@ -319,18 +340,24 @@ class _Send:
 
 
 class _TrackedBody(httpx2.AsyncByteStream):
-    """A response body that records in its send when it is closed."""
+    """A response body that records in its send when it is closed, and the read error of a connection lost after it."""
 
-    def __init__(self, content: bytes, call: _Send) -> None:
-        """Serve *content*, recording the close in *call*."""
+    def __init__(self, content: bytes, call: _Send, *, lost: httpx2.Request | None = None) -> None:
+        """Serve *content*, recording the close in *call*; then lose the connection, when *lost* names its request."""
         self._content = content
         self._call = call
+        self._lost = lost
         call.response_closed = False
 
     @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if self._content:
             yield self._content
+        if self._lost is not None:
+            msg = "scheduled connection drop while reading"
+            error = httpx2.ReadError(msg, request=self._lost)
+            self._call.error = error
+            raise error
 
     @override
     async def aclose(self) -> None:
@@ -442,6 +469,9 @@ class FaultyTransport(httpx2.AsyncBaseTransport):
                     await asyncio.get_running_loop().create_future()
                 await self._sleep(seconds)
                 return _respond(then, request, call)
+            case DropMidResponse(respond=respond):
+                await _write(request, call)
+                return _respond(respond, request, call, dropped=True)
             case _:
                 await _write(request, call)
                 return _respond(step, request, call)
@@ -503,9 +533,10 @@ def _json_body(value: object) -> bytes:
     return encoded_json(value, subject="json=", takes=_JSON_TAKES, instead=_JSON_INSTEAD, compact=False)
 
 
-def _respond(step: Respond, request: httpx2.Request, call: _Send) -> httpx2.Response:
-    """Return the response *step* describes, with a body that records its close in *call*."""
+def _respond(step: Respond, request: httpx2.Request, call: _Send, *, dropped: bool = False) -> httpx2.Response:
+    """Return the response *step* describes, whose body records its close in *call*, and is cut off when *dropped*."""
     headers, content = response_parts(step)
-    response = httpx2.Response(step.status_code, headers=headers, stream=_TrackedBody(content, call), request=request)
+    body = _TrackedBody(content, call, lost=request if dropped else None)
+    response = httpx2.Response(step.status_code, headers=headers, stream=body, request=request)
     call.response = response
     return response

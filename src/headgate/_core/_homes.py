@@ -81,6 +81,7 @@ HOMES: Final = MappingProxyType(
         "DEFAULT_MAX_EVENT_SIZE": ("headgate.streaming",),
         "DeprecationNoticed": ("headgate.events",),
         "DropMidBody": ("headgate.testing",),
+        "DropMidResponse": ("headgate.testing",),
         "EncodedBody": ("headgate",),
         "ErrorDetails": ("headgate.errors",),
         "Event": ("headgate.events",),

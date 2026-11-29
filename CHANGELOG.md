@@ -12,6 +12,15 @@ change the public API; such changes are listed under **Changed** and **Removed**
   an event and httpx2's `HTTP Request:` log line showed `verify?otp=123456` as it was sent. It is now redacted as
   `otp=***`, as `token` is, whatever its case or separator.
 
+### Added
+
+- `headgate.testing.DropMidResponse(respond=Respond())`, the fault step for a response body that dies on its way:
+  `FaultyTransport` writes the request, answers with the `Respond`'s status, headers and body, then loses the
+  connection, so a read past that body raises `httpx2.ReadError` (`TransportError` from a stream), which the send's
+  `FaultCall` records as its `error`. A test of a stream that resumes after a drop wrote an `httpx2.AsyncByteStream`
+  of its own that raised the read error; schedule `DropMidResponse(Respond(content=b"what arrived"))`, then the answer
+  to the request that resumes it.
+
 ### Changed
 
 - `Timing(sleep=)` and `SecurityOptions(resolver=)` took an async function behind `functools.cache` or

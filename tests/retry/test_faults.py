@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast, override
 import httpx2
 import pytest
 
+from headgate import Client, HttpOptions, TransportError
 from headgate._core import CallContext, CallInfo
 from headgate._core._retry_after import parse_retry_after
 from headgate.retry._classify import refused_stream
@@ -21,6 +22,7 @@ from headgate.retry._tracking import SendTrackingTransport, head_size
 from headgate.testing import (
     ConnectFail,
     DropMidBody,
+    DropMidResponse,
     FaultCall,
     FaultyTransport,
     PoolFull,
@@ -173,6 +175,59 @@ async def test_a_drop_after_the_whole_request_is_a_disconnect_without_an_answer(
     with pytest.raises(httpx2.RemoteProtocolError):
         await network.handle_async_request(request)
     assert network.calls[0].bytes_sent == head_size(request) + len(_BODY)
+
+
+async def test_a_drop_mid_response_serves_its_body_then_fails_the_read() -> None:
+    """Write the request, answer with the step's head and body, then lose the connection: ``ReadError``, logged."""
+    step = DropMidResponse(Respond(201, headers={"X-Id": "7"}, content=b"id: 1\n\n"))
+    network = FaultyTransport(schedule=[step])
+    request, _ = _request()
+
+    response = await network.handle_async_request(request)
+    chunks = response.aiter_bytes()
+    arrived = await anext(chunks)
+    with pytest.raises(httpx2.ReadError) as raised:
+        await anext(chunks)
+    await response.aclose()
+
+    assert (response.status_code, response.headers["X-Id"], arrived) == (201, "7", b"id: 1\n\n")
+    assert (str(raised.value), raised.value.request) == ("scheduled connection drop while reading", request)
+    call = network.calls[0]
+    assert (call.step, call.bytes_sent, call.response, call.response_closed) == (
+        step,
+        head_size(request) + len(_BODY),
+        response,
+        True,
+    )
+    assert call.error is raised.value
+
+
+async def test_a_drop_mid_response_cuts_a_stream_after_what_arrived() -> None:
+    """Hand a stream the body that arrived, then fail its read as a dropped connection does: ``TransportError``.
+
+    Before the step, a resumable stream's test wrote a body stream of its own that raised the read error.
+    """
+    faults = FaultyTransport(schedule=[DropMidResponse(Respond(content=b"a,b\n")), Respond(content=b"c,d\n")])
+    client = Client(base_url="https://api.test", http=HttpOptions(transport=faults))
+
+    async with client:
+        async with client.stream("export.csv") as stream:
+            chunks = stream.aiter_bytes()
+            arrived = await anext(chunks)
+            with pytest.raises(TransportError, match="scheduled connection drop while reading"):
+                await anext(chunks)
+        async with client.stream("export.csv") as resumed:
+            rest = b"".join([chunk async for chunk in resumed.aiter_bytes()])
+
+    assert (arrived, rest) == (b"a,b\n", b"c,d\n")
+    assert [call.response_closed for call in faults.calls] == [True, True]
+
+
+def test_a_drop_mid_response_takes_a_respond_step() -> None:
+    """Refuse an answer to cut short that is not a ``Respond``, where it is built; by default it cuts an empty 200."""
+    with pytest.raises(TypeError, match=r"^respond= takes a Respond \(got int\)$"):
+        DropMidResponse(cast("Any", 200))
+    assert DropMidResponse() == DropMidResponse(Respond())
 
 
 async def test_a_refused_stream_is_raised_as_httpx2_raises_it() -> None:

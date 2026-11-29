@@ -292,6 +292,7 @@ headers, whether it connected, `bytes_sent`, the response, whether that response
 | `PoolFull()` | raises `PoolTimeout`; nothing sent |
 | `Respond(status_code=200, *, headers=..., json=..., content=..., retry_after=None)` | answers with `json`, encoded at each send and sent as `application/json` unless `headers` sets a `Content-Type` (`json=None` is JSON's `null`), or with `content` as given (both raises `ValueError`); `retry_after` adds `Retry-After` in plain digits (whole seconds as delta-seconds, a fraction as a decimal headgate also reads), and a negative or non-finite one, or one beside a `Retry-After` in `headers`, raises `ValueError`. Every field but `status_code` is given by keyword, and `headers` is held as a read-only copy, an `httpx2.Headers` with each line it repeats |
 | `DropMidBody(after_bytes)` | writes that many request bytes, then loses the connection; `0` writes nothing, and any more counts the whole head as written, as httpx2's trace does |
+| `DropMidResponse(respond=Respond())` | writes the request, answers with `respond`'s status, headers and body, then loses the connection: a read past that body raises `ReadError`, which the call's `FaultCall` records as its error |
 | `Slow(seconds, then=Respond())` | waits (honoring the read timeout), then takes `then`; `math.inf` never answers: past a read timeout it times out, and without one it waits until the call is cancelled, on a test clock and under `instant_waits()` too |
 | `RefusedStream()` | resets the HTTP/2 stream with `REFUSED_STREAM`, exactly as httpx2 raises it |
 
@@ -307,6 +308,29 @@ after the `DropMidBody` (bytes were written): the call raises `TransportError` a
 `faults.calls`, like `fake.calls`, is a tuple read afresh each time, of one `FaultCall` per send: its step, what it
 sent and what it got. A `FaultCall` is frozen, the send as it stood when `calls` was read, so read `calls` again to see
 a response closed since. A send past the end of the schedule raises `AssertionError`.
+
+`DropMidResponse` is a body that dies on its way: a stream is handed what arrived, then raises `TransportError`, and
+the next step of the schedule answers the request that resumes it:
+
+<!-- docs-test: run -->
+```python
+import pytest
+
+from headgate import Client, TransportError
+from headgate.testing import DropMidResponse, FaultyTransport, Respond, fake_network
+
+
+async def test_an_export_cut_off_keeps_what_arrived() -> None:
+    faults = FaultyTransport(schedule=[DropMidResponse(Respond(content=b"id,price\n1,"))])
+    with fake_network(faults):
+        client = Client(base_url="https://exports.example")
+    arrived = bytearray()
+    async with client, client.stream("prices.csv") as stream:
+        with pytest.raises(TransportError):
+            async for chunk in stream.aiter_bytes():
+                arrived += chunk
+    assert arrived == b"id,price\n1,"
+```
 
 ## Recorded cassettes
 
