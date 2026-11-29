@@ -61,6 +61,13 @@ change the public API; such changes are listed under **Changed** and **Removed**
   before anything is sent. Build the new request with `extensions=request.extensions`, or change the request in place
   (`request.url = request.url.copy_with(host=...)`), adding to `request.extensions` rather than replacing it. A request
   of the middleware's own beside the call's (a token refresh, a JWKS fetch) goes through a client of its own.
+- A `call_next` that a task a middleware left running began after the middleware had returned (a shadow copy of the
+  request sent in the background) went out beside the call, where no retry policy decided on it: a POST without an
+  idempotency key reached the server twice, and no breaker saw the copy. It now raises `RuntimeError` naming the
+  middleware, before anything is sent. The body the middleware returned may still call `call_next` as it is read (to
+  resume a download whose connection dropped, with a `Range` request), and a task's `call_next` begun before the
+  middleware returned is sent as before. Await every `call_next` before the middleware returns; a shadow copy, or any
+  request of the middleware's own, goes through a client of its own.
 - The `ClientTimeoutError` a call's deadline raised was judged by the retry policy's verdict on the last attempt it
   had judged, and was not `retryable` when it had judged none: a GET the deadline cut off on its first attempt, or in
   its body read, was not retryable, though one cut off after a 503 was; a POST whose one attempt the deadline cut off

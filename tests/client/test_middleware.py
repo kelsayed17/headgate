@@ -1007,7 +1007,7 @@ async def test_a_task_a_middleware_returns_is_refused_and_cancelled() -> None:
 
 
 class _SendsAgainLater:
-    """A middleware that sends the request again in a task, which goes out once the call's response is closed.
+    """A middleware that sends the request again in a task, begun before it returns, that goes out once it has returned.
 
     It returns the response it was sent first, which holds the one slot the second send waits for until the call has
     read it, or a 204 of its own, built closed, once the first is closed.
@@ -1022,9 +1022,10 @@ class _SendsAgainLater:
         self.later: list[asyncio.Future[httpx2.Response]] = []
 
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
-        """Send, start sending again in a task, and return."""
+        """Send, start sending again in a task, let it begin, and return."""
         response = await call_next(request)
         self.later.append(asyncio.ensure_future(call_next(request)))
+        await asyncio.sleep(0)
         return httpx2.Response(204, request=request) if self._answers_itself else response
 
 
@@ -1102,7 +1103,7 @@ async def test_a_body_the_middleware_returns_streams_a_response_that_came_back_a
 
 
 class _SendsAgainBeside:
-    """A middleware that returns the response it was sent, and sends again in a task that is answered later."""
+    """A middleware that returns the response it was sent, and sends again in a task, begun first, answered later."""
 
     credential_headers: ClassVar = frozenset[str]()
     credential_params: ClassVar = frozenset[str]()
@@ -1112,9 +1113,10 @@ class _SendsAgainBeside:
         self.beside: list[asyncio.Future[httpx2.Response]] = []
 
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
-        """Send, start sending again in a task, and return the first response."""
+        """Send, start sending again in a task, let it begin, and return the first response."""
         response = await call_next(request)
         self.beside.append(asyncio.ensure_future(call_next(request)))
+        await asyncio.sleep(0)
         return response
 
 
@@ -1223,3 +1225,70 @@ async def test_a_body_the_middleware_returns_may_send_again_as_it_is_read() -> N
         body = await client.get("x", expect=as_bytes)
 
     assert (body, budget.in_flight) == (_WHOLE, 0)
+
+
+class _ShadowsLater:
+    """A middleware that sends a shadow copy of the request from a task, once told to, after it has returned."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Start with no task, not yet told to send the copy."""
+        self.go = asyncio.Event()
+        self.shadows: list[asyncio.Future[httpx2.Response]] = []
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Start a task that sends the request again once told to, then send it."""
+
+        async def shadow() -> httpx2.Response:
+            await self.go.wait()
+            return await call_next(request)
+
+        self.shadows.append(asyncio.ensure_future(shadow()))
+        return await call_next(request)
+
+
+async def _shadow(middleware: _ShadowsLater) -> BaseException | None:
+    """Let *middleware* send its shadow copy, and return what that send raised."""
+    middleware.go.set()
+    (shadow,) = middleware.shadows
+    async with asyncio.timeout(5.0):
+        await asyncio.wait([shadow])
+    return shadow.exception()
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["after-the-call", "while-its-response-streams"])
+async def test_a_call_next_a_task_begins_after_the_middleware_returned_is_refused_before_it_is_sent(
+    *, streaming: bool
+) -> None:
+    """Refuse with ``RuntimeError`` naming it a ``call_next`` a task begins once the middleware returned, unsent.
+
+    No retry policy decided on that send, so a POST without an idempotency key would reach the server twice. The body
+    the middleware returned may still call it as it is read, but a task it left running may not, even while the call's
+    response is open and streams.
+    """
+    middleware = _ShadowsLater()
+    budget = RateBudget(_INSTANT, max_in_flight=2)
+    fake = FakeTransport().reply("POST", "/orders", httpx2.Response(201, content=b"created"))
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=budget, retry=None),
+        http=HttpOptions(transport=fake),
+        middleware=(middleware,),
+    )
+    raised: BaseException | None = None
+    async with client:
+        async with client.stream("orders", method="POST", body=Json({"sku": 1})):
+            if streaming:
+                raised = await _shadow(middleware)
+        if not streaming:
+            raised = await _shadow(middleware)
+
+    assert isinstance(raised, RuntimeError)
+    assert str(raised) == (
+        "middleware _ShadowsLater called call_next after it returned, from outside the body it returned: await "
+        "every call_next before returning, or make it as that body is read; send a request of its own through a "
+        "client of its own"
+    )
+    assert (len(fake.calls), budget.in_flight) == (1, 0)

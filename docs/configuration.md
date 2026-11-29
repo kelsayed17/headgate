@@ -207,9 +207,13 @@ making (one that counts, logs or decompresses the body it was sent), the respons
 instead, since it may still read from them. The one it returns is left open and unread. One that comes back after the
 middleware returned, to a `call_next` it left running in a task or one the body it returned makes as it is read (to
 resume a download whose connection dropped, with a `Range` request), is closed with the response the middleware
-returned, which may read it, or as it arrives once that one is closed. A middleware that asks again under a budget
-with a single slot closes the first response itself (`await response.aclose()`) before it does, or the second send
-waits for that slot until the call's deadline.
+returned, which may read it, or as it arrives once that one is closed. Only that body may begin a `call_next` once
+the middleware has returned, as it is read: one a task it left running begins then (a shadow copy of the request)
+raises `RuntimeError` naming the middleware, before anything is sent, since no retry policy decided on that send and a
+POST would reach the server twice. Await every `call_next` before returning, and send a request of the middleware's
+own through a client of its own. A middleware that asks again under a budget with a single slot closes the first
+response itself (`await response.aclose()`) before it does, or the second send waits for that slot until the call's
+deadline.
 
 A signature that must be fresh on every attempt (a timestamp, a nonce) belongs in a
 [`SigningAuth`](auth.md#signingauth) passed as the client's `auth=`, not in a middleware: it signs each attempt inside

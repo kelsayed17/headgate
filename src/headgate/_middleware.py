@@ -28,7 +28,8 @@ goes); the default and curl transports vet the host they connect to themselves.
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from typing import TYPE_CHECKING, Protocol, override
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Final, Protocol, override
 
 import httpx2
 
@@ -57,8 +58,10 @@ class Middleware(CredentialCarrier, Protocol):
     which is never a credential: it may set such a header without declaring it.
 
     A request it builds in place of the one it was given carries ``extensions=request.extensions``, where the call's
-    state rides, and the one it changes keeps them: ``call_next`` refuses a request without them. A request of its own
-    beside the call's (a token refresh) goes through a client of its own.
+    state rides, and the one it changes keeps them: ``call_next`` refuses a request without them. Once the middleware
+    has returned, ``call_next`` works only from the body it returned, as that body is read (to resume a download); from
+    a task it left running it raises ``RuntimeError``. A request of its own beside the call's (a token refresh, a
+    shadow copy) goes through a client of its own.
     """
 
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
@@ -85,7 +88,9 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
     What it passes on must carry the call's state in ``request.extensions`` (its :class:`~headgate._core.CallContext`
     and the headers the call set), which the cache, the credential guard, the breaker and the call's options read: a
     request without the call's own context, a new one or its own with its extensions replaced or cleared, is refused
-    with ``TypeError`` before anything is sent.
+    with ``TypeError`` before anything is sent. A ``call_next`` begun after the middleware returned is refused too, with
+    ``RuntimeError``, unless the body it returned makes it as it is read (:data:`_READING`): one a task it left running
+    begins is a send no retry policy decided on, a POST without an idempotency key sent twice.
     """
 
     async def step(request: httpx2.Request) -> httpx2.Response:
@@ -94,6 +99,13 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
         tie: _Tie | None = None
 
         async def tracked(sent: httpx2.Request) -> httpx2.Response:
+            if tie is not None and _READING.get() is not tie:
+                msg = (
+                    f"middleware {callable_name(middleware)} called call_next after it returned, from outside the body "
+                    "it returned: await every call_next before returning, or make it as that body is read; send a "
+                    "request of its own through a client of its own"
+                )
+                raise RuntimeError(msg)
             if CallContext.find(sent) is not context:
                 fix = (
                     "a new request without request.extensions: build it with extensions=request.extensions, or change "
@@ -210,6 +222,12 @@ class _Tie:
         await _close_all(self._responses)
 
 
+#: The tie of the body that is making its next chunk in this context, set by :class:`_ClosesTied` around each step of
+#: its iteration: a ``call_next`` begun after its middleware returned is that body's own while it names the step's tie.
+#: A task the middleware started before it returned copied its context without it.
+_READING: Final = ContextVar[_Tie | None]("headgate_middleware_reading", default=None)
+
+
 class _ClosesTied(httpx2.AsyncByteStream):
     """The body of the response a middleware returned, which closes the responses tied to it once it is closed."""
 
@@ -220,7 +238,16 @@ class _ClosesTied(httpx2.AsyncByteStream):
 
     @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        async for chunk in self._stream:
+        chunks = aiter(self._stream)
+        while True:
+            # Set for one step at a time, while the body makes its chunk: held across a yield, it would be the reader's.
+            reading = _READING.set(self._tie)
+            try:
+                chunk = await anext(chunks, None)
+            finally:
+                _READING.reset(reading)
+            if chunk is None:
+                return
             yield chunk
 
     @override
