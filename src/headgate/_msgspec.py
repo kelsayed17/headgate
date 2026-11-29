@@ -125,7 +125,7 @@ def _refuse_unknown_classes(type_: object, verb: Literal["decode", "encode"]) ->
     walk keeps the nodes it has seen, so a recursive struct ends.
 
     :raises TypeError: naming the class: a pydantic model is pointed to the pydantic flavor; and for a type's name, a
-        ``str``, as the pydantic flavor refuses one.
+        ``str``, given as the type or held in it, as the pydantic flavor refuses one.
     """
     refuse_type_name("msgspec", verb, type_)
     pending: list[object] = [msgspec.inspect.type_info(type_)]
@@ -174,10 +174,12 @@ def decode[T](content: bytes | str, type_: TypeForm[T], *, strict: bool = True) 
     nested inside another, a fixture read from disk, or a server-sent event's data, a ``str`` read as its UTF-8 bytes.
     ``strict=True`` rejects msgspec's built-in coercions, so a JSON string where an ``int`` is declared is wire drift.
 
-    :raises TypeError: for *content* that is neither ``bytes`` nor a ``str``, and a *strict* that is not a ``bool``.
+    :raises TypeError: for *content* that is neither ``bytes`` nor a ``str``, a *strict* that is not a ``bool``, and a
+        type's name, a ``str``, where *type_* goes, or one held in it, saying to write ``decode(..., Type)``.
     :raises DecodeError: if *content* is not JSON or does not match *type_*.
     """
     check_kind("strict", strict, bool, "a bool")
+    refuse_type_name("msgspec", "decode", type_, call="decode(..., {})")
     return decode_with(CODEC if strict else _LAX, content, type_)
 
 

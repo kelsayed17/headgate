@@ -31,7 +31,9 @@ itself, for the functions below.
 Each also refuses, with `TypeError` where the reader or writer is built, a type it cannot decode or encode:
 `headgate.msgspec.reader` of a pydantic model points to `headgate.pydantic.reader` (and a writer to its `writer`),
 either flavor names a plain class it has no way to build, and both refuse a type's name, a string such as
-`reader("Order")`, saying to write the type itself. A writer given a value of a class its library cannot encode raises
+`reader("Order")`, wherever the type expression holds one (`reader(list["Order"])`), saying to write the type itself;
+a `Literal`'s strings and an `Annotated`'s string metadata are values, and are taken. A writer given a value of a
+class its library cannot encode raises
 `TypeError` naming the writer and the class, in either flavor, with the library's error chained, as `to_builtins` names
 a class it cannot convert; a failure that names no class, such as a serializer of your own that raises, is raised as
 the library raised it.

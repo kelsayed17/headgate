@@ -31,7 +31,7 @@ from headgate.msgspec import MsgspecCodec
 from headgate.testing import FakeTransport, check_codec
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Coroutine
+    from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 
     from typing_extensions import TypeForm
 
@@ -339,17 +339,30 @@ class _DecodesLater(MsgspecCodec):
         return lambda content: cast("T", _decode_later(content))
 
 
+def _reads_the_error(value: object) -> RefusedError | None:
+    """Refuse a value whose ``error`` is set, subscripting what it is given, as a check of an envelope does."""
+    return RefusedError("refused") if cast("Mapping[str, object]", value)["error"] else None
+
+
 @pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize(
     "read",
-    [Reader(_reads_on), body_reader(_decodes_on), reader_for(_DecodesLater(), int)],
-    ids=["reader", "body-reader", "codec"],
+    [
+        Reader(_reads_on),
+        body_reader(_decodes_on),
+        reader_for(_DecodesLater(), int),
+        body_reader(_decodes_on, refuse=_reads_the_error),
+        reader_for(_DecodesLater(), dict[str, object], refuse=_reads_the_error),
+    ],
+    ids=["reader", "body-reader", "codec", "body-reader-with-refuse", "codec-with-refuse"],
 )
 async def test_a_reader_that_returns_a_coroutine_is_refused_at_the_call(read: Reader[object]) -> None:
     """Refuse a reader whose function returns a coroutine, closing it unrun, as the caller's bug, not the body's.
 
     A ``def`` that returns what an ``async def`` it calls returns handed the call a coroutine in place of its value,
-    and Python warned that it was never awaited.
+    and Python warned that it was never awaited. A decode's coroutine is refused before ``refuse=`` sees it: the check
+    read it as the value, and the call failed as the server's unreadable body (``'coroutine' object is not
+    subscriptable``).
     """
     async with _client(httpx2.Response(200, content=b"1")) as client:
         with pytest.raises(TypeError) as raised:
@@ -385,6 +398,115 @@ def test_a_reader_refuses_a_function_the_response_alone_cannot_call(read: object
     with pytest.raises(TypeError) as caught:
         Reader(cast("Callable[[httpx2.Response], object]", read))
     assert str(caught.value) == f"Reader takes a function of the response, called with the response alone (got {got})"
+
+
+def _with_a_table_of(content: bytes, table: str) -> bytes:
+    """Return *content*: a function of the bytes and of a table it requires, which a reader cannot pass."""
+    del table
+    return content
+
+
+class _Parsed:
+    """A value built from a body's bytes and a flag it requires, which a reader cannot pass."""
+
+    def __init__(self, content: bytes, *, strict: bool) -> None:
+        """Hold *content*, read strictly or not."""
+        self.content = content
+        self.strict = strict
+
+
+#: What a refusal says of a body reader's decode, and of a reader's refuse=, that one value alone cannot be passed to.
+_BYTES_ALONE: Final = "body_reader(decode) takes a function of the body's bytes, called with the bytes alone"
+_VALUE_ALONE: Final = (
+    "refuse= takes a function of the decoded value, returning a RefusedError or None to accept it, called with the "
+    "decoded value alone (got <lambda>: too many positional arguments)"
+)
+
+
+@pytest.mark.parametrize(
+    ("build", "says"),
+    [
+        (lambda: body_reader(cast("Any", lambda: 1)), f"{_BYTES_ALONE} (got <lambda>: too many positional arguments)"),
+        (
+            lambda: body_reader(cast("Any", _with_a_table_of)),
+            f"{_BYTES_ALONE} (got _with_a_table_of: missing a required argument: 'table')",
+        ),
+        (
+            lambda: body_reader(cast("Any", _Parsed)),
+            f"{_BYTES_ALONE} (got _Parsed: missing a required keyword-only argument: 'strict')",
+        ),
+        (lambda: body_reader(bytes.strip, refuse=cast("Any", lambda: None)), _VALUE_ALONE),
+        (lambda: reader_for(headgate.msgspec.CODEC, dict[str, int], refuse=cast("Any", lambda: None)), _VALUE_ALONE),
+        (lambda: headgate.msgspec.reader(dict[str, int], refuse=cast("Any", lambda: None)), _VALUE_ALONE),
+        (lambda: headgate.pydantic.reader(dict[str, int], refuse=cast("Any", lambda: None)), _VALUE_ALONE),
+    ],
+    ids=["decode-no-argument", "decode-two-arguments", "decode-class", "refuse", "reader-for", "msgspec", "pydantic"],
+)
+def test_a_body_readers_functions_are_refused_when_their_one_value_cannot_be_passed(
+    build: Callable[[], object], says: str
+) -> None:
+    """Refuse a decode the body's bytes alone, or a ``refuse=`` the decoded value alone, cannot be passed to.
+
+    Each was taken, and every call failed as the server's unreadable body (``takes 0 positional arguments but 1 was
+    given``), as ``Reader``'s own function did.
+    """
+    with pytest.raises(TypeError) as caught:
+        build()
+    assert str(caught.value) == says
+
+
+def _with_settings[V, R](function: Callable[[V, dict[str, bool]], R]) -> Callable[[V], R]:
+    """Decorate *function*, a function of one value and of settings, supplying the settings, as a decorator may."""
+
+    @functools.wraps(function)
+    def supplied(value: V, /) -> R:
+        return function(value, {"strict": True})
+
+    return supplied
+
+
+@_with_settings
+def _read_with(response: httpx2.Response, settings: dict[str, bool]) -> int:
+    """Return *response*'s status, given the settings its decorator supplies."""
+    del settings
+    return response.status_code
+
+
+@_with_settings
+def _decode_with(content: bytes, settings: dict[str, bool]) -> bytes:
+    """Return *content*, given the settings its decorator supplies."""
+    del settings
+    return content
+
+
+@_with_settings
+def _refuse_with(value: object, settings: dict[str, bool]) -> RefusedError | None:
+    """Accept *value*, given the settings its decorator supplies."""
+    del value, settings
+
+
+def test_a_decorated_function_is_judged_as_the_wrapper_it_is_called_through() -> None:
+    """Take a ``functools.wraps`` wrapper that supplies what the function it wraps takes besides, as 0.15.0 read it.
+
+    ``inspect.signature`` follows ``__wrapped__`` to the wrapped function, which takes a second argument, and that
+    refused it; the reader calls the wrapper, which takes the one value alone.
+    """
+    response = httpx2.Response(200, content=b"x")
+
+    assert Reader(_read_with)(response) == httpx2.codes.OK
+    assert body_reader(_decode_with, refuse=_refuse_with)(response) == b"x"
+
+
+@pytest.mark.parametrize(
+    "decode",
+    [lambda content, strict=True: (content, strict), functools.partial(_with_a_table_of, table="t"), max],
+    ids=["optional-argument", "partial", "no-signature"],
+)
+def test_a_body_reader_takes_a_function_the_bytes_alone_can_be_passed_to(decode: Callable[[bytes], object]) -> None:
+    """Accept a decode the body's bytes alone can be passed to, and one whose signature Python cannot read."""
+    response = httpx2.Response(200, content=b"ab")
+
+    assert body_reader(decode)(response) == decode(b"ab")
 
 
 @pytest.mark.parametrize(

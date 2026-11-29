@@ -42,30 +42,38 @@ change the public API; such changes are listed under **Changed** and **Removed**
   a plain decorator, whose `functools.wraps` wrapper names it, is taken.
 - A reader whose function is a plain `def` that returns a coroutine, what an `async def` it calls returns
   (`Reader(lambda r: decode(r.content))` with an async `decode`, or a `body_reader` or a codec decoder that does the
-  same), handed the call the coroutine in place of its value, and Python warned that it was never awaited. The call
-  now raises `TypeError` saying the reader is async, as it is, never as `ResponseParseError`, and closes the coroutine
-  unrun. Read the body with `def` functions only.
+  same), handed the call the coroutine in place of its value, and Python warned that it was never awaited; under a
+  `refuse=`, the check read the coroutine as the value, and the call failed as the server's unreadable body
+  (`'coroutine' object is not subscriptable`). The call now raises `TypeError` saying the reader is async, as it is,
+  never as `ResponseParseError`, and closes the coroutine unrun, before any `refuse=` sees it. Read the body with
+  `def` functions only.
 - `Reader` and `body_reader` refuse an async generator function, an `async def` that yields, and an object whose
   `__call__` is one, with `TypeError` where they are given, as they refuse an `async def` that does not: the call
   returned an async generator in place of its value. Write the reader with `def`, returning what it would yield as a
   list.
-- `Reader(fn)` raises `TypeError` where it is built for a function its signature says cannot be called with the
-  response alone, naming the function and why: `Reader(lambda: 1)`, or a function that requires a second argument,
+- `Reader(fn)`, `body_reader(decode)` and a reader's `refuse=` (to `body_reader`, `reader_for` or a flavor's
+  `reader`) raise `TypeError` where they are built for a function its signature says cannot be called with the one
+  value it is handed, the response, the body's bytes or the decoded value, naming the function and why:
+  `Reader(lambda: 1)`, `body_reader(lambda: 1)`, `refuse=lambda: None`, or a function that requires a second argument,
   failed every call as `ResponseParseError: unreadable 200 body ... takes 0 positional arguments but 1 was given`,
-  blaming the server's body. Write a function of the response alone, `Reader(lambda response: ...)`, and pass any other
-  argument with `functools.partial`. A function Python reads no signature of, as some builtins, is taken.
-  `body_reader()` refuses a `Reader`, such as `body_reader(as_json)`, with `TypeError` saying to pass it as `expect=`
-  itself: it read the body's bytes as a response, and every call raised `AttributeError: 'bytes' object has no
-  attribute 'content'`.
+  blaming the server's body. Write a function of that one value, `Reader(lambda response: ...)`, and pass any other
+  argument with `functools.partial`. A function is judged as it is called: a decorator's wrapper by its own signature,
+  not that of the function it wraps, so a `functools.wraps` wrapper that supplies the second argument is taken. A
+  function Python reads no signature of, as some builtins, is taken. `body_reader()` refuses a `Reader`, such as
+  `body_reader(as_json)`, with `TypeError` saying to pass it as `expect=` itself: it read the body's bytes as a
+  response, and every call raised `AttributeError: 'bytes' object has no attribute 'content'`.
 - `EncodedBody(content_type="")`, or a blank one, raises `ValueError` where it is built, as `Expect(accept="")` does:
   the call sent `Content-Type` with no value. Leave `content_type` out for `application/json`, or name the media type.
   `writer_for` refuses a codec whose `media_type` is empty or blank the same way, naming `Codec.media_type`.
-- A type's name, a string such as `reader("Order")`, is refused with `TypeError` by both flavors' `reader`, `writer`
-  and `decode`, and any reader or writer built on their codecs, saying to write the type itself:
-  `headgate.pydantic cannot decode 'Order', a string: write the type itself, reader(Order), not its name`. pydantic
-  resolved the name in headgate's own module, so a model's name was taken and every call failed with
-  `PydanticUserError`, outside the `ClientError` tree, while a builtin's name such as `"int"` read; msgspec refused
-  every name in its own words, `Type ''Order'' is not supported`. Write `reader(Order)`, `reader(int)`.
+- A type's name, a string such as `reader("Order")`, or one a type expression holds, `reader(list["Order"])` or
+  `reader(Optional["Order"])`, is refused with `TypeError` by both flavors' `reader`, `writer` and `decode`, and any
+  reader or writer built on their codecs, saying to write the type itself:
+  `headgate.pydantic cannot decode 'Order', a string: write the type itself, reader(Order), not its name`, and
+  `decode(..., Order)` for a `decode`. pydantic resolved the name in headgate's own module, so a model's name was taken
+  and every call failed with `PydanticUserError`, outside the `ClientError` tree, while a builtin's name such as
+  `"int"` read; msgspec refused every name in its own words, `Type ''Order'' is not supported`. Write
+  `reader(Order)`, `reader(list[Order])`, `reader(int)`. A `Literal`'s strings and an `Annotated`'s string metadata are
+  values, not names, and are taken as before.
 - A `FakeTransport` reply given as a `Respond` or a bare status arrived already read, unlike the network's: a
   `stream()` or `events()` block over it gave its rate budget's `max_in_flight` slot back as it was entered, so a call
   the open stream keeps waiting on the network went through in the test, and a body read twice, or after its block,

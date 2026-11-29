@@ -16,7 +16,7 @@ import json
 import re
 import sys
 import traceback
-from typing import TYPE_CHECKING, Any, ClassVar, Final, cast, override
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, Optional, cast, override
 
 import httpx2
 import msgspec
@@ -27,6 +27,7 @@ from pydantic_core import PydanticSerializationError
 from headgate import Client, Codec, EncodedBody, HttpOptions, decode_with, nothing, reader_for, writer_for
 from headgate import msgspec as msgspec_flavor
 from headgate import pydantic as pydantic_flavor
+from headgate._core import type_text
 from headgate._failures import MESSAGE_TEXT_LIMIT, is_reader_misuse
 from headgate.errors import DecodeError, ResponseParseError
 from headgate.msgspec import MsgspecCodec
@@ -602,13 +603,13 @@ def test_a_writer_refuses_a_codecs_media_type_that_is_no_text() -> None:
 # --- The two flavors fail alike ---
 
 
-#: Each flavor's builder that takes a type, with what it does with one and the builder its refusal names.
+#: Each flavor's builder that takes a type, with what it does with one and how its refusal spells the call to write.
 _TYPE_TAKERS: Final = pytest.mark.parametrize(
-    ("build", "verb", "builder"),
+    ("build", "verb", "call"),
     [
-        (lambda flavor, type_: flavor.reader(type_), "decode", "reader"),
-        (lambda flavor, type_: flavor.writer(type_), "encode", "writer"),
-        (lambda flavor, type_: flavor.decode(b"{}", type_), "decode", "reader"),
+        (lambda flavor, type_: flavor.reader(type_), "decode", "reader({})"),
+        (lambda flavor, type_: flavor.writer(type_), "encode", "writer({})"),
+        (lambda flavor, type_: flavor.decode(b"{}", type_), "decode", "decode(..., {})"),
     ],
     ids=["reader", "writer", "decode"],
 )
@@ -618,18 +619,62 @@ _TYPE_TAKERS: Final = pytest.mark.parametrize(
 @_TYPE_TAKERS
 @pytest.mark.parametrize("name", ["_Row", "int", "list[int]"], ids=["model", "builtin", "expression"])
 def test_both_flavors_refuse_a_types_name_where_the_type_goes(
-    flavor: ModuleType, build: Callable[[ModuleType, object], object], verb: str, builder: str, name: str
+    flavor: ModuleType, build: Callable[[ModuleType, object], object], verb: str, call: str, name: str
 ) -> None:
     """Refuse a string, a forward reference, with ``TypeError`` saying to write the type itself, in either flavor.
 
     msgspec refused one in its own words (``Type ''_Row'' is not supported``); pydantic resolved one in its own module,
-    so a model of yours failed at the first body with ``PydanticUserError``, while ``'int'`` read.
+    so a model of yours failed at the first body with ``PydanticUserError``, while ``'int'`` read. A ``decode`` is told
+    to write ``decode(..., int)``, not a reader.
     """
     with pytest.raises(TypeError) as raised:
         build(flavor, name)
     assert str(raised.value) == (
-        f"{flavor.__name__} cannot {verb} {name!r}, a string: write the type itself, {builder}({name}), not its name"
+        f"{flavor.__name__} cannot {verb} {name!r}, a string: write the type itself, {call.format(name)}, not its name"
     )
+
+
+@pytest.mark.parametrize("flavor", [msgspec_flavor, pydantic_flavor], ids=["msgspec", "pydantic"])
+@_TYPE_TAKERS
+@pytest.mark.parametrize(
+    ("type_", "name"),
+    [
+        (list["_Row"], "_Row"),
+        (dict[str, "_Row"], "_Row"),
+        (Optional["_Row"], "_Row"),
+        (Annotated["_Row", "a row"], "_Row"),
+        (list["int"], "int"),
+    ],
+    ids=["list", "dict-value", "optional", "annotated", "builtin"],
+)
+def test_both_flavors_refuse_a_types_name_anywhere_in_the_expression(
+    flavor: ModuleType,
+    build: Callable[[ModuleType, object], object],
+    verb: str,
+    call: str,
+    type_: object,
+    name: str,
+) -> None:
+    """Refuse a type expression that names a type with a string, a forward reference, wherever it holds one.
+
+    pydantic took ``list["Order"]``, and every call raised ``PydanticUserError``, not a ``ClientError``, while msgspec
+    refused it in its own words.
+    """
+    del call
+    with pytest.raises(TypeError) as raised:
+        build(flavor, type_)
+    assert str(raised.value) == (
+        f"{flavor.__name__} cannot {verb} {type_text(type_)}, which names a type with the string {name!r}: write the "
+        f"type itself, {name}, not its name"
+    )
+
+
+@pytest.mark.parametrize("flavor", [msgspec_flavor, pydantic_flavor], ids=["msgspec", "pydantic"])
+def test_both_flavors_take_a_string_that_is_a_value_not_a_type(flavor: ModuleType) -> None:
+    """Take a ``Literal``'s strings and an ``Annotated``'s string metadata: values, which name no type."""
+    assert flavor.decode(b'"a"', Literal["a", "b"]) == "a"
+    assert flavor.decode(b"1", Annotated[int, "a count"]) == 1
+    assert flavor.writer(Literal["a", "b"])("a").content == b'"a"'
 
 
 class _Failing(BaseModel):

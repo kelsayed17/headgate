@@ -88,7 +88,8 @@ def _adapter[T](type_: TypeForm[T], verb: Literal["decode", "encode"]) -> TypeAd
 
     :raises TypeError: for a type that holds a class pydantic has no schema for (a plain class, a msgspec struct),
         naming the class, as the msgspec flavor refuses a class it does not know; and for a type's name, a ``str``,
-        which pydantic would resolve in this module rather than the caller's, as the msgspec flavor refuses one.
+        given as the type or held in it, which pydantic would resolve in this module rather than the caller's, as the
+        msgspec flavor refuses one.
     """
     refuse_type_name("pydantic", verb, type_)
     try:
@@ -237,10 +238,12 @@ def decode[T](content: bytes | str, type_: TypeForm[T], *, strict: bool = True) 
     Invalid JSON and a type mismatch raise the same error. A ``str``, such as a server-sent event's data, is read as its
     UTF-8 bytes.
 
-    :raises TypeError: for *content* that is neither ``bytes`` nor a ``str``, and a *strict* that is not a ``bool``.
+    :raises TypeError: for *content* that is neither ``bytes`` nor a ``str``, a *strict* that is not a ``bool``, and a
+        type's name, a ``str``, where *type_* goes, or one held in it, saying to write ``decode(..., Type)``.
     :raises DecodeError: if *content* is not JSON or does not match *type_*.
     """
     check_kind("strict", strict, bool, "a bool")
+    refuse_type_name("pydantic", "decode", type_, call="decode(..., {})")
     return decode_with(CODEC if strict else _LAX, content, type_)
 
 

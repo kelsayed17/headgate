@@ -14,7 +14,7 @@ the input.
 """
 
 from collections.abc import Callable, Coroutine
-from typing import Final, Literal, Protocol, cast, runtime_checkable
+from typing import Annotated, Final, ForwardRef, Literal, Protocol, cast, get_args, get_origin, runtime_checkable
 
 from typing_extensions import TypeForm
 
@@ -279,7 +279,7 @@ def reader_for[T](
 
     :raises TypeError: for a *codec* that is not a :class:`Codec`, or whose ``decoder``, or ``encoder`` for
         ``allow_empty_body=True``, breaks the protocol, naming the member; an ``allow_empty_body`` that is not a
-        ``bool``; and a ``refuse`` that cannot be called, or is async.
+        ``bool``; and a ``refuse`` that cannot be called, is async, or cannot be called with the decoded value alone.
     """
     check_is_codec(codec)
     check_kind("allow_empty_body", allow_empty_body, bool, "a bool")
@@ -328,21 +328,48 @@ def writer_for[T](codec: Codec, type_: TypeForm[T]) -> Writer[T]:
     return _write
 
 
-def refuse_type_name(flavor: str, verb: Literal["decode", "encode"], type_: object) -> None:
-    """Refuse *type_*, given to the *flavor* codec to *verb*, when it is a ``str``: a type's name, not the type.
+def refuse_type_name(flavor: str, verb: Literal["decode", "encode"], type_: object, *, call: str | None = None) -> None:
+    """Refuse *type_*, given to the *flavor* codec to *verb*, when it is a type's name, a ``str``, or holds one.
 
     msgspec reads no name, and pydantic resolves one in its own module, not the caller's, so a model's name failed at
-    the first body while ``"int"`` read; both flavors refuse every name alike.
+    the first body, outside the ``ClientError`` tree, while ``"int"`` read: both flavors refuse every name alike,
+    wherever the type expression holds it (``list["Order"]``, ``Optional["Order"]``).
 
-    :raises TypeError: naming the flavor and the name, and saying to write the type itself.
+    :raises TypeError: naming the flavor and the name, and saying to write the type itself; for *type_* itself, in
+        the call *call* spells, ``{}`` standing for the type: a reader's for a decode, a writer's for an encode, unless
+        given.
     """
     if isinstance(type_, str):
-        builder = "reader" if verb == "decode" else "writer"
+        spelled = (call or ("reader({})" if verb == "decode" else "writer({})")).format(type_)
+        msg = f"headgate.{flavor} cannot {verb} {type_!r}, a string: write the type itself, {spelled}, not its name"
+        raise TypeError(msg)
+    if (name := _type_name_in(type_)) is not None:
         msg = (
-            f"headgate.{flavor} cannot {verb} {type_!r}, a string: write the type itself, {builder}({type_}), not its "
-            "name"
+            f"headgate.{flavor} cannot {verb} {type_text(type_)}, which names a type with the string {name!r}: write "
+            f"the type itself, {name}, not its name"
         )
         raise TypeError(msg)
+
+
+def _type_name_in(type_: object) -> str | None:
+    """Return the first type's name, a ``str`` or a ``ForwardRef``, the type expression *type_* holds, else ``None``.
+
+    A ``Literal``'s values and an ``Annotated``'s metadata are values, not types, so they are not searched, and nor are
+    a class's annotations, which its library resolves in the class's own module.
+    """
+    pending = [type_]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, str):
+            return node
+        if isinstance(node, ForwardRef):
+            return node.__forward_arg__
+        origin = get_origin(node)
+        if origin is Annotated:
+            pending.append(get_args(node)[0])
+        elif origin is not Literal:
+            pending.extend(get_args(node))
+    return None
 
 
 def drop_none(obj: object) -> object:
