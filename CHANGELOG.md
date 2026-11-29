@@ -41,20 +41,17 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ### Changed
 
-- A middleware that passed `call_next` a request it built afresh without `request.extensions`
-  (`call_next(httpx2.Request(request.method, url, headers=request.headers))`) had it sent as one no call had made,
-  since the layers below read the call's state from those extensions: two views with different `X-Tenant-Key` headers
-  shared one cache entry, so one tenant was served the other's response; a view's and a call's own `headers=` reached
-  an untrusted origin the middleware sent the request to, where a request moved in place has them removed; the breaker
-  never counted its failures; `Route(cache=None)` and the call's timeouts were ignored; and `call_view()` was `None` in
-  the middleware after it. `call_next` now refuses such a request with `TypeError` naming the middleware, before
-  anything is sent. Build the new request with `extensions=request.extensions`, or change the request in place
-  (`request.url = request.url.copy_with(host=...)`).
-- A `call_next` that a middleware began after it had returned, in a task it left running, sent the request again
-  outside the attempt it belonged to, where no retry policy decided on it (a POST without an idempotency key included)
-  and no breaker saw it. It now raises `RuntimeError` naming the middleware, before anything is sent. Await every
-  `call_next` before the middleware returns; a request such a task needs is a call of its own, through the client
-  (`await client.get(url, expect=...)`).
+- A middleware that passed `call_next` a request without the call's extensions, one it built afresh without
+  `request.extensions` (`call_next(httpx2.Request(request.method, url, headers=request.headers))`) or its own with
+  `request.extensions` replaced or cleared, had it sent as one no call had made, since the layers below read the
+  call's state from those extensions: two views with different `X-Tenant-Key` headers shared one cache entry, so one
+  tenant was served the other's response; a view's and a call's own `headers=` reached an untrusted origin the
+  middleware sent the request to, where a request moved in place has them removed; the breaker never counted its
+  failures; `Route(cache=None)` and the call's timeouts were ignored; and `call_view()` was `None` in the middleware
+  after it. `call_next` now refuses such a request with `TypeError` naming the middleware and saying which it was,
+  before anything is sent. Build the new request with `extensions=request.extensions`, or change the request in place
+  (`request.url = request.url.copy_with(host=...)`), adding to `request.extensions` rather than replacing it. A request
+  of the middleware's own beside the call's (a token refresh, a JWKS fetch) goes through a client of its own.
 - The `ClientTimeoutError` a call's deadline raised was judged by the retry policy's verdict on the last attempt it
   had judged, and was not `retryable` when it had judged none: a GET the deadline cut off on its first attempt, or in
   its body read, was not retryable, though one cut off after a 503 was; a POST whose one attempt the deadline cut off
@@ -69,11 +66,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ### Fixed
 
-- A response that came back after the middleware returned, to a `call_next` it had left running in a task, was not
-  closed unless that task closed it, so it held its connection and its `max_in_flight` slot for good: under a budget
-  with one slot, every later call on it failed with `ClientTimeoutError` before its first attempt was sent. Such a
-  response is now closed as it arrives, giving back its connection and its slot, since its attempt is over. A task
-  that read it gets it closed: such a task sends a request of its own through the client.
+- A response that came back after the middleware returned, to a `call_next` it had left running in a task or one the
+  body it returned made as it was read, was closed only if the code that awaited it closed it: one a task dropped held
+  its connection and its `max_in_flight` slot for good, so under a budget with one slot every later call on it failed
+  with `ClientTimeoutError` before its first attempt was sent. Such a response is now closed with the response the
+  middleware returned, which may still read it (a resumed download's `Range` request), or as it arrives once that one
+  is closed, giving back its connection and its slot.
 - A `SigningAuth` or a `CachedTokenAuth` re-sent the call's own request after a 401 to a redirect that had changed its
   method: a POST answered 303 to a GET that answered 401 was sent again, so the server processed it twice (an order
   placed twice) and the call then succeeded, with `retry=None` too, and under `IdempotencyKeys()` with one key on both

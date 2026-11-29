@@ -57,8 +57,8 @@ class Middleware(CredentialCarrier, Protocol):
     which is never a credential: it may set such a header without declaring it.
 
     A request it builds in place of the one it was given carries ``extensions=request.extensions``, where the call's
-    state rides: ``call_next`` refuses one without them. It refuses a send begun after the middleware returned too,
-    when its attempt is over.
+    state rides, and the one it changes keeps them: ``call_next`` refuses a request without them. A request of its own
+    beside the call's (a token refresh) goes through a client of its own.
     """
 
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
@@ -73,8 +73,9 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
     own, returned nothing or raised) is closed, giving back its connection and its ``max_in_flight`` slot: once the
     middleware has returned, or, when it returns a streamed body of its own making, with that one, since such a body
     (one that counts, logs or decompresses another) may read from one it dropped. The one it returns, and one it built
-    around the same body, are left open and unread. One that comes back after the middleware returned (a ``call_next``
-    it left running in a task) is closed as it arrives, since nothing reads it then.
+    around the same body, are left open and unread. One that comes back after the middleware returned, to a
+    ``call_next`` it left running in a task or one the body it returned makes as it is read, is closed with the response
+    it returned, which may read it, or as it arrives once that one is closed (or when it returned none).
 
     What the middleware returns must be a response: anything else (``None`` from a forgotten ``return``, the unawaited
     ``call_next(request)``, a task running it) is a mistake, refused with ``TypeError`` rather than taken for a network
@@ -83,42 +84,40 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
 
     What it passes on must carry the call's state in ``request.extensions`` (its :class:`~headgate._core.CallContext`
     and the headers the call set), which the cache, the credential guard, the breaker and the call's options read: a
-    request without the call's own context is refused with ``TypeError`` before anything is sent. So is a ``call_next``
-    begun after the middleware returned, with ``RuntimeError``: its attempt is over, and nothing would read its answer.
+    request without the call's own context, a new one or its own with its extensions replaced or cleared, is refused
+    with ``TypeError`` before anything is sent.
     """
 
     async def step(request: httpx2.Request) -> httpx2.Response:
         context = CallContext.find(request)
         answered: list[httpx2.Response] = []
-        returned = False
+        tie: _Tie | None = None
 
         async def tracked(sent: httpx2.Request) -> httpx2.Response:
-            if returned:
-                msg = (
-                    f"middleware {callable_name(middleware)} called call_next after it returned, when its attempt was "
-                    "over: await every call_next before returning, and send a request of its own through the client"
-                )
-                raise RuntimeError(msg)
             if CallContext.find(sent) is not context:
-                msg = (
-                    f"middleware {callable_name(middleware)} passed call_next a new request without "
-                    "request.extensions: build it with extensions=request.extensions, or change the request in place"
+                fix = (
+                    "a new request without request.extensions: build it with extensions=request.extensions, or change "
+                    "the request in place"
+                    if sent is not request
+                    else "its request without the call's extensions: add to request.extensions rather than replacing "
+                    "or clearing it"
                 )
+                msg = f"middleware {callable_name(middleware)} passed call_next {fix}"
                 raise TypeError(msg)
             response = await call_next(sent)
-            if returned:
-                # Begun before the middleware returned, answered after: nothing reads it, so its slot comes back now.
-                await _close(response)
-            else:
+            if tie is None:
                 answered.append(response)
+            else:
+                # Back after the middleware returned: the body it returned may read it, so it is closed with that one.
+                await tie.take(response)
             return response
 
         result: object = None
         try:
             result = await middleware(request, tracked)
         finally:
-            returned = True
-            await _close_dropped(answered, result)
+            tie, dropped = _tie(answered, result)
+            await _close_dropped(dropped, result)
         if not isinstance(result, httpx2.Response):
             if isinstance(result, Coroutine):
                 result.close()
@@ -134,29 +133,35 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
     return step
 
 
-async def _close_dropped(answered: list[httpx2.Response], result: object) -> None:
-    """Close each response in *answered* that the middleware did not return as *result*: at once, or with *result*.
+def _tie(answered: list[httpx2.Response], result: object) -> tuple[_Tie, list[httpx2.Response]]:
+    """Tie to *result* what is closed with it, and return that tie and the responses in *answered* to close at once.
 
-    One whose body is *result*'s own is left open. The rest are closed with *result* when its body is one the
-    middleware made itself, shared by none of them, and neither read (closed) nor in memory: such a body may wrap one of
-    them, to count, log or decompress it. Otherwise (call_next's own response, one around its body, or no response)
-    they are closed at once, since nothing reads from them then; cut short (the call cancelled while one closes), that
-    closes *result* too, since the step then returns nothing.
+    One whose body is *result*'s own is left open. One that comes back later is tied to *result* while it is open, and
+    closed as it arrives once *result* is closed, or when *result* is no response, or one already read (closed) or not
+    async. The rest of *answered* are tied to it too when its body is one the middleware made itself, shared by none of
+    them and not in memory: such a body may wrap one of them, to count, log or decompress it. Otherwise (call_next's
+    own response, one around its body, or no response) they are closed at once, since nothing reads from them then.
     """
     if not isinstance(result, httpx2.Response):
-        await _close_all(answered)
-        return
+        return _Tie([], closed=True), answered
     stream = result.stream
     dropped = [response for response in answered if response.stream is not stream]
-    if (
-        dropped
-        # No response call_next returned has the body returned: the middleware made it.
-        and len(dropped) == len(answered)
-        and not result.is_closed
-        and isinstance(stream, httpx2.AsyncByteStream)
-        and not isinstance(stream, httpx2.ByteStream)
-    ):
-        result.stream = _ClosesDropped(stream, dropped)
+    if result.is_closed or not isinstance(stream, httpx2.AsyncByteStream):
+        return _Tie([], closed=True), dropped
+    # No response call_next returned has the body returned, which is not in memory: the middleware made it.
+    made = len(dropped) == len(answered) and not isinstance(stream, httpx2.ByteStream)
+    tie = _Tie(dropped if made else [])
+    result.stream = _ClosesTied(stream, tie)
+    return tie, [] if made else dropped
+
+
+async def _close_dropped(dropped: list[httpx2.Response], result: object) -> None:
+    """Close *dropped* at once; cut short (the call cancelled while one closes), close *result* too.
+
+    The step then returns nothing, so nothing else would close *result*, nor what is tied to it.
+    """
+    if not isinstance(result, httpx2.Response):
+        await _close_all(dropped)
         return
     try:
         await _close_all(dropped)
@@ -182,13 +187,36 @@ async def _close(response: httpx2.Response) -> None:
         await response.aclose()
 
 
-class _ClosesDropped(httpx2.AsyncByteStream):
-    """The body of the response a middleware returned, which closes the responses it dropped once it is closed."""
+class _Tie:
+    """The responses closed with the one a middleware returned, once that one is closed (see :func:`_link`)."""
 
-    def __init__(self, stream: httpx2.AsyncByteStream, dropped: list[httpx2.Response]) -> None:
-        """Stream *stream*, and close each of *dropped* after it."""
+    __slots__ = ("_closed", "_responses")
+
+    def __init__(self, responses: list[httpx2.Response], *, closed: bool = False) -> None:
+        """Hold *responses*; when *closed*, the response they would be closed with is closed already, or none."""
+        self._responses = responses
+        self._closed = closed
+
+    async def take(self, response: httpx2.Response) -> None:
+        """Close *response* with the rest, or at once when they are closed already."""
+        if self._closed:
+            await _close(response)
+        else:
+            self._responses.append(response)
+
+    async def close(self) -> None:
+        """Close each response held, and from now on each one taken, as it is taken."""
+        self._closed = True
+        await _close_all(self._responses)
+
+
+class _ClosesTied(httpx2.AsyncByteStream):
+    """The body of the response a middleware returned, which closes the responses tied to it once it is closed."""
+
+    def __init__(self, stream: httpx2.AsyncByteStream, tie: _Tie) -> None:
+        """Stream *stream*, and close what *tie* holds after it."""
         self._stream = stream
-        self._dropped = dropped
+        self._tie = tie
 
     @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -197,11 +225,11 @@ class _ClosesDropped(httpx2.AsyncByteStream):
 
     @override
     async def aclose(self) -> None:
-        """Close the body, then each dropped response, even if closing the body raised."""
+        """Close the body, then each response tied to it, even if closing the body raised."""
         try:
             await self._stream.aclose()
         finally:
-            await _close_all(self._dropped)
+            await self._tie.close()
 
 
 class MiddlewareTransport(httpx2.AsyncBaseTransport):
