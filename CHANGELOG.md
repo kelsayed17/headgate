@@ -29,14 +29,16 @@ change the public API; such changes are listed under **Changed** and **Removed**
   its first call with an `AttributeError` from inside the client, and a plain `def` that returns an async generator ran.
   The class definition now raises `TypeError`, naming the class and saying to write `async def async_auth_flow(self,
   request): ... yield request`, as a `CachedTokenAuth`'s `mint` is refused; write a flow that returns another's
-  generator as an async generator of its own. A flow behind a decorator that keeps `__wrapped__` (`functools.wraps`) is
-  judged by the function it wraps, as a `mint` is. An `auth_flow` of an auth that writes no `async_auth_flow`, which
+  generator as an async generator of its own. A decorator's wrapper is judged as it is, so one that is an async
+  generator function is taken, whatever it drives, and a plain one that keeps `__wrapped__` (`functools.wraps`) is
+  judged by the function it wraps, as a `mint`'s is. An `auth_flow` of an auth that writes no `async_auth_flow`, which
   httpx2's own async flow runs, is still taken, as is an auth that writes neither.
 - A `CachedTokenAuth` subclass that set `refresh_margin` on an instance (`self.refresh_margin = 30.0` in `__init__`,
   or a dataclass field of that name) was accepted, and its margin ignored: the cache reads the class's. Such a margin
-  now raises `TypeError` when a token is cached, as a mint ends or at `seed()`, naming the class and saying to set it
-  on the class, as `refresh_margin: ClassVar = 30.0`, or `refresh_margin = 30.0` in the class body. A margin given to
-  the class after it is defined is checked there too, as it is when the class is defined.
+  now raises `TypeError` as each call through the auth starts, before a token is minted, and at `seed()`, naming the
+  class and saying to set it on the class, as `refresh_margin: ClassVar = 30.0`, or `refresh_margin = 30.0` in the
+  class body. A margin given to the class after it is defined is checked there too, as it is when the class is
+  defined.
 - `Reader` and `body_reader` refuse an `async def` function, and an object whose `__call__` is one, with `TypeError`
   where they are given: a reader is called once the body has arrived and never awaited, so such a reader made each
   call return a coroutine in place of its value, and Python warned that it was never awaited. Write the reader, or the
@@ -54,15 +56,15 @@ change the public API; such changes are listed under **Changed** and **Removed**
   clause. `check_codec` names a lone class among a codec's errors in its own refusals, where it failed with
   `TypeError` iterating it.
 - `Timing(sleep=)` and `SecurityOptions(resolver=)` take an async function, or an object whose `__call__` is one, as
-  it is, in a `functools.partial`, or behind a decorator whose plain wrapper `functools.wraps` names after it, and
-  refuse anything else with `TypeError` where they are built, naming it. A sync sleep (`time.sleep`) blocked the event
+  it is (an async wrapper that runs a blocking function in a thread included), in a `functools.partial`, or behind a
+  decorator whose plain wrapper `functools.wraps` names after it, and refuse anything else with `TypeError` where they
+  are built, naming it. A sync sleep (`time.sleep`) blocked the event
   loop at the first backoff, then failed as `'NoneType' object can't be awaited`, and a sync resolver failed at the
   first lookup as `'list' object can't be awaited`. A function that is not async but returns an awaitable
   (`lambda seconds: asyncio.sleep(seconds)`) worked, and is refused too: write it as an `async def`.
 - An observer whose `notify` is an object with an async `__call__`, or a `functools.partial` of one, is refused by
   `Client()`, as one whose `notify` is a coroutine function is: `notify` is called and never awaited, so each of its
   events was dropped. The refusal now says the `notify` is async, where it said it is a coroutine function.
-
 - An empty or blank credential was sent as it was: `StaticHeaderAuth({"x-api-key": ""})` sent an empty header,
   `QueryParamAuth({"api_key": ""})` sent `?api_key=`, and a token endpoint answering an empty `access_token` was cached
   and sent as `Authorization: Bearer ` until it expired. `StaticHeaderAuth` and `QueryParamAuth` now raise `ValueError`
@@ -101,7 +103,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
   hashing`). It now raises `TypeError` where the cache reads it, as a client with a cache is built, naming the class's
   `credential_identity` and the type it returned, never the value, and saying to return bytes, such as
   `key.encode()`. Another buffer, a `bytearray` or a `memoryview`, is taken as a copy of the bytes it holds. A client
-  without a cache never reads it.
+  without a cache never reads it. A `credential_identity` written as a property is refused there too, saying to write
+  a method, where it failed as `'bytes' object is not callable`.
 - A pager of your own whose `first` returned no `PageRequest`, `None` from a forgotten `return` above all, failed
   `paginate()` with `AttributeError: 'NoneType' object has no attribute 'payload'`, and one whose `next_page` returned
   neither a `PageRequest` nor `None`, the next page's `httpx2.URL` say, failed the walk with `AttributeError: 'URL'
@@ -112,7 +115,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `offset=` or `write=`), raised `TypeError` saying only that it got one, and a `put=`'s became the next page's body,
   refused as a `payload=` that is not builtins, or as one its writer cannot encode, each with Python's warning that it
   was never awaited. Each now raises `TypeError` saying the hook is async, and the coroutine is closed unrun, so Python
-  no longer warns: write `def`.
+  no longer warns: write `def`. A hook that returns an async generator, an `async def` that yields, is refused as
+  async too.
 - A `Cursor` or `BodyCursor` `next=` that returns a number, a numeric cursor read from the body, raised `TypeError`
   saying only that a cursor is a `str`; it now says to return its text, `str(cursor)`, or `None` for the last page.
 - A `SecurityOptions(check=)` that returned neither why it refuses an address nor `None`, such as a `bool`, refused

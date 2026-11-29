@@ -31,6 +31,7 @@ from typing_extensions import TypedDict
 
 from headgate._body import DEFAULT_MAX_RESPONSE_BYTES
 from headgate._core import (
+    callable_name,
     check_callable,
     check_collection,
     check_default_headers,
@@ -562,14 +563,6 @@ def _refuse_class(option: str, item: object, wanted: str) -> None:
         raise TypeError(msg)
 
 
-def _hook_name(item: object) -> str:
-    """Return what a refusal calls *item*: its qualified name, its class's, or a partial's ``partial(<function>)``."""
-    if isinstance(item, functools.partial):
-        return f"partial({_hook_name(item.func)})"
-    name: object = getattr(item, "__qualname__", type(item).__qualname__)
-    return str(name)
-
-
 def check_middleware(middleware: Iterable[object]) -> None:
     """Refuse a middleware that does not declare the credentials it stamps as two frozensets, or splits a name.
 
@@ -578,7 +571,7 @@ def check_middleware(middleware: Iterable[object]) -> None:
     """
     for item in middleware:
         _refuse_class("middleware", item, "middleware instances")
-        name = _hook_name(item)
+        name = callable_name(item)
         for attribute in ("credential_headers", "credential_params"):
             names = getattr(item, attribute, None)
             if not (isinstance(names, frozenset) and all(isinstance(n, str) for n in names)):
@@ -610,7 +603,7 @@ def check_observers(observers: Iterable[object]) -> None:
         _refuse_class("observers", item, "Observer instances")
         notify: object = getattr(item, "notify", None)
         if not callable(notify):
-            name = _hook_name(item)
+            name = callable_name(item)
             msg = f"observers= takes Observers, each with a notify(event) method (got {name}, which has none)"
             raise TypeError(msg)
         # Not unwrapped: a plain decorator's wrapper of an async notify may hand its coroutine to a task.
@@ -666,7 +659,8 @@ class SecurityOptions:
             if not is_async(self.resolver, unwrap=True):
                 msg = (
                     "resolver= takes an async function of a host and a port, such as async def resolve(host, port) "
-                    f"(got {_hook_name(self.resolver)}, which is not async): the guard awaits the addresses it returns"
+                    f"(got {callable_name(self.resolver)}, which is not async): the guard awaits the addresses it "
+                    "returns"
                 )
                 raise TypeError(msg)
         if self.check is None:

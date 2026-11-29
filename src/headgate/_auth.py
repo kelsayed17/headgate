@@ -58,6 +58,7 @@ from headgate._core import (
     sendable_header_value,
     type_text,
 )
+from headgate._core._time import unwrapped
 from headgate._errors import ClientError
 from headgate._failures import CallSite, loggable_url, mint_error, shorten, transport_error
 from headgate._url import redact_secrets, register_secret_params, with_query_pairs
@@ -463,13 +464,20 @@ def _refuse_async_hooks(cls: type, base: type, *hooks: str) -> None:
             raise TypeError(msg)
 
 
-def _not_async_generator(function: object) -> str | None:
-    """Return what *function* is when it is not an async generator function, or ``None`` when it is one or abstract."""
-    if getattr(function, "__isabstractmethod__", False) or inspect.isasyncgenfunction(function):
-        return None
-    if inspect.iscoroutinefunction(function):
+def _not_async_generator(function: Callable[..., object]) -> str | None:
+    """Return what *function* is when it is not an async generator function, or ``None`` when it is one or abstract.
+
+    A decorator's wrapper is judged as it is before what it wraps, so one that is an async generator function is one,
+    whatever it drives (a sync generator, say). One that is not, a plain wrapper that ``functools.wraps`` names after
+    the function it calls, is judged by that function.
+    """
+    inner = unwrapped(function)
+    for layer in (function, inner):
+        if getattr(layer, "__isabstractmethod__", False) or inspect.isasyncgenfunction(layer):
+            return None
+    if inspect.iscoroutinefunction(inner):
         return "coroutine function"
-    if inspect.isgeneratorfunction(function):
+    if inspect.isgeneratorfunction(inner):
         return "generator function"
     return "plain function"
 
@@ -477,9 +485,9 @@ def _not_async_generator(function: object) -> str | None:
 def _check_mint(cls: type[CachedTokenAuth[Any]]) -> None:
     """Refuse a ``mint`` *cls* defines that is not an async generator function, which the flow alone can drive.
 
-    A mint behind a plain decorator (``functools.wraps``) is judged by what it wraps, as a flow is.
+    A mint behind a decorator is judged as a flow is (:func:`_not_async_generator`).
     """
-    if (kind := _not_async_generator(inspect.unwrap(cls.mint))) is not None:
+    if (kind := _not_async_generator(cls.mint)) is not None:
         msg = (
             f"{cls.__name__}.mint is a {kind}: write async def mint(self, request): ... yield Minted(token, lifetime), "
             "an async generator that yields each request the exchange needs and ends with the Minted"
@@ -491,11 +499,11 @@ def _check_flow(cls: type[Auth]) -> None:
     """Refuse an ``async_auth_flow`` *cls* runs that is not an async generator function, which httpx2 alone can drive.
 
     httpx2's own drives ``auth_flow``, so a class that writes neither, or only ``auth_flow``, passes, and a decorator's
-    wrapper (``functools.wraps``) is judged by the function it wraps. An override of ``SigningAuth``'s or
-    ``CachedTokenAuth``'s flow, which each keeps final, is left to that base's refusal of it
+    wrapper is judged as it is, then by the function it wraps (:func:`_not_async_generator`). An override of
+    ``SigningAuth``'s or ``CachedTokenAuth``'s flow, which each keeps final, is left to that base's refusal of it
     (:func:`_refuse_final_overrides`).
     """
-    kind = _not_async_generator(inspect.unwrap(cls.async_auth_flow))
+    kind = _not_async_generator(cls.async_auth_flow)
     # The two bases are defined below Auth: their names are read only for a flow that fails, as none of headgate's does.
     if kind is not None and not (derives_from(cls, SigningAuth) or derives_from(cls, CachedTokenAuth)):
         msg = (
@@ -1371,8 +1379,8 @@ class CachedTokenAuth[TokenT = str](Auth):
     credential_params: ClassVar[frozenset[str]] = frozenset[str]()
 
     #: Seconds before a token expires that it is re-minted, at half its life when that is shorter. A subclass sets its
-    #: own as a class attribute, checked when the class is defined (:func:`_check_margin`) and when a token is cached,
-    #: where one an instance set is refused.
+    #: own as a class attribute, checked when the class is defined (:func:`_check_margin`), and as each call starts and
+    #: at :meth:`seed`, where one an instance set is refused.
     refresh_margin: ClassVar[float] = 120.0
 
     # -- Subclass contract ---------------------------------------------------
@@ -1534,11 +1542,18 @@ class CachedTokenAuth[TokenT = str](Auth):
         :raises ValueError: for a class's :attr:`refresh_margin` that is negative, NaN or infinite.
         """
         check_kind("minted", minted, Minted, "a Minted(token, lifetime)")
+        self._check_own_margin()
         self._cache(minted.token, minted.lifetime, minted_at=-math.inf)
 
-    def _cache(self, token: TokenT, lifetime: float, *, minted_at: float) -> None:
-        # The margin is the class's, checked here too, since the class's may have been assigned after it was defined;
-        # one the instance set would never be read. Per cache write, not per request.
+    def _check_own_margin(self) -> None:
+        """Refuse a ``refresh_margin`` this instance set, which is never read, and a class's that is no margin.
+
+        Checked as each call starts and at :meth:`seed`, before a token is minted or cached, since the class's may have
+        been assigned after the class was defined.
+
+        :raises TypeError: for a margin this instance set, or a class's that is not a number.
+        :raises ValueError: for a class's that is negative, NaN or infinite.
+        """
         kind = type(self)
         if "refresh_margin" in vars(self):
             msg = (
@@ -1548,6 +1563,10 @@ class CachedTokenAuth[TokenT = str](Auth):
             )
             raise TypeError(msg)
         _check_margin(kind)
+
+    def _cache(self, token: TokenT, lifetime: float, *, minted_at: float) -> None:
+        # The margin is the class's, which _check_own_margin checked as the call started.
+        kind = type(self)
         # A lifetime at or under the margin would read as due the moment it was cached, so every request would mint
         # again: refresh at half-life instead.
         margin = min(kind.refresh_margin, lifetime / 2)
@@ -1612,6 +1631,7 @@ class CachedTokenAuth[TokenT = str](Auth):
             yield request
             return
 
+        self._check_own_margin()
         context = CallContext.find(request)
         await _buffer_unless_headgate(request, context)
         # The call's own body, headers and URL, which each round's attach starts from, not what an earlier one wrote.

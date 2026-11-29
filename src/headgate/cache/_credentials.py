@@ -245,7 +245,7 @@ class CredentialScope:
         client, or one whose guard admits more, fetched from a host it would refuse: a cache hit is not vetted.
 
         :raises TypeError: for a credential identity, the auth's or a middleware's, that is no buffer (the key as text,
-            or ``None``), naming the class whose it is.
+            or ``None``), or no method (a property), naming the class whose it is.
         """
         sources = list(carriers)
         if stamper is not None:
@@ -260,7 +260,15 @@ class CredentialScope:
             dropped_params |= params
             if isinstance(source, CredentialStamper):
                 kind = type(source)
-                identity = source.credential_identity()
+                read: object = source.credential_identity
+                if not callable(read):
+                    # Its type alone, as below.
+                    msg = (
+                        f"{kind.__name__}.credential_identity is a method returning bytes, the credential's secret "
+                        f"material, such as key.encode(), not a property or an attribute (got {named(read)})"
+                    )
+                    raise TypeError(msg)
+                identity = read()
                 if not isinstance(identity, Buffer):
                     # Its type alone: the identity is the credential's secret material.
                     msg = (

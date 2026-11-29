@@ -1657,6 +1657,27 @@ async def test_a_pagers_own_async_hook_is_refused_as_async_and_its_coroutine_clo
     gc.collect()
 
 
+async def _items_later(*args: object) -> AsyncIterator[object]:
+    """Yield nothing, as an async generator: an ``async def`` hook's that yields, which the walk never iterates."""
+    del args
+    return
+    yield
+
+
+@pytest.mark.filterwarnings("error")
+async def test_a_pagers_own_async_generator_hook_is_refused_as_async() -> None:
+    """Say a pager's own ``page_items`` that is an async generator function is async, as an ``async def`` one is."""
+    api = _Api(_one_page)
+    refusal = (
+        r"^_OwnHooks\.page_items\(\) is async \(it returned an async generator\): a pager's hooks are synchronous "
+        r"functions, which the walk calls without awaiting, so write def, not async def$"
+    )
+
+    with pytest.raises(TypeError, match=refusal):
+        await api.client().paginate("items", pager=cast("Any", _OwnHooks(page_items=_items_later))).collect()
+    gc.collect()
+
+
 @pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize(
     ("pager", "payload", "hook"),

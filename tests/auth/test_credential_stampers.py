@@ -249,6 +249,16 @@ class TestIdentity:
         """Take a ``bytearray`` or ``memoryview`` identity, which the cache hashes as the bytes it holds (R3)."""
         _cached_client(auth=_KeyIdentity(identity))
 
+    def test_an_identity_written_as_a_property_is_refused_where_a_cache_reads_it(self) -> None:
+        """Refuse a property ``credential_identity``, saying to write a method: Python said bytes cannot be called."""
+        written = type("_PropertyIdentity", (_KeyIdentity,), {"credential_identity": property(lambda _: b"k3y")})
+        message = (
+            r"^_PropertyIdentity\.credential_identity is a method returning bytes, the credential's secret material, "
+            r"such as key\.encode\(\), not a property or an attribute \(got bytes\)$"
+        )
+        with pytest.raises(TypeError, match=message):
+            _cached_client(auth=written(b"unused"))
+
     def test_an_identity_from_a_base_of_another_kind_is_read_where_it_is_written(self) -> None:
         """Read an identity a base that is no auth writes through that base, so a patch of it reaches the auth (R3)."""
         mixed = type("_Mixed", (_NamesItself, _KeyIdentity), {})

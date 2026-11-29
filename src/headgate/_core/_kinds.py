@@ -3,6 +3,7 @@
 
 """The check that refuses an option value of the wrong kind, naming what it got, and how it writes a type."""
 
+import functools
 import re
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import is_dataclass
@@ -69,6 +70,15 @@ def type_text(value: object) -> str:
     if isinstance(value, type) and not _is_type_expression(value):
         return value.__name__
     return _QUALIFIERS.sub(lambda match: match[1] or "", repr(value))
+
+
+def callable_name(item: object) -> str:
+    """Return what a refusal calls the callable *item*: its qualified name, its class's, or ``partial(<function>)``."""
+    if isinstance(item, functools.partial):
+        return f"partial({callable_name(item.func)})"
+    name = getattr(item, "__qualname__", None)
+    # An object that answers every attribute (``unittest.mock.call``) has a name that is no text.
+    return name if isinstance(name, str) else type(item).__qualname__
 
 
 def named(value: object) -> str:

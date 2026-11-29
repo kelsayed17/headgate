@@ -56,11 +56,12 @@ withholds from every origin you do not trust whatever an auth declares (httpx2's
 whose names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
 class is defined (or, for a property, when the client is built). An `async_auth_flow` is an async generator, an
 `async def` that yields, since httpx2 drives it: a plain `def` that returns the request, or an `async def` that never
-yields it, raises `TypeError` when the class is defined, and a decorator's wrapper (`functools.wraps`) is judged by the
-function it wraps. `credential_identity()` returns `bytes`, the credential's secret material (`key.encode()` for a key
+yields it, raises `TypeError` when the class is defined. A decorator's wrapper is judged as it is, so one that is an
+async generator function is taken whatever it drives, and a plain one (`functools.wraps`) is judged by the function it
+wraps. `credential_identity()` returns `bytes`, the credential's secret material (`key.encode()` for a key
 held as text), which a client's cache hashes, as it does a middleware's; another buffer, a `bytearray` say, is taken as
-the bytes it holds. Anything else raises `TypeError` naming the class where the cache reads it, as a client with a
-cache is built. A base class of your own whose `__init_subclass__`
+the bytes it holds. Anything else, or a `credential_identity` written as a property, raises `TypeError` naming the
+class where the cache reads it, as a client with a cache is built. A base class of your own whose `__init_subclass__`
 skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A declaration
 of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way, since each names the client, the
 body or the format it wants, never a credential; so does one that frames the request (`Host`, `Connection`,
@@ -245,8 +246,8 @@ it:
 - **refresh before expiry**, `refresh_margin` (120 s, a class attribute a subclass may set, `refresh_margin = 30.0`)
   before the token expires, or at half its life when that is shorter, because a token expiring mid-flight fails a
   request that may be a write. The cache reads the class's, so one set on an instance (`self.refresh_margin = 30.0`)
-  raises `TypeError` when a token is cached, as a mint ends or at `seed()`, and a margin given to the class after it
-  is defined is checked there too. A refresh that fails while the held token has not expired yet sends that token
+  raises `TypeError` as each call through the auth starts, before a token is minted, and at `seed()`, and a margin
+  given to the class after it is defined is checked there too. A refresh that fails while the held token has not expired yet sends that token
   instead of failing the call;
 - **one re-mint on a 401**, for a token revoked early, and never a loop. A token minted in the last 60 seconds is not
   re-minted: a 401 on it is a permissions problem, which reaches the caller as the `AuthError` it is. Nor is a token

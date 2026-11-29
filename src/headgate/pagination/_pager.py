@@ -25,7 +25,7 @@ as a redirect would be. Both are the walk's, so they hold for every pager.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, replace
 from string.templatelib import Template
 from types import MappingProxyType
@@ -234,8 +234,8 @@ def returned(hook: str, value: object, kind: type | tuple[type, ...], wanted: st
     A hook is the caller's code, so what it returns is checked where the walk takes it, rather than failing in the walk,
     or reaching the wire, as something it is not.
 
-    :raises TypeError: naming *hook*, what it returns (*wanted*) and what it returned; for a coroutine, saying the hook
-        is async, as :func:`_synchronous` does.
+    :raises TypeError: naming *hook*, what it returns (*wanted*) and what it returned; for a coroutine or an async
+        generator, saying the hook is async, as :func:`_synchronous` does.
     """
     if (optional and value is None) or (isinstance(value, kind) and not isinstance(value, bool)):
         return
@@ -245,20 +245,25 @@ def returned(hook: str, value: object, kind: type | tuple[type, ...], wanted: st
 
 
 def _synchronous[T](hook: str, value: T) -> T:
-    """Return *value*, what *hook* returned, refusing a coroutine: an ``async def`` hook's, which the walk never awaits.
+    """Return *value*, what *hook* returned, refusing what an ``async def`` hook returns, which the walk never awaits.
 
-    The coroutine is closed unrun, so Python does not warn that it was never awaited.
+    That is a coroutine, closed unrun, so Python does not warn that it was never awaited, or an async generator, which
+    warns of nothing unstarted.
 
     :raises TypeError: naming *hook*, saying it is async.
     """
     if isinstance(value, Coroutine):
         value.close()
-        msg = (
-            f"{hook} is async (it returned a coroutine): a pager's hooks are synchronous functions, which the walk "
-            "calls without awaiting, so write def, not async def"
-        )
-        raise TypeError(msg)
-    return value
+        made = "a coroutine"
+    elif isinstance(value, AsyncGenerator):
+        made = "an async generator"
+    else:
+        return value
+    msg = (
+        f"{hook} is async (it returned {made}): a pager's hooks are synchronous functions, which the walk calls "
+        "without awaiting, so write def, not async def"
+    )
+    raise TypeError(msg)
 
 
 def refuse_mapping(hook: str, items: object, wanted: str) -> None:

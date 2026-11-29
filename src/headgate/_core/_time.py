@@ -23,7 +23,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Protocol, cast, final
 
-from headgate._core._kinds import check_callable, check_kind, sealed
+from headgate._core._kinds import callable_name, check_callable, check_kind, sealed
 
 __all__ = [
     "SYSTEM_TIMING",
@@ -79,23 +79,43 @@ async def asyncio_sleep(seconds: float, /) -> None:
 system_random: RandomSource = random.SystemRandom().random
 
 
-def is_async(function: Callable[..., object], *, unwrap: bool) -> bool:
-    """Return whether calling *function* makes a coroutine, which only awaiting runs: whether what it calls is async.
+def unwrapped(function: Callable[..., object]) -> Callable[..., object]:
+    """Return the function a chain of ``functools.wraps`` wrappers ends in, or *function* itself for one that loops.
 
-    A ``functools.partial`` is judged by its function, which it calls as it is. With *unwrap*, so is a plain wrapper
-    that ``functools.wraps`` names after a function (``__wrapped__``): a sleep or a resolver behind a logging decorator
-    is the async function it decorates. Without, the wrapper is judged itself, since it may hand the coroutine to a
-    task. Then a coroutine function, a method of one, and an object whose class's ``__call__`` is one, which is what
-    Python calls, are async; a class is not, since calling it builds an instance, whatever its own ``__call__``.
+    ``inspect.unwrap`` raises ``ValueError`` for a ``__wrapped__`` that leads back, and for an object that answers every
+    attribute with another (``unittest.mock.call``): such a callable is judged as it is.
     """
-    if unwrap:
-        function = inspect.unwrap(function)
-    while isinstance(function, functools.partial):
-        function = inspect.unwrap(function.func) if unwrap else function.func
-    call = type(function).__call__
-    if unwrap:
-        call = inspect.unwrap(call)
-    return bool(inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(call))
+    try:
+        return inspect.unwrap(function)
+    except ValueError:
+        return function
+
+
+def is_async(function: Callable[..., object], *, unwrap: bool) -> bool:
+    """Return whether calling *function* makes a coroutine, which only awaiting runs: whether it, or what it calls, is.
+
+    Each layer is judged as it is before what it wraps, so an async wrapper of a blocking function (one that runs it in
+    a thread) is async. A ``functools.partial`` is judged by its function too, which it calls as it is. With *unwrap*,
+    so is a plain wrapper that ``functools.wraps`` names after a function (``__wrapped__``): a sleep or a resolver
+    behind a logging decorator is the async function it decorates. Without, a wrapper that is not async is not, since
+    it may hand the coroutine to a task. A coroutine function, a method of one, and an object whose class's
+    ``__call__`` is one, which is what Python calls, are async; a class is not, since calling it builds an instance,
+    whatever its own ``__call__``.
+    """
+    seen: set[int] = set()
+    layer = function
+    while id(layer) not in seen:
+        seen.add(id(layer))
+        call = type(layer).__call__
+        if inspect.iscoroutinefunction(layer) or inspect.iscoroutinefunction(call):
+            return True
+        if unwrap and inspect.iscoroutinefunction(unwrapped(call)):
+            return True
+        if isinstance(layer, functools.partial):
+            layer = layer.func
+        elif unwrap:
+            layer = unwrapped(layer)
+    return False
 
 
 @final
@@ -125,7 +145,7 @@ class Timing:
         sleep_wanted = "an async function of seconds, such as asyncio.sleep"
         check_callable("sleep", self.sleep, sleep_wanted)
         if not is_async(self.sleep, unwrap=True):
-            name = getattr(self.sleep, "__qualname__", type(self.sleep).__qualname__)
+            name = callable_name(self.sleep)
             msg = (
                 f"sleep= takes {sleep_wanted} (got {name}, which is not async): a sync sleep would block the event "
                 "loop at every wait"

@@ -1018,6 +1018,36 @@ def test_a_refresh_margin_given_to_the_class_later_is_checked_where_it_is_read()
         _Reassigned().seed(Minted("seeded", _LIFETIME_S))
 
 
+async def test_a_margin_an_instance_set_is_refused_at_each_call_before_a_token_is_minted(
+    client_factory: _Factory,
+) -> None:
+    """Refuse the call before minting: each call asked the token endpoint for a token, then failed caching it (R2b)."""
+    auth = _MarginPerInstance(10.0)
+    client = client_factory(auth, _ok)
+
+    for _ in range(2):
+        with pytest.raises(TypeError, match=rf"^_MarginPerInstance{_INSTANCE_MARGIN}"):
+            await client.get("/x")
+    assert auth.mints == 0
+
+
+async def test_a_margin_given_to_the_class_later_is_refused_at_the_call_before_a_token_is_minted(
+    client_factory: _Factory,
+) -> None:
+    """Check the class's margin as each call starts, so one assigned after the class was defined mints nothing."""
+
+    class _Reassigned(_CountingAuth):
+        """A token auth whose margin is assigned after its class was defined."""
+
+    _Reassigned.refresh_margin = -5.0
+    auth = _Reassigned()
+
+    refusal = r"^_Reassigned\.refresh_margin takes the seconds before expiry .*\(got -5\.0\)$"
+    with pytest.raises(ValueError, match=refusal):
+        await client_factory(auth, _ok).get("/x")
+    assert auth.mints == 0
+
+
 def _client_for(auth: CachedTokenAuth) -> Client:
     """Build a client for *auth* over a transport that answers 200."""
     return Client(base_url="https://api.example", auth=auth, http=HttpOptions(transport=httpx2.MockTransport(_ok)))

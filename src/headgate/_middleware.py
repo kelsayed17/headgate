@@ -33,8 +33,7 @@ from typing import TYPE_CHECKING, Protocol, override
 import httpx2
 
 from headgate._auth import SIGNER_EXT, SigningAuth, signed, unsigned
-from headgate._core import CredentialCarrier
-from headgate._options import _hook_name
+from headgate._core import CredentialCarrier, callable_name
 from headgate.security._transport import VETTED_ORIGIN
 
 if TYPE_CHECKING:
@@ -97,8 +96,8 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
             elif isinstance(result, asyncio.Future):
                 result.cancel()
             msg = (
-                f"middleware {_hook_name(middleware)} returned {type(result).__name__}, not an httpx2.Response: write "
-                "return await call_next(request), or return a response of its own"
+                f"middleware {callable_name(middleware)} returned {type(result).__name__}, not an httpx2.Response: "
+                "write return await call_next(request), or return a response of its own"
             )
             raise TypeError(msg)
         return result

@@ -216,6 +216,90 @@ async def test_a_mint_behind_a_plain_decorator_is_judged_by_what_it_wraps() -> N
     assert [call.headers.get("authorization") for call in fake.calls] == ["Bearer decorated"]
 
 
+def _driven[**P, Y](
+    steps_of: Callable[P, Generator[Y, httpx2.Response]],
+) -> Callable[P, AsyncGenerator[Y, httpx2.Response]]:
+    """Adapt a sync generator function into an async generator function that drives it, named after it."""
+
+    @functools.wraps(steps_of)
+    async def driven(*args: P.args, **kwargs: P.kwargs) -> AsyncGenerator[Y, httpx2.Response]:
+        steps = steps_of(*args, **kwargs)
+        step = next(steps)
+        while True:
+            response = yield step
+            try:
+                step = steps.send(response)
+            except StopIteration:
+                return
+
+    return driven
+
+
+async def test_a_flow_whose_wrapper_is_an_async_generator_is_taken_whatever_it_wraps() -> None:
+    """Take a flow a decorator makes an async generator that drives a sync one, and send what it stamps.
+
+    The wrapper is judged as it is, before what it wraps. It ran in 0.13.4.
+    """
+
+    class _DrivenKeyAuth(_KeyAuth):
+        """A key auth written as a sync generator, which a decorator drives from an async generator."""
+
+        @override
+        @_driven
+        def async_auth_flow(self, request: httpx2.Request) -> Generator[httpx2.Request, httpx2.Response]:
+            request.headers["X-Api-Key"] = "driven"
+            yield request
+
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_DrivenKeyAuth(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("x-api-key") for call in fake.calls] == ["driven"]
+
+
+async def test_a_mint_whose_wrapper_is_an_async_generator_is_taken_whatever_it_wraps() -> None:
+    """Take a mint a decorator makes an async generator that drives a sync one, and send its token, as a flow is."""
+
+    class _DrivenMint(CachedTokenAuth):
+        """A token auth whose mint is a sync generator, which a decorator drives from an async generator."""
+
+        @override
+        @_driven
+        def mint(self, request: httpx2.Request) -> Generator[httpx2.Request | Minted[str], httpx2.Response]:
+            yield Minted("driven", 3600.0)
+
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_DrivenMint(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("authorization") for call in fake.calls] == ["Bearer driven"]
+
+
+def _wrapping_itself[F: Callable[..., object]](function: F) -> F:
+    """Name *function* the wrapper of itself: a loop of ``__wrapped__``, which ``inspect.unwrap`` refuses."""
+    functools.update_wrapper(function, function)
+    return function
+
+
+async def test_a_flow_that_names_itself_its_wrapper_is_judged_as_it_is() -> None:
+    """Take a flow whose ``__wrapped__`` is itself, an async generator: unwrapping it failed as a ``ValueError``."""
+
+    class _LoopedKeyAuth(_KeyAuth):
+        """A key auth whose flow names itself the function it wraps."""
+
+        @override
+        @_wrapping_itself
+        async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+            request.headers["X-Api-Key"] = "looped"
+            yield request
+
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_LoopedKeyAuth(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("x-api-key") for call in fake.calls] == ["looped"]
+
+
 class _FinalFlowKeyAuth(_KeyAuth):
     """A key auth of your own that keeps its flow final, as headgate's ``SigningAuth`` does."""
 

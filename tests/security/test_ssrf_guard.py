@@ -45,7 +45,7 @@ from tests.security._web import BASE, Web
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 
     from headgate import Middleware
     from headgate.security import AddressCheck, Resolver
@@ -386,6 +386,22 @@ async def _decorated(host: str, port: int) -> Sequence[str]:
     return ("10.0.0.1",)
 
 
+def _in_a_thread[**P, R](function: Callable[P, R]) -> Callable[P, Coroutine[Any, Any, R]]:
+    """Wrap a blocking *function* in an async one that runs it in a thread, naming it with ``functools.wraps``."""
+
+    @functools.wraps(function)
+    async def in_a_thread(*args: P.args, **kwargs: P.kwargs) -> R:
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+    return in_a_thread
+
+
+def _blocking_private_names(host: str, port: int) -> Sequence[str]:
+    """Answer every name with a private address, blocking, as a lookup written without ``async`` does."""
+    del host, port
+    return ("10.0.0.1",)
+
+
 @pytest.mark.parametrize(
     "resolver",
     [
@@ -393,19 +409,22 @@ async def _decorated(host: str, port: int) -> Sequence[str]:
         functools.partial(_resolve_in, {"api.example": "10.0.0.1"}),
         functools.partial(_Names(api_example="10.0.0.1")),
         _decorated,
+        _in_a_thread(_blocking_private_names),
     ],
     ids=[
         "async-callable-object",
         "partial-of-an-async-function",
         "partial-of-an-async-callable-object",
         "decorated-async-function",
+        "async-wrapper-of-a-sync-function",
     ],
 )
 async def test_an_async_resolver_of_any_shape_is_taken_and_awaited(resolver: Resolver) -> None:
     """Take every shape that makes a coroutine, and await each.
 
-    An object whose ``__call__`` is async, a ``functools.partial`` of one or of an async function, and an async function
-    behind a plain decorator, whose ``functools.wraps`` wrapper names it: the last two were refused.
+    An object whose ``__call__`` is async, a ``functools.partial`` of one or of an async function, an async function
+    behind a plain decorator, whose ``functools.wraps`` wrapper names it, and an async wrapper of a blocking lookup,
+    which is judged as it is, before what it wraps. Each was taken in 0.13.4.
     """
     security = SecurityOptions(block_private_hosts=True, resolver=resolver)
     fake = FakeTransport().reply("GET", "/x")
