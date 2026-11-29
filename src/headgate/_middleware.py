@@ -25,13 +25,15 @@ runs again below the last middleware, after the credential guard, on an attempt 
 goes); the default and curl transports vet the host they connect to themselves.
 """
 
-from collections.abc import Awaitable, Callable
+import contextlib
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import TYPE_CHECKING, Protocol, override
 
 import httpx2
 
 from headgate._auth import SIGNER_EXT, SigningAuth, signed, unsigned
 from headgate._core import CredentialCarrier
+from headgate._options import _hook_name
 from headgate.security._transport import VETTED_ORIGIN
 
 if TYPE_CHECKING:
@@ -61,12 +63,64 @@ class Middleware(CredentialCarrier, Protocol):
 
 
 def _link(middleware: Middleware, call_next: Next) -> Next:
-    """Return a step that runs *middleware* with *call_next* as the rest of the chain."""
+    """Return a step that runs *middleware* with *call_next* as the rest of the chain.
+
+    Each response *call_next* returned that the middleware does not return (it asked again, answered with one of its
+    own, returned nothing or raised) is closed once the middleware is done, giving back its connection and its
+    ``max_in_flight`` slot. The one it returns, or one it built around the same body, is left open and unread.
+
+    What the middleware returns must be a response: anything else (``None`` from a forgotten ``return``, the unawaited
+    ``call_next(request)``) is a mistake, refused with ``TypeError`` rather than taken for a network failure and sent
+    again. A coroutine it returned is closed first, so Python does not warn that it was never awaited.
+    """
 
     async def step(request: httpx2.Request) -> httpx2.Response:
-        return await middleware(request, call_next)
+        answered: list[httpx2.Response] = []
+
+        async def tracked(sent: httpx2.Request) -> httpx2.Response:
+            response = await call_next(sent)
+            answered.append(response)
+            return response
+
+        result: object = None
+        try:
+            result = await middleware(request, tracked)
+        finally:
+            await _close_dropped(answered, result)
+        if not isinstance(result, httpx2.Response):
+            if isinstance(result, Coroutine):
+                result.close()
+            msg = (
+                f"middleware {_hook_name(middleware)} returned {type(result).__name__}, not an httpx2.Response: write "
+                "return await call_next(request), or return a response of its own"
+            )
+            raise TypeError(msg)
+        return result
 
     return step
+
+
+async def _close_dropped(answered: list[httpx2.Response], result: object) -> None:
+    """Close each response in *answered* but the middleware's *result*, and one it built around the same body.
+
+    Cut short (the call cancelled while one closes), it closes every one, the body *result* holds included, since the
+    step then returns nothing.
+    """
+    kept = result.stream if isinstance(result, httpx2.Response) else None
+    try:
+        for response in answered:
+            if response.stream is not kept:
+                await _close(response)
+    except BaseException:
+        for response in answered:
+            await _close(response)
+        raise
+
+
+async def _close(response: httpx2.Response) -> None:
+    """Close *response*: a failure to close one the middleware threw away must not fail the call, nor re-send it."""
+    with contextlib.suppress(httpx2.HTTPError):
+        await response.aclose()
 
 
 class MiddlewareTransport(httpx2.AsyncBaseTransport):

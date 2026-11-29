@@ -11,9 +11,11 @@ attempt's nonce, which a server that rejects replays refuses; a middleware signs
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import hmac
+import inspect
 import itertools
 import re
 from typing import TYPE_CHECKING, ClassVar, cast, override
@@ -21,7 +23,19 @@ from typing import TYPE_CHECKING, ClassVar, cast, override
 import httpx2
 import pytest
 
-from headgate import CallPolicy, Client, HttpOptions, Json, Rate, RetryPolicy, call_view, nothing
+from headgate import (
+    CallPolicy,
+    Client,
+    ClientTimeoutError,
+    HttpOptions,
+    Json,
+    Rate,
+    RateBudget,
+    RetryPolicy,
+    as_bytes,
+    call_view,
+    nothing,
+)
 from headgate._core import CallContext
 from headgate.retry import Backoff, Hedge
 from headgate.testing import FakeTransport, Respond, TestClock
@@ -29,7 +43,7 @@ from tests.security._web import BASE, Web
 from tests.support.wire import Script
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
+    from collections.abc import AsyncIterator, Awaitable
 
     from headgate import Middleware, Next
     from headgate.events import CallView, Event
@@ -445,3 +459,263 @@ async def test_full_url_is_filled_without_observers() -> None:
     (view,) = seen
     assert view is not None
     assert view.call.full_url == "https://h.test/items/a%2Fb?api_key=***"
+
+
+@_declared
+async def _forgets_return(request: httpx2.Request, call_next: Next) -> None:
+    """Send the request, and forget to return its response."""
+    await call_next(request)
+
+
+@_declared
+async def _returns_a_dict(request: httpx2.Request, call_next: Next) -> dict[str, int]:
+    """Send the request, and return its status in a dict instead of the response."""
+    response = await call_next(request)
+    return {"status": response.status_code}
+
+
+def _not_a_response(name: str, returned: str) -> str:
+    """Return the ``TypeError`` message for middleware *name* that returned a *returned*."""
+    return (
+        f"middleware {name} returned {returned}, not an httpx2.Response: write return await call_next(request), or "
+        "return a response of its own"
+    )
+
+
+@pytest.mark.parametrize(
+    ("middleware", "name", "returned"),
+    [
+        pytest.param(_forgets_return, "_forgets_return", "NoneType", id="no-return"),
+        pytest.param(_returns_a_dict, "_returns_a_dict", "dict", id="dict"),
+    ],
+)
+async def test_a_middleware_that_returns_no_response_is_refused_and_not_resent(
+    middleware: object, name: str, returned: str
+) -> None:
+    """Raise ``TypeError`` naming the middleware and the type it returned, never its value, and send nothing again."""
+    fake = FakeTransport().reply("GET", "/x", 200)
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=Rate.per_second(1000), retry=RetryPolicy(attempts=_ATTEMPTS)),
+        http=HttpOptions(transport=fake),
+        middleware=(cast("Middleware", middleware),),
+    )
+    async with client:
+        with pytest.raises(TypeError) as raised:
+            await client.get("x", expect=nothing)
+
+    assert str(raised.value) == _not_a_response(name, returned)
+    assert len(fake.calls) == 1, "a mistake, not a network failure: never re-sent"
+
+
+class _ForgetsAwait:
+    """A middleware that returns ``call_next(request)`` without awaiting it, keeping what it returned."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Start with nothing returned."""
+        self.returned: list[Awaitable[httpx2.Response]] = []
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> Awaitable[httpx2.Response]:
+        """Return the rest of the chain's coroutine, unawaited."""
+        coroutine = call_next(request)
+        self.returned.append(coroutine)
+        return coroutine
+
+
+async def test_an_unawaited_call_next_a_middleware_returns_is_refused_and_closed() -> None:
+    """Refuse the coroutine a middleware returned unawaited, and close it, so Python never warns it was not awaited."""
+    middleware = _ForgetsAwait()
+    fake = FakeTransport().reply("GET", "/x", 200)
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=Rate.per_second(1000), retry=RetryPolicy(attempts=_ATTEMPTS)),
+        http=HttpOptions(transport=fake),
+        middleware=(cast("Middleware", middleware),),
+    )
+    async with client:
+        with pytest.raises(TypeError) as raised:
+            await client.get("x", expect=nothing)
+
+    assert str(raised.value) == _not_a_response("_ForgetsAwait", "coroutine")
+    (coroutine,) = middleware.returned
+    assert inspect.iscoroutine(coroutine)
+    assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
+    assert fake.calls == ()
+
+
+#: Fast enough never to pace in a test.
+_INSTANT = Rate.per_second(1_000_000)
+
+
+@_declared
+async def _asks_again(request: httpx2.Request, call_next: Next) -> httpx2.Response:
+    """Send the request, then send it again without closing the first response."""
+    await call_next(request)
+    return await call_next(request)
+
+
+@_declared
+async def _answers_itself(request: httpx2.Request, call_next: Next) -> httpx2.Response:
+    """Send the request, then answer with a response of its own."""
+    await call_next(request)
+    return httpx2.Response(204, request=request)
+
+
+class _RefusedError(Exception):
+    """What a middleware raises after the rest of the chain answered it."""
+
+
+@_declared
+async def _raises(request: httpx2.Request, call_next: Next) -> httpx2.Response:
+    """Send the request, then raise."""
+    await call_next(request)
+    raise _RefusedError
+
+
+@_declared
+async def _rebuilds(request: httpx2.Request, call_next: Next) -> httpx2.Response:
+    """Send the request, then return a response of its own around the body it was sent."""
+    response = await call_next(request)
+    return httpx2.Response(response.status_code, headers=response.headers, stream=response.stream, request=request)
+
+
+def _capped(budget: RateBudget, *middleware: object) -> Client:
+    """Build a client that spends *budget* and sends once, through *middleware*, to a network that answers ``body``."""
+    return Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=budget, retry=None),
+        http=HttpOptions(transport=FakeTransport().reply("GET", "/x", httpx2.Response(200, content=b"body"))),
+        middleware=cast("tuple[Middleware, ...]", middleware),
+    )
+
+
+@pytest.mark.parametrize(
+    ("middleware", "error"),
+    [
+        pytest.param(_asks_again, None, id="asks-again"),
+        pytest.param(_answers_itself, None, id="answers-itself"),
+        pytest.param(_forgets_return, TypeError, id="no-return"),
+        pytest.param(_raises, _RefusedError, id="raises"),
+    ],
+)
+async def test_a_response_a_middleware_drops_is_closed(middleware: object, error: type[Exception] | None) -> None:
+    """Close each response the middleware was sent and did not return, once it is done, so its slot comes back."""
+    budget = RateBudget(_INSTANT, max_in_flight=2)
+    async with _capped(budget, middleware) as client:
+        with pytest.raises(error) if error is not None else contextlib.nullcontext():
+            await client.get("x", expect=nothing)
+
+    assert budget.in_flight == 0
+
+
+async def test_a_middleware_that_asks_again_under_one_slot_frees_it_at_its_deadline() -> None:
+    """Give the slot back when the deadline ends a middleware that asked again while the first response held it.
+
+    Its second send waits for the slot the first response holds, so its own call waits out its deadline; then the first
+    response is closed, and the next call on the budget, from another client, gets the slot.
+    """
+    budget = RateBudget(_INSTANT, max_in_flight=1)
+    async with _capped(budget, _asks_again) as asks, _capped(budget) as other:
+        with pytest.raises(ClientTimeoutError):
+            await asks.get("x", expect=nothing, deadline=0.05)
+        await other.get("x", expect=nothing, deadline=1.0)
+
+    assert budget.in_flight == 0
+
+
+@pytest.mark.parametrize(
+    "middleware", [pytest.param(_asks_again, id="asks-again"), pytest.param(_rebuilds, id="rebuilds")]
+)
+async def test_the_response_a_middleware_returns_is_left_open_to_stream(middleware: object) -> None:
+    """Leave the response a middleware returns open and unread, one built around a body it was sent too.
+
+    It streams, and holds its slot until the caller closes it.
+    """
+    budget = RateBudget(_INSTANT, max_in_flight=2)
+    async with _capped(budget, middleware) as client, client.stream("x") as stream:
+        held = budget.in_flight
+        body = b"".join([chunk async for chunk in stream.aiter_bytes()])
+
+    assert (held, body, budget.in_flight) == (1, b"body", 0)
+
+
+class _FailsToClose(httpx2.AsyncByteStream):
+    """A body whose close raises, as a connection reset while closing may."""
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"dropped"
+
+    @override
+    async def aclose(self) -> None:
+        msg = "reset while closing"
+        raise httpx2.ReadError(msg)
+
+
+def _fails_to_close(request: httpx2.Request) -> httpx2.Response:
+    """Answer *request* with a body whose close raises."""
+    return httpx2.Response(200, stream=_FailsToClose(), request=request)
+
+
+async def test_a_dropped_response_that_fails_to_close_neither_fails_nor_resends_the_call() -> None:
+    """Answer with the response the middleware returned though the one it dropped failed to close, sending no more."""
+    budget = RateBudget(_INSTANT, max_in_flight=2)
+    fake = FakeTransport().reply("GET", "/x", _fails_to_close, httpx2.Response(200, content=b"body"))
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=budget, retry=RetryPolicy(attempts=_ATTEMPTS)),
+        http=HttpOptions(transport=fake),
+        middleware=cast("tuple[Middleware, ...]", (_asks_again,)),
+    )
+    async with client:
+        body = await client.get("x", expect=as_bytes)
+
+    assert (body, len(fake.calls), budget.in_flight) == (b"body", 2, 0)
+
+
+class _SlowToClose(httpx2.AsyncByteStream):
+    """A body whose close waits until it is cancelled, as a connection's may, saying when it began."""
+
+    def __init__(self, closing: asyncio.Event) -> None:
+        """Set *closing* when the close begins."""
+        self._closing = closing
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"dropped"
+
+    @override
+    async def aclose(self) -> None:
+        self._closing.set()
+        await asyncio.Event().wait()
+
+
+async def test_a_call_cancelled_while_a_dropped_response_closes_gives_every_slot_back() -> None:
+    """Close the response the middleware returned too when the call is cancelled while a dropped one is closing."""
+    closing = asyncio.Event()
+    budget = RateBudget(_INSTANT, max_in_flight=2)
+    fake = FakeTransport().reply(
+        "GET",
+        "/x",
+        lambda request: httpx2.Response(200, stream=_SlowToClose(closing), request=request),
+        httpx2.Response(200, content=b"body"),
+    )
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=budget, retry=None),
+        http=HttpOptions(transport=fake),
+        middleware=cast("tuple[Middleware, ...]", (_asks_again,)),
+    )
+    async with client:
+        call = asyncio.create_task(client.get("x", expect=nothing))
+        # Bounded, so a layer that never closes the dropped response fails here rather than hanging.
+        async with asyncio.timeout(5.0):
+            await closing.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    assert budget.in_flight == 0

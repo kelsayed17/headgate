@@ -198,6 +198,14 @@ middleware returns. A response a middleware returns of its own is judged as the 
 middleware that answers for a host in maintenance is retried under the call's policy, through the middleware again,
 and raises as the network's 503 would once the retries are spent.
 
+What a middleware returns must be a response. One that returns anything else, `None` from a forgotten `return` or
+the unawaited `call_next(request)`, raises `TypeError` naming it, and the request is not sent again. A response
+`call_next` returned that the middleware does not return (it asked again, answered with its own, returned nothing or
+raised) is closed once the middleware is done, giving back its connection and its
+[`max_in_flight`](rate-budgets.md#rates-and-budgets) slot; the one it returns is left open and unread. A middleware
+that asks again under a budget with a single slot closes the first response itself (`await response.aclose()`) before
+it does, or the second send waits for that slot until the call's deadline.
+
 A signature that must be fresh on every attempt (a timestamp, a nonce) belongs in a
 [`SigningAuth`](auth.md#signingauth) passed as the client's `auth=`, not in a middleware: it signs each attempt inside
 the retry layer too, after the last middleware and the rate-limit wait, and the class refuses a signer that declares

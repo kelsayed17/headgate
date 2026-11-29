@@ -6,6 +6,21 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Fixed
+
+- A middleware that returned something other than an `httpx2.Response` failed the call with an `AttributeError` from
+  inside httpx2 or the retry layer, and one that returned `None` (a forgotten `return`) was first taken for a network
+  failure and sent again, up to the policy's attempts. Such a call now raises `TypeError`, naming the middleware and
+  the type it returned and saying to write `return await call_next(request)`, and nothing is sent again. The
+  unawaited `call_next(request)` a middleware returns is closed, so Python no longer warns that it was never awaited.
+- A response `call_next` returned that the middleware did not return held its `max_in_flight` slot for good, so a
+  budget whose slots were spent that way sent no call again, from any client. That happened when a middleware asked
+  again without closing the first response, answered with another, returned nothing or raised. The middleware layer
+  now closes each such response once the middleware has returned or raised, giving back its connection and its slot;
+  the response the middleware returns is left open and unread, as is one it built around the same body. A middleware
+  that asks again while the first response holds a budget's only slot still waits for that slot until the deadline,
+  which now gives it back.
+
 ## [0.13.3] - 2026-11-29
 
 Security fixes from a full review of 0.13.1. An `Auth` of your own is held to what it declares, on every request its

@@ -11,9 +11,9 @@ A budget with ``max_in_flight`` counts a request until its response body is clos
 arrives: the server is still busy with a request whose body is streaming. The slot is taken before the paced turn,
 so the calls that slots freed at one instant still go out at the rate, and behind any pause set while they waited for
 a slot. The slot travels with the response, in a stream wrapper whose ``aclose`` gives it back. Every path that drops
-a response closes it (the client after reading the body or on error, the retry layer before re-sending, ``stream()``
-on exit); a response the transport returns already closed, and a wait or send that raises or is cancelled, give the
-slot back at once.
+a response closes it (the client after reading the body or on error, the retry layer before re-sending, the middleware
+layer when a middleware does not return it, ``stream()`` on exit); a response the transport returns already closed,
+and a wait or send that raises or is cancelled, give the slot back at once.
 
 **Events.** The budget emits :class:`~headgate._core.RateLimited` for every wait it makes a call take; this layer emits
 one more, with the reason ``"pushback"``, for a response that asks the budget to pause, so the call that caused a pause
