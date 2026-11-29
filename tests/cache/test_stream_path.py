@@ -32,6 +32,7 @@ from headgate.cache._credentials import _GUARD_LABELS, CredentialScope, _guard_l
 from headgate.errors import ForbiddenDestinationError
 from headgate.events import CacheOutcome
 from headgate.security import forbidden_reason
+from headgate.testing import TestClock
 from tests.cache._helpers import (
     NETWORK_BODY,
     FaultyStorage,
@@ -191,6 +192,36 @@ async def test_a_hung_write_ends_with_the_deadline_and_is_reported_unstored(stor
 
     assert body == NETWORK_BODY
     assert outcomes(recorder) == [CacheOutcome.MISS, CacheOutcome.UNSTORED]
+
+
+class _WritesOnTheTestClock(FaultyStorage):
+    """A storage whose writes sleep an hour on a test clock before they would begin."""
+
+    def __init__(self, inner: AsyncSqliteStorage, clock: TestClock) -> None:
+        """Delegate to *inner*, sleeping on *clock* first."""
+        super().__init__(inner)
+        self._clock = clock
+
+    @override
+    async def create_entry(
+        self, request: Request, response: Response, key: str, *, ttl: float | None = None, tti: float | None = None
+    ) -> Entry:
+        await self._clock.sleep(3600.0)
+        return await super().create_entry(request, response, key, ttl=ttl, tti=tti)
+
+
+async def test_a_write_hung_on_the_test_clock_ends_with_the_deadline_on_that_clock(storage: AsyncSqliteStorage) -> None:
+    """Cut a write that sleeps on a ``TestClock`` off at the call's deadline on that clock, without waiting it out."""
+    clock = TestClock()
+    with clock.install():
+        client = stub_client(
+            transport=Network(), cache=HttpCache(storage=_WritesOnTheTestClock(storage, clock), ttl=None)
+        )
+
+    async with client, asyncio.timeout(1.0):
+        body = await client.get("series", expect=as_bytes, deadline=5.0)
+
+    assert (body, clock()) == (NETWORK_BODY, pytest.approx(5.0))
 
 
 class _StallsMidBody(FaultyStorage):

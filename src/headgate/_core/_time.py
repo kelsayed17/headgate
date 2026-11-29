@@ -15,11 +15,11 @@ test replaces the timing of everything it builds with :func:`timing_override` in
 import asyncio
 import random
 import time
-from collections.abc import Awaitable, Generator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Protocol, final
+from typing import Protocol, cast, final
 
 from headgate._core._kinds import check_callable, check_kind, sealed
 
@@ -31,9 +31,15 @@ __all__ = [
     "Timing",
     "asyncio_sleep",
     "current_timing",
+    "keep_deadline",
     "system_random",
     "timing_override",
 ]
+
+#: The method a clock that keeps time of its own (a ``TestClock``) has: ``wake_at(reading)`` returns a future done once
+#: the clock reads *reading*, which a deadline on that clock waits on beside the event loop's timer; cancelling it drops
+#: the wait.
+WAKE_AT = "_wake_at"
 
 
 class Clock(Protocol):
@@ -121,3 +127,34 @@ def timing_override(timing: Timing) -> Generator[None]:
         yield
     finally:
         _TIMING.reset(token)
+
+
+@asynccontextmanager
+async def keep_deadline(clock: Clock, deadline: float | None) -> AsyncGenerator[asyncio.Timeout]:
+    """Cancel the block once *deadline*, a reading of *clock*, passes, raising ``TimeoutError`` as ``asyncio.timeout``.
+
+    Yield the running ``asyncio.Timeout``, whose ``expired()`` says whether the deadline cut the block off; a *deadline*
+    of ``None`` never does. The event loop keeps the deadline after the seconds left, as it keeps time on
+    ``time.monotonic``. A clock that keeps time of its own (a ``TestClock``, :data:`WAKE_AT`) also passes the deadline
+    once it reads it, so a fake that sleeps past the deadline on that clock is cut off at the deadline's reading.
+    """
+    wake_at = cast("Callable[[float], asyncio.Future[None]] | None", getattr(clock, WAKE_AT, None))
+    async with asyncio.timeout(None if deadline is None else deadline - clock()) as timer:
+        if deadline is None or wake_at is None:
+            yield timer
+            return
+        loop = asyncio.get_running_loop()
+        # Registered now, before the block runs, so a step the block makes past the deadline wakes it.
+        wake = wake_at(deadline)
+
+        async def expire() -> None:
+            await wake
+            timer.reschedule(loop.time())
+
+        watch = loop.create_task(expire())
+        try:
+            yield timer
+        finally:
+            # The wake too, which the watch may not have reached: the clock drops a wake once it is done.
+            wake.cancel()
+            watch.cancel()

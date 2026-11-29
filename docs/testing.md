@@ -153,6 +153,13 @@ a sleep cancelled before it wakes does not move the clock. The clock cannot see 
 that runs for more turns than that, or waits on real I/O or a thread, is overtaken: its sleep starts at the later
 reading.
 
+A call's deadline is kept on the clock too, beside the event loop's own timer: it passes once a sleep or `advance()`
+takes the clock to it or past, so a fake that sleeps past the deadline (`await clock.sleep(3600)`) is cut off at the
+deadline's reading, in no time. The clock never moves to a deadline on its own, since it cannot tell a call waiting on
+the clock from one waiting on real I/O (a database, a local server), which the jump would cut short: a call that waits
+on anything but the clock is cut off by the event loop's timer, the deadline's seconds later in real time. A fake that
+should hang sleeps on the clock.
+
 `instant_waits()` leaves the clock as it is (the real one, or a `TestClock`) and makes every wait return at once: a
 retry's backoff, so a mocked failure is retried exactly as production retries it without waiting it out, and a rate
 budget's pacing and the pauses a server asks for, each of which a call sleeps through once. Since the clock does not

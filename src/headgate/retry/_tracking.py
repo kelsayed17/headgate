@@ -170,7 +170,7 @@ class SendTrackingTransport(httpx2.AsyncBaseTransport):
             one_shot = context.get(REPLAYABLE_BODY) is False and not isinstance(stream, httpx2.ByteStream)
             request.stream = _CountingStream(stream, progress, context if one_shot else None, request)
         request.extensions[_TRACE] = _tracer(request, progress, chained)
-        progress.mark_dispatched()
+        progress.mark_dispatched(context.remaining())
         try:
             return await self._transport.handle_async_request(request)
         finally:

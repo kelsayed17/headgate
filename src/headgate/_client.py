@@ -79,6 +79,7 @@ from headgate._core import (
     check_header_value,
     check_kind,
     check_options,
+    keep_deadline,
     named,
     policy_is_disabled,
     url_path,
@@ -1153,17 +1154,18 @@ class Client:
     async def _deadline(self, prepared: _Prepared) -> AsyncGenerator[None]:
         """Bound the block by the call's deadline, raising ``ClientTimeoutError`` when it passes.
 
-        The deadline is absolute on the client's clock; the block is cancelled after the seconds that remained when it
-        began, so everything in it (rate-budget waits, every attempt and backoff, auth hops, the body read) counts.
+        The deadline is absolute on the client's clock, and the block is cancelled once that clock reads it
+        (:func:`~headgate._core.keep_deadline`), so everything in it (rate-budget waits, every attempt and backoff, auth
+        hops, the body read) counts.
         """
-        remaining = prepared.context.remaining()
-        if remaining is None:
+        deadline = prepared.context.deadline
+        if deadline is None:
             yield
             return
         # Every TimeoutError raised inside the block is an OSError the exchange has already mapped onto a
         # ClientError, so one that reaches here is the deadline's own.
         try:
-            async with asyncio.timeout(remaining) as timer:
+            async with keep_deadline(prepared.context.clock, deadline) as timer:
                 prepared.context.put(_DEADLINE_TIMER, timer)
                 yield
         except TimeoutError:
@@ -1555,10 +1557,15 @@ def _cut_off_on_the_wire(context: CallContext) -> bool:
 
     The deadline's timer says whether the cancellation is its own rather than the caller's; the attempt was on the
     network once it was handed to the network transport, unless the auth flow was minting (that is the credential
-    host's time).
+    host's time). It counts only when the attempt was sent with at least half the call's deadline left.
     """
     timer = context.get(_DEADLINE_TIMER)
-    return timer is not None and timer.expired() and context.progress.dispatched and context.get(MINTING) is not True
+    if timer is None or not timer.expired() or not context.progress.dispatched or context.get(MINTING) is True:
+        return False
+    # An attempt sent with less than half the deadline left, the rest spent on the client's own side (a rate-budget
+    # turn, a middleware, a mint, earlier attempts and their backoff), held the lesser part: its cut proves too little.
+    left, deadline = context.progress.left_at_dispatch, context.deadline
+    return left is not None and deadline is not None and 2 * left >= deadline - context.started_at
 
 
 def _checked(check: ResponseCheck | None, resp: httpx2.Response) -> RefusedError | None:

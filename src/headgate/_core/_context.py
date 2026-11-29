@@ -74,10 +74,16 @@ class SendProgress:
     dispatched: bool = False
     connected: bool = False
     bytes_sent: int = 0
+    #: The seconds the call's deadline had left when the attempt was handed to the network (``None``: no deadline).
+    left_at_dispatch: float | None = None
 
-    def mark_dispatched(self) -> None:
-        """Record that the attempt was handed to the network transport, past the rate budget, middleware and signer."""
+    def mark_dispatched(self, left: float | None = None) -> None:
+        """Record that the attempt was handed to the network transport, past the rate budget, middleware and signer.
+
+        *left* is what the call's deadline had left then.
+        """
         self.dispatched = True
+        self.left_at_dispatch = left
 
     def mark_connected(self) -> None:
         """Record that the attempt obtained a connection."""

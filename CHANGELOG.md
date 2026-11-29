@@ -38,6 +38,15 @@ change the public API; such changes are listed under **Changed** and **Removed**
   message, since no key would have had it re-sent.
 - `Form({})` was sent with no `Content-Type`, as no body at all, where a form with fields is sent as
   `application/x-www-form-urlencoded`. It is now sent as an empty form: an empty body of that type.
+- Under a `TestClock`, a client's deadline was kept by the event loop alone, though the clock's guide puts deadlines
+  on it: a fake that slept past the deadline on the test clock outlasted it, and a call the event loop cut off read
+  the test clock's elapsed time ("deadline exceeded after 0s"). The deadline passes once the test clock reads it, as a
+  sleep or `advance()` takes the clock there, at its reading, with the event loop's timer kept beneath for a call that
+  waits on anything else. A cache write bounded by its call's deadline keeps it the same way.
+- A deadline cutting off an attempt sent with less than half the call's deadline left counted against the origin's
+  breaker, so calls queued on a paced rate budget, each sent with a sliver of its deadline, opened the breaker against
+  an origin that answered every call it was given time for. Such a cut records nothing; one of an attempt sent with at
+  least half the deadline left still counts, as an origin that hangs is failing.
 
 ## [0.13.3] - 2026-11-29
 

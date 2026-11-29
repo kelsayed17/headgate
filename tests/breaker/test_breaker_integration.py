@@ -42,7 +42,7 @@ from headgate import (
 from headgate.breaker import BreakerRegistry, BreakerState
 from headgate.breaker._registry import table_of
 from headgate.errors import CircuitOpenError, ClientConfigurationError, ResponseTooLargeError
-from headgate.testing import policy_disabled
+from headgate.testing import TestClock, breakers_of, policy_disabled
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
@@ -304,6 +304,64 @@ async def test_a_deadline_passing_before_the_send_counts_nothing(breaker: Circui
 
     assert transport.calls == 0
     assert breaker.failure_count == 0
+
+
+class _SpendsTestTime:
+    """A middleware that spends *seconds* of the test clock before it sends, as a rate-budget turn or a mint would."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self, clock: TestClock, seconds: float) -> None:
+        """Spend *seconds* of *clock* before each send."""
+        self._clock = clock
+        self._seconds = seconds
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Wait, then send *request* on."""
+        await self._clock.sleep(self._seconds)
+        return await call_next(request)
+
+
+class _HangsOnTheTestClock(httpx2.AsyncBaseTransport):
+    """An origin that hangs, asleep on the test clock, so the call's deadline cuts it off at the deadline's reading."""
+
+    def __init__(self, clock: TestClock) -> None:
+        """Hang on *clock*."""
+        self._clock = clock
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        await self._clock.sleep(3600.0)
+        return httpx2.Response(200)
+
+
+@pytest.mark.parametrize(("spent", "failures"), [(3.0, 0), (2.0, 1)], ids=["most-spent-before-the-send", "most-left"])
+async def test_a_deadline_cut_counts_only_when_the_attempt_held_most_of_the_deadline(
+    spent: float, failures: int
+) -> None:
+    """Count an attempt the deadline cut off only when it was sent with at least half the call's deadline left.
+
+    An attempt the client's own side sent with a sliver of the deadline left (after a rate-budget turn, a middleware or
+    a mint) was cut off and counted, so a healthy origin's breaker opened behind a paced budget.
+    """
+    clock = TestClock()
+    with clock.install():
+        client = Client(
+            base_url=_URL,
+            policy=CallPolicy(
+                rate=Rate.per_second(1000), retry=RetryPolicy(attempts=1), breaker=BreakerPolicy(), deadline=5.0
+            ),
+            http=HttpOptions(transport=_HangsOnTheTestClock(clock)),
+            middleware=(_SpendsTestTime(clock, spent),),
+        )
+
+    with pytest.raises(ClientTimeoutError, match="deadline exceeded"):
+        await client.get("x", expect=RESPONSE)
+
+    registry = breakers_of(client)
+    assert registry is not None
+    assert table_of(registry).breaker_for(_URL).failure_count == failures
 
 
 async def test_a_retried_request_counts_one_failure(breaker: CircuitBreaker) -> None:

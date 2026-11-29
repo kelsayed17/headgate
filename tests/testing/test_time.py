@@ -22,6 +22,7 @@ from headgate import (
     BreakerPolicy,
     CallPolicy,
     Client,
+    ClientTimeoutError,
     HttpOptions,
     Rate,
     RateBudget,
@@ -53,7 +54,7 @@ from headgate.timing import Timing
 from tests.support.events import Recorder
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
 _START = 100.0
 _STEP = 2.5
@@ -521,3 +522,88 @@ def test_a_client_built_with_its_policy_off_ignores_a_shared_object_on_another_t
     with TestClock().install(), policy_disabled():
         client = Client(base_url="https://h.test", policy=CallPolicy(rate=shared, breaker=registry))
     assert budget_for(client) is not shared
+
+
+def _deadline_client(clock: TestClock, reply: Callable[[httpx2.Request], Awaitable[httpx2.Response]]) -> Client:
+    """Build, on *clock*, a client with a 5 s deadline and no retry, whose every GET is answered by *reply*."""
+    with clock.install():
+        return Client(
+            base_url="https://h.test",
+            policy=CallPolicy(rate=Rate.per_second(1000), deadline=5.0, retry=None),
+            http=HttpOptions(transport=FakeTransport().reply("GET", "/x", reply)),
+        )
+
+
+async def test_a_calls_deadline_passes_on_the_test_clock() -> None:
+    """Cut off a call whose fake takes 100 s of test time at its 5 s deadline, with the clock at 5 s.
+
+    The deadline was kept by the event loop's own clock, so a fake that slept on the test clock outlasted it.
+    """
+    clock = TestClock()
+
+    async def slow(_request: httpx2.Request) -> httpx2.Response:
+        await clock.sleep(100.0)
+        return httpx2.Response(200)
+
+    client = _deadline_client(clock, slow)
+
+    with pytest.raises(ClientTimeoutError, match=r"(?m)deadline exceeded after 5s$"):
+        await client.get("x", expect=nothing)
+    assert clock() == pytest.approx(5.0)
+
+
+async def test_advancing_the_clock_past_a_deadline_cuts_the_call_off_at_once() -> None:
+    """Cut off a call whose fake moves the clock past its deadline, then waits on what the clock does not move.
+
+    The event loop's timer would cut it off too, but only the deadline's seconds later, in real time.
+    """
+    clock = TestClock()
+
+    async def leaps(_request: httpx2.Request) -> httpx2.Response:
+        clock.advance(10.0)
+        return await asyncio.Future[httpx2.Response]()
+
+    client = _deadline_client(clock, leaps)
+
+    async with asyncio.timeout(1.0):
+        with pytest.raises(ClientTimeoutError, match=r"(?m)deadline exceeded after 10s$"):
+            await client.get("x", expect=nothing)
+
+
+async def test_advancing_past_the_deadline_of_a_call_that_ended_moves_only_the_clock() -> None:
+    """Pass the deadline of a call that has already answered without waking it: its wait ended with the call."""
+    clock = TestClock()
+
+    async def answers(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200)
+
+    client = _deadline_client(clock, answers)
+    await client.get("x", expect=nothing)
+
+    clock.advance(10.0)
+
+    assert clock() == pytest.approx(10.0)
+
+
+async def test_a_deadline_is_kept_on_the_test_clock_under_instant_waits() -> None:
+    """Leave a deadline the test clock has not reached alone, though ``instant_waits`` makes every sleep return at once.
+
+    The deadline waits on the clock, not on the sleep a client's waits take, so it neither fires at once nor shows up in
+    :attr:`TestClock.sleeps`.
+    """
+    clock = TestClock()
+
+    async def answers_in_a_second(_request: httpx2.Request) -> httpx2.Response:
+        await clock.sleep(1.0)
+        return httpx2.Response(200)
+
+    with clock.install(), instant_waits():
+        client = Client(
+            base_url="https://h.test",
+            policy=CallPolicy(rate=Rate.per_second(1000), deadline=5.0, retry=None),
+            http=HttpOptions(transport=FakeTransport().reply("GET", "/x", answers_in_a_second)),
+        )
+
+    await client.get("x", expect=nothing)
+
+    assert (clock(), clock.sleeps) == (pytest.approx(1.0), [1.0])
