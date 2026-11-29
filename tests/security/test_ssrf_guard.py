@@ -343,10 +343,25 @@ def _names_later(host: str, port: int) -> Awaitable[Sequence[str]]:
     return _Names(api_example=_PUBLIC)(host, port)
 
 
+def _logged[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Wrap *function* in a plain one, as a logging decorator does with ``functools.wraps``, naming what it wraps."""
+
+    @functools.wraps(function)
+    def logged(*args: P.args, **kwargs: P.kwargs) -> R:
+        return function(*args, **kwargs)
+
+    return logged
+
+
 @pytest.mark.parametrize(
     ("resolver", "name"),
-    [(_sync_names, "_sync_names"), (_SyncNames(), "_SyncNames"), (_names_later, "_names_later")],
-    ids=["function", "callable-object", "function-returning-a-coroutine"],
+    [
+        (_sync_names, "_sync_names"),
+        (_SyncNames(), "_SyncNames"),
+        (_names_later, "_names_later"),
+        (_logged(_sync_names), "_sync_names"),
+    ],
+    ids=["function", "callable-object", "function-returning-a-coroutine", "decorated-sync-function"],
 )
 def test_a_resolver_that_is_not_async_is_refused_where_it_is_given(resolver: object, name: str) -> None:
     """Refuse a sync resolver when ``SecurityOptions`` is built, naming it: it failed at the first lookup, awaited."""
@@ -364,13 +379,34 @@ async def _resolve_in(table: Mapping[str, str], host: str, port: int) -> Sequenc
     return (table[host],)
 
 
+@_logged
+async def _decorated(host: str, port: int) -> Sequence[str]:
+    """Answer every name with a private address, behind a plain decorator, whose wrapper makes its coroutine."""
+    del host, port
+    return ("10.0.0.1",)
+
+
 @pytest.mark.parametrize(
     "resolver",
-    [_Names(api_example="10.0.0.1"), functools.partial(_resolve_in, {"api.example": "10.0.0.1"})],
-    ids=["async-callable-object", "partial-of-an-async-function"],
+    [
+        _Names(api_example="10.0.0.1"),
+        functools.partial(_resolve_in, {"api.example": "10.0.0.1"}),
+        functools.partial(_Names(api_example="10.0.0.1")),
+        _decorated,
+    ],
+    ids=[
+        "async-callable-object",
+        "partial-of-an-async-function",
+        "partial-of-an-async-callable-object",
+        "decorated-async-function",
+    ],
 )
 async def test_an_async_resolver_of_any_shape_is_taken_and_awaited(resolver: Resolver) -> None:
-    """Take an object whose ``__call__`` is async and a ``functools.partial`` of an async function, and await each."""
+    """Take every shape that makes a coroutine, and await each.
+
+    An object whose ``__call__`` is async, a ``functools.partial`` of one or of an async function, and an async function
+    behind a plain decorator, whose ``functools.wraps`` wrapper names it: the last two were refused.
+    """
     security = SecurityOptions(block_private_hosts=True, resolver=resolver)
     fake = FakeTransport().reply("GET", "/x")
     async with Client(base_url=BASE, http=HttpOptions(transport=fake, security=security)) as client:

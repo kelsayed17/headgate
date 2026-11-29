@@ -13,6 +13,7 @@ test replaces the timing of everything it builds with :func:`timing_override` in
 """
 
 import asyncio
+import functools
 import inspect
 import random
 import time
@@ -32,6 +33,7 @@ __all__ = [
     "Timing",
     "asyncio_sleep",
     "current_timing",
+    "is_async",
     "keep_deadline",
     "system_random",
     "timing_override",
@@ -77,6 +79,25 @@ async def asyncio_sleep(seconds: float, /) -> None:
 system_random: RandomSource = random.SystemRandom().random
 
 
+def is_async(function: Callable[..., object], *, unwrap: bool) -> bool:
+    """Return whether calling *function* makes a coroutine, which only awaiting runs: whether what it calls is async.
+
+    A ``functools.partial`` is judged by its function, which it calls as it is. With *unwrap*, so is a plain wrapper
+    that ``functools.wraps`` names after a function (``__wrapped__``): a sleep or a resolver behind a logging decorator
+    is the async function it decorates. Without, the wrapper is judged itself, since it may hand the coroutine to a
+    task. Then a coroutine function, a method of one, and an object whose class's ``__call__`` is one, which is what
+    Python calls, are async; a class is not, since calling it builds an instance, whatever its own ``__call__``.
+    """
+    if unwrap:
+        function = inspect.unwrap(function)
+    while isinstance(function, functools.partial):
+        function = inspect.unwrap(function.func) if unwrap else function.func
+    call = type(function).__call__
+    if unwrap:
+        call = inspect.unwrap(call)
+    return bool(inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(call))
+
+
 @final
 @sealed("build a Timing of the clock, sleep, wall_clock and random you need")
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -84,7 +105,8 @@ class Timing:
     """The clocks, the sleep and the random source a client, a token auth, a budget or a registry runs on.
 
     * ``clock``: monotonic seconds, which every duration is measured on: deadlines, pacing, cooldowns, token lifetimes.
-    * ``sleep``: how a wait is waited: an async function, or an object whose ``__call__`` is one.
+    * ``sleep``: how a wait is waited: an async function, or an object whose ``__call__`` is one, as it is, in a
+      ``functools.partial``, or behind a plain decorator whose ``functools.wraps`` wrapper names it.
     * ``wall_clock``: Unix seconds, which a ``Retry-After`` date and a ``RateLimit`` epoch are read against.
     * ``random``: the draw a backoff's jitter is made from.
 
@@ -102,8 +124,7 @@ class Timing:
         check_callable("clock", self.clock, "a function returning monotonic seconds, such as time.monotonic")
         sleep_wanted = "an async function of seconds, such as asyncio.sleep"
         check_callable("sleep", self.sleep, sleep_wanted)
-        # A coroutine function, a partial of one, or an object whose class's __call__ is one: what Python calls.
-        if not (inspect.iscoroutinefunction(self.sleep) or inspect.iscoroutinefunction(type(self.sleep).__call__)):
+        if not is_async(self.sleep, unwrap=True):
             name = getattr(self.sleep, "__qualname__", type(self.sleep).__qualname__)
             msg = (
                 f"sleep= takes {sleep_wanted} (got {name}, which is not async): a sync sleep would block the event "

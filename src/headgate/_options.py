@@ -49,6 +49,7 @@ from headgate._core import (
     refuse_undeclarable,
     sealed,
 )
+from headgate._core._time import is_async
 from headgate._failures import DEFAULT_REQUEST_ID_HEADERS, shorten
 from headgate._responses import ResponseCheck
 from headgate._url import hide_userinfo
@@ -569,15 +570,6 @@ def _hook_name(item: object) -> str:
     return str(name)
 
 
-def _is_async(item: object) -> bool:
-    """Return whether calling *item* makes a coroutine, which only awaiting runs.
-
-    A coroutine function does, as do a ``functools.partial`` of one and an object whose class's ``__call__`` is one,
-    which is what Python calls; a class does not, since calling it builds an instance, whatever its own ``__call__``.
-    """
-    return bool(inspect.iscoroutinefunction(item) or inspect.iscoroutinefunction(type(item).__call__))
-
-
 def check_middleware(middleware: Iterable[object]) -> None:
     """Refuse a middleware that does not declare the credentials it stamps as two frozensets, or splits a name.
 
@@ -608,7 +600,7 @@ def check_middleware(middleware: Iterable[object]) -> None:
 
 
 def check_observers(observers: Iterable[object]) -> None:
-    """Refuse an observer with no callable ``notify``, or whose ``notify`` is async (see :func:`_is_async`).
+    """Refuse an observer with no callable ``notify``, or whose ``notify`` is async (see :func:`is_async`).
 
     Without one, every event would fail into ``observer_failures()``; an async one's events would be dropped, since the
     client calls ``notify`` and never awaits it. A plain ``notify`` returning a coroutine is told only by calling it:
@@ -616,11 +608,13 @@ def check_observers(observers: Iterable[object]) -> None:
     """
     for item in observers:
         _refuse_class("observers", item, "Observer instances")
-        if not callable(getattr(item, "notify", None)):
+        notify: object = getattr(item, "notify", None)
+        if not callable(notify):
             name = _hook_name(item)
             msg = f"observers= takes Observers, each with a notify(event) method (got {name}, which has none)"
             raise TypeError(msg)
-        if _is_async(getattr(item, "notify", None)):
+        # Not unwrapped: a plain decorator's wrapper of an async notify may hand its coroutine to a task.
+        if is_async(notify, unwrap=False):
             msg = (
                 f"observer {type(item).__qualname__}'s notify is async, so its events would be dropped unawaited: "
                 "write def notify(self, event), and hand slow work to a queue or a task"
@@ -643,8 +637,9 @@ class SecurityOptions:
       ``HttpOptions.transport`` every hop is checked but not pinned.
     * ``resolver``: how the SSRF guard resolves names (:data:`~headgate.security.Resolver`), the event loop's
       ``getaddrinfo`` by default; only with ``block_private_hosts=True``. It is an async function, or an object whose
-      ``__call__`` is one, and ``TypeError`` refuses any other here; an answer that is not IP addresses as text
-      (``getaddrinfo``'s own entries) raises ``TypeError`` at the lookup.
+      ``__call__`` is one, in a ``functools.partial`` or behind a plain decorator too, and ``TypeError`` refuses any
+      other here; an answer that is not IP addresses as text (``getaddrinfo``'s own entries) raises ``TypeError`` at
+      the lookup.
     * ``check``: which addresses the SSRF guard refuses (:data:`~headgate.security.AddressCheck`), returning why it
       refuses one or ``None``; :func:`~headgate.security.forbidden_reason` by default, which a check of your own can
       defer to for every address it does not decide itself. A check of your own only with ``block_private_hosts=True``.
@@ -668,7 +663,7 @@ class SecurityOptions:
         check_kind("block_private_hosts", self.block_private_hosts, bool, "a bool")
         if self.resolver is not None:
             check_callable("resolver", self.resolver, "a resolver function, or None")
-            if not _is_async(self.resolver):
+            if not is_async(self.resolver, unwrap=True):
                 msg = (
                     "resolver= takes an async function of a host and a port, such as async def resolve(host, port) "
                     f"(got {_hook_name(self.resolver)}, which is not async): the guard awaits the addresses it returns"

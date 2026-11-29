@@ -268,7 +268,8 @@ class Emitter:
             # change the call's outcome, and headgate never logs, so the count is the whole record.
             with contextlib.suppress(Exception):
                 returned: object = observer.notify(event)
-                if isinstance(returned, Coroutine):
+                # None first: what nearly every notify returns, and an ABC's isinstance costs about 100 ns a call.
+                if returned is not None and isinstance(returned, Coroutine):
                     returned.close()
                 else:
                     delivered = True

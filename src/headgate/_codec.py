@@ -34,9 +34,9 @@ class Codec(Protocol):
     * ``media_type``: what its bytes are (``"application/json"``, ``"application/msgpack"``): the ``Content-Type`` a
       writer sends.
     * ``errors``: the exceptions it raises for bytes that are malformed or do not match the type, a tuple of
-      exception classes, as ``except`` takes them. A reader turns them into :class:`~headgate.errors.DecodeError`,
-      which a call raises as ``ResponseParseError``, so a library's own validation error never escapes the
-      ``ClientError`` tree.
+      exception classes, or one alone, as ``except`` takes them. A reader turns them into
+      :class:`~headgate.errors.DecodeError`, which a call raises as ``ResponseParseError``, so a library's own
+      validation error never escapes the ``ClientError`` tree.
     * ``decoder(type_)`` and ``encoder(type_)``: a function reading bytes into the type expression, and one writing a
       value of it back. Each is built once per type, so a library that compiles a type (a msgspec decoder, a pydantic
       adapter) does so once. ``decoder`` raises ``TypeError`` for a type the library cannot decode, so a reader of one
@@ -50,8 +50,8 @@ class Codec(Protocol):
 
     It is ``runtime_checkable``: ``isinstance(value, Codec)`` asks whether *value* has the five members, as every
     function here that takes a codec does, refusing anything else with ``TypeError``, and a codec's class too, which
-    has them as functions: pass an instance. They refuse ``errors`` that is not a tuple of exception classes (a list,
-    a lone class) the same way.
+    has them as functions: pass an instance. They refuse ``errors`` that ``except`` does not take the same way: a
+    list, or anything but exception classes.
     """
 
     @property
@@ -80,28 +80,30 @@ class Codec(Protocol):
 #: What a ``codec=`` takes, for the refusal of anything else.
 _CODEC_WANTED: Final = "a Codec, such as headgate.msgspec.CODEC"
 
-#: What a codec's ``errors`` holds, for the refusal of anything else.
-_ERRORS_WANTED: Final = "a tuple of exception classes, such as (ValueError,)"
+#: What a codec's ``errors`` holds, as ``except`` takes it, for the refusal of anything else.
+_ERRORS_WANTED: Final = "an exception class, or a tuple of them, such as (ValueError, KeyError)"
 
 
 def check_is_codec(codec: object) -> None:
     """Refuse a *codec* that is not a :class:`Codec`, is a codec's class, or has ``errors`` no ``except`` takes.
 
     :raises TypeError: naming ``codec=``, and saying to pass an instance for a codec's class; and naming the codec's
-        ``errors`` for anything but a tuple of exception classes (a list, a lone class), which a reader catches with
-        ``except``: a list would read every valid body, and fail on a malformed one as the server's unreadable body.
+        ``errors`` for anything but an exception class or a tuple of them, which a reader catches with ``except``: a
+        list, or a name or a class that is no exception, would read every valid body, and fail on a malformed one as
+        the server's unreadable body.
     """
     if isinstance(codec, type) and isinstance(codec, Codec):
         name = codec.__name__
         msg = f"codec= takes {_CODEC_WANTED} (got the class {name}): pass an instance, such as {name}()"
         raise TypeError(msg)
     check_kind("codec", codec, Codec, _CODEC_WANTED)
-    errors: object = cast("Codec", codec).errors
-    option = f"{type(codec).__name__}.errors"
-    check_kind(option, errors, tuple, _ERRORS_WANTED)
-    for error in cast("tuple[object, ...]", errors):
+    # Read past the declared type, a tuple: a codec of your own holds what it holds.
+    errors: object = getattr(codec, "errors", None)
+    lone = not isinstance(errors, tuple)
+    for error in (errors,) if lone else cast("tuple[object, ...]", errors):
         if not (isinstance(error, type) and issubclass(error, Exception)):
-            msg = f"{option} takes {_ERRORS_WANTED} (got {named(error)} among them)"
+            among = "" if lone else " among them"
+            msg = f"{type(codec).__name__}.errors takes {_ERRORS_WANTED} (got {named(error)}{among})"
             raise TypeError(msg)
 
 

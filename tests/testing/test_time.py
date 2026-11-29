@@ -440,10 +440,25 @@ def _sleep_later(seconds: float, /) -> Awaitable[None]:
     return asyncio.sleep(seconds)
 
 
+def _logged[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Wrap *function* in a plain one, as a logging decorator does with ``functools.wraps``, naming what it wraps."""
+
+    @functools.wraps(function)
+    def logged(*args: P.args, **kwargs: P.kwargs) -> R:
+        return function(*args, **kwargs)
+
+    return logged
+
+
 @pytest.mark.parametrize(
     ("sleep", "name"),
-    [(time.sleep, "sleep"), (_SyncSleep(), "_SyncSleep"), (_sleep_later, "_sleep_later")],
-    ids=["time-sleep", "callable-object", "function-returning-a-coroutine"],
+    [
+        (time.sleep, "sleep"),
+        (_SyncSleep(), "_SyncSleep"),
+        (_sleep_later, "_sleep_later"),
+        (_logged(time.sleep), "sleep"),
+    ],
+    ids=["time-sleep", "callable-object", "function-returning-a-coroutine", "decorated-sync-function"],
 )
 def test_a_sleep_that_is_not_async_is_refused_where_the_timing_is_built(sleep: object, name: str) -> None:
     """Refuse a sync sleep, naming it: ``time.sleep`` blocked the event loop at the first backoff, then failed."""
@@ -472,16 +487,37 @@ async def _scaled(scale: float, seconds: float, /) -> None:
     await asyncio.sleep(scale * seconds)
 
 
+@_logged
+async def _decorated(seconds: float, /) -> None:
+    """Wait no time, behind a plain decorator: an async function whose wrapper is not one, but makes its coroutine."""
+    await asyncio.sleep(0 * seconds)
+
+
+class _DecoratedSleep:
+    """A sleep object whose async ``__call__`` is behind a plain decorator."""
+
+    @_logged
+    async def __call__(self, seconds: float, /) -> None:
+        """Wait no time."""
+        await asyncio.sleep(0 * seconds)
+
+
 async def test_an_async_sleep_of_any_shape_is_taken_and_awaited() -> None:
-    """Take an async callable object, a partial of an async function and a test clock's sleep, and wait through each."""
+    """Take every shape that makes a coroutine, and wait through each.
+
+    An async callable object, a partial of one or of an async function, an async function or ``__call__`` behind a
+    plain decorator, whose ``functools.wraps`` wrapper names it, a partial of that, and a test clock's sleep. A
+    decorated one, and a partial of an async callable object, were refused.
+    """
     recorded = _AsyncSleep()
     clock = TestClock()
-    for sleep in (recorded, functools.partial(_scaled, 0.0), clock.sleep, asyncio.sleep):
+    partials = (functools.partial(recorded), functools.partial(_scaled, 0.0), functools.partial(_decorated))
+    for sleep in (recorded, *partials, _decorated, _DecoratedSleep(), clock.sleep, asyncio.sleep):
         await Timing(sleep=sleep).sleep(1.0)
     with instant_waits():
         await current_timing().sleep(1.0)
 
-    assert recorded.waits == [1.0]
+    assert recorded.waits == [1.0, 1.0]
     assert clock.sleeps == [1.0]
 
 

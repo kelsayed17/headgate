@@ -44,20 +44,21 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - A pager of your own whose `page_items` returns a mapping (the page itself, say) raises `TypeError` from the walk,
   naming it as `Class.page_items()`, as a strategy's `items=` does: the walk yielded the mapping's keys as items.
   Return the list inside it, or its `.values()` (`.keys()` where the keys are the items).
-- A codec whose `errors` is not a tuple of exception classes is refused where it is given, by `reader_for`,
-  `writer_for`, `decode_with` and `check_codec`, with `TypeError` naming the codec's `errors`: write a tuple,
-  `errors = (DecodeError, ValidationError)` rather than a list, and `(DecodeError,)` for a lone class. A reader catches
-  them with `except`, which takes no list: such a codec read every valid body, and a malformed one failed as the
-  server's unreadable body, its message Python's complaint about the `except` clause.
-- `Timing(sleep=)` and `SecurityOptions(resolver=)` take an async function, a `functools.partial` of one, or an object
-  whose `__call__` is one, and refuse anything else with `TypeError` where they are built, naming it. A sync sleep
-  (`time.sleep`) blocked the event loop at the first backoff, then failed as `'NoneType' object can't be awaited`, and
-  a sync resolver failed at the first lookup as `'list' object can't be awaited`. A function that is not async but
-  returns an awaitable (`lambda seconds: asyncio.sleep(seconds)`) worked, and is refused too: write it as an
-  `async def`.
-- An observer whose `notify` is an object with an async `__call__` is refused by `Client()`, as one whose `notify` is a
-  coroutine function is: `notify` is called and never awaited, so each of its events was dropped. The refusal now says
-  the `notify` is async, where it said it is a coroutine function.
+- A codec whose `errors` is a list, or holds anything but exception classes (a name, a class that is no exception), is
+  refused where it is given, by `reader_for`, `writer_for`, `decode_with` and `check_codec`, with `TypeError` naming
+  the codec's `errors`: write a tuple, `errors = (DecodeError, ValidationError)`. One exception class alone is taken,
+  as `except` takes it. A reader catches them with `except`, which takes no list: such a codec read every valid body,
+  and a malformed one failed as the server's unreadable body, its message Python's complaint about the `except`
+  clause.
+- `Timing(sleep=)` and `SecurityOptions(resolver=)` take an async function, or an object whose `__call__` is one, as
+  it is, in a `functools.partial`, or behind a decorator whose plain wrapper `functools.wraps` names after it, and
+  refuse anything else with `TypeError` where they are built, naming it. A sync sleep (`time.sleep`) blocked the event
+  loop at the first backoff, then failed as `'NoneType' object can't be awaited`, and a sync resolver failed at the
+  first lookup as `'list' object can't be awaited`. A function that is not async but returns an awaitable
+  (`lambda seconds: asyncio.sleep(seconds)`) worked, and is refused too: write it as an `async def`.
+- An observer whose `notify` is an object with an async `__call__`, or a `functools.partial` of one, is refused by
+  `Client()`, as one whose `notify` is a coroutine function is: `notify` is called and never awaited, so each of its
+  events was dropped. The refusal now says the `notify` is async, where it said it is a coroutine function.
 
 ### Fixed
 

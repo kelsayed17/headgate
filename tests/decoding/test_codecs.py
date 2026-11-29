@@ -213,24 +213,43 @@ def test_a_codecs_class_is_refused_where_a_codec_goes(build: Callable[[Any], obj
     ("errors", "got"),
     [
         ([msgspec.DecodeError], "list"),
-        (msgspec.DecodeError, "the class DecodeError"),
+        (int, "the class int"),
+        ("DecodeError", "str"),
         ((msgspec.DecodeError, "ValidationError"), "str among them"),
         ((msgspec.DecodeError, int), "the class int among them"),
     ],
-    ids=["list", "lone-class", "name", "not-an-exception"],
+    ids=["list", "class", "name", "name-among-them", "class-among-them"],
 )
-def test_a_codec_whose_errors_are_no_tuple_of_exception_classes_is_refused_where_a_codec_goes(
+def test_a_codec_whose_errors_except_cannot_take_is_refused_where_a_codec_goes(
     build: Callable[[Any], object], errors: object, got: str
 ) -> None:
-    """Refuse ``errors`` of anything but exception classes in a tuple, naming the codec's class, where it is given.
+    """Refuse ``errors`` that ``except`` does not take, a list or anything but exception classes, naming the codec.
 
-    A reader catches them with ``except``, which takes no list: one read every valid body, and blamed a malformed one
-    on the server, as an unreadable body whose message was Python's complaint about the ``except`` clause.
+    A reader catches them with ``except``: a list read every valid body, and blamed a malformed one on the server, as
+    an unreadable body whose message was Python's complaint about the ``except`` clause.
     """
     codec = type("_Listed", (MsgspecCodec,), {"errors": errors})()
-    message = rf"^_Listed\.errors takes a tuple of exception classes, such as \(ValueError,\) \(got {got}\)$"
+    message = (
+        r"^_Listed\.errors takes an exception class, or a tuple of them, such as \(ValueError, KeyError\) "
+        rf"\(got {got}\)$"
+    )
     with pytest.raises(TypeError, match=message):
         build(codec)
+
+
+def test_a_codec_whose_errors_is_one_exception_class_reads_and_refuses_as_one_with_a_tuple() -> None:
+    """Take a lone exception class as ``errors``, as ``except`` takes one, and as 0.13.4 did.
+
+    A valid body reads, a malformed one is a ``DecodeError``, and the codec keeps every promise ``check_codec`` asks.
+    """
+    # The protocol types errors as a tuple, though a reader takes one class as except does.
+    codec = cast("Any", type("_Lone", (MsgspecCodec,), {"errors": msgspec.DecodeError})())
+
+    assert decode_with(codec, b'{"a": 1}', dict[str, int]) == {"a": 1}
+    assert reader_for(codec, dict[str, int])(response(b'{"a": 1}')) == {"a": 1}
+    with pytest.raises(DecodeError):
+        decode_with(codec, b"{oops", dict[str, int])
+    check_codec(codec, record=_Row)
 
 
 @pytest.mark.filterwarnings("error")
