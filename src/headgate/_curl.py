@@ -172,6 +172,11 @@ _ADDRESS_OPTIONS = (
     CurlOpt.ABSTRACT_UNIX_SOCKET,
     # The pin covers a host on the URL's port: another port is one curl resolves for itself.
     CurlOpt.PORT,
+    # A server's Alt-Svc, and an HSTS upgrade to port 443, lead curl to an endpoint it resolves for itself.
+    CurlOpt.ALTSVC_CTRL,
+    CurlOpt.ALTSVC,
+    CurlOpt.HSTS_CTRL,
+    CurlOpt.HSTS,
 )
 
 #: The curl options that put a header or a credential on requests below every hook, where it would reach the other
@@ -264,12 +269,13 @@ class GuardBinding:
     for every copy of the transport, which shares the session.
     """
 
-    __slots__ = ("_address_options", "_bound", "_holds", "_lock", "closed", "guard")
+    __slots__ = ("_address_options", "_bound", "_holds", "_lock", "_sent_unbound", "closed", "guard")
 
     def __init__(self, address_options: Sequence[str] = ()) -> None:
         """Start unbound and open, with the names of the transport's own *address_options*, if it has any."""
         self._address_options = tuple(address_options)
         self._bound = False
+        self._sent_unbound = False
         self._holds = 0
         self._lock = threading.Lock()
         self.guard: AddressGuard | None = None
@@ -298,12 +304,24 @@ class GuardBinding:
             self.closed = True
             return was_open
 
+    def sending(self) -> AddressGuard | None:
+        """Return the guard a request is sent under, recording one sent while no client had bound the transport.
+
+        A client built on a transport of its own that wraps this one binds nothing, and curl keeps the connections its
+        requests open, which no guard vetted.
+        """
+        with self._lock:
+            if not self._bound:
+                self._sent_unbound = True
+            return self.guard
+
     def bind(self, guard: AddressGuard | None) -> None:
         """Serve only requests the SSRF *guard* vets (``None``: an unguarded client), pinning each to its addresses.
 
         :raises ValueError: when the transport is closed, so a client built on it could send nothing; when it already
-            serves another guard (or none, or one where *guard* is none); or when *guard* is given and
-            ``curl_options`` choose the connection's address (a proxy, a resolve or a connect-to entry, a Unix socket).
+            serves another guard (or none, or one where *guard* is none); when *guard* is given and the transport
+            already sent a request unbound, whose connection curl keeps; or when *guard* is given and ``curl_options``
+            choose the connection's address (a proxy, a resolve or a connect-to entry, a Unix socket).
         """
         with self._lock:
             if self.closed:
@@ -318,6 +336,13 @@ class GuardBinding:
                     "(SecurityOptions(block_private_hosts=..., resolver=..., check=...)): curl shares its DNS cache "
                     "and connections across requests, so give each client its own transport, or give them the same "
                     "guard: block_private_hosts alike, and the same check and resolver objects"
+                )
+                raise ValueError(msg)
+            if guard is not None and self._sent_unbound:
+                msg = (
+                    "this AsyncCurlTransport already sent requests no SSRF guard vetted (through a transport of yours "
+                    "that wraps it, say), and curl keeps the connections they opened: give the guarded client a "
+                    "transport of its own"
                 )
                 raise ValueError(msg)
             if guard is not None and self._address_options:
@@ -505,7 +530,7 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
             raise httpx2.UnsupportedProtocol(msg, request=request)
         _refuse_unsendable_headers(request)
         # Vetted before the body is read, so a lookup that fails leaves a one-shot body unread, and the call retryable.
-        guard = self._guard.guard
+        guard = self._guard.sending()
         resolve = None if guard is None else _resolve_entry(request, await vet_request(guard, request))
         # Read from the stream on every send, as a native transport does: `aread()` would keep the first read and send
         # it again, hiding a one-shot body sent twice.

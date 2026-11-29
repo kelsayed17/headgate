@@ -133,8 +133,11 @@ name, so TLS still sends it as SNI and verifies the certificate against it, and 
   may share it: closing one leaves it open for the others, and its curl session closes with the last
   client built on it, or when `transport.aclose()` is called; a client built on it after that raises `ValueError`,
   since it could send nothing, so build a new transport for it. A `CurlOpt.PROXY`, `PRE_PROXY`, `RESOLVE`,
-  `CONNECT_TO`, `UNIX_SOCKET_PATH` or `ABSTRACT_UNIX_SOCKET` in its `curl_options` chooses the address itself, and a
-  `PORT` there one curl looks up for itself, so the guard refuses them.
+  `CONNECT_TO`, `UNIX_SOCKET_PATH` or `ABSTRACT_UNIX_SOCKET` in its `curl_options` chooses the address itself, a
+  `PORT` there one curl looks up for itself, and an `ALTSVC_CTRL`, `ALTSVC`, `HSTS_CTRL` or `HSTS` lets a server's
+  `Alt-Svc`, or an HSTS upgrade to port 443, send a later request to an endpoint curl resolves itself, so the guard
+  refuses them. A transport that already sent requests no guard vetted (through a transport of your own that wraps
+  it) refuses a guard, since curl keeps the connections they opened.
 - Any other custom transport (`HttpOptions(transport=...)`) resolves names itself: every hop is still vetted before
   it is sent, but the transport's own lookup is not pinned. An attempt a [middleware](configuration.md#middleware)
   sends to an origin the guard has not admitted is vetted again below the last middleware, a retry or a hedge of it

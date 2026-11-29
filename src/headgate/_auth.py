@@ -53,12 +53,13 @@ from headgate._core import (
     origin_text,
     refuse_undeclarable,
     sealed,
+    sendable_header_value,
     type_text,
 )
 from headgate._errors import ClientError
 from headgate._failures import CallSite, loggable_url, mint_error, shorten, transport_error
 from headgate._url import redact_secrets, register_secret_params
-from headgate.errors import ClientConfigurationError
+from headgate.errors import ClientConfigurationError, ResponseParseError
 from headgate.retry._policy import REPLAYABLE_BODY
 from headgate.security._credentials import BODY_STAMPED, CHAIN_ORIGIN, check_declarations, sends_body
 
@@ -1339,7 +1340,9 @@ class CachedTokenAuth[TokenT = str](Auth):
 
         An override declares the headers it sets in :attr:`credential_headers`. The default sends a ``str`` token as
         ``Authorization: Bearer <token>``, and raises ``TypeError`` for any other, before setting anything: a token of
-        another type is attached by an override. One that puts the token in the body leaves its ``Content-Length`` to
+        another type is attached by an override. A ``str`` token no header can carry (a character outside ASCII, a
+        line break) is dropped, and the call raises :class:`~headgate.errors.ResponseParseError` as an unusable token,
+        without it: the next call mints afresh. One that puts the token in the body leaves its ``Content-Length`` to
         the client, and that body goes to a trusted origin only: a hop to another that would carry it raises
         :class:`~headgate.errors.ForbiddenDestinationError` before it is sent.
         """
@@ -1349,6 +1352,13 @@ class CachedTokenAuth[TokenT = str](Auth):
                 "as Authorization: Bearer: override attach to put it on the request"
             )
             raise TypeError(msg)
+        if not sendable_header_value(token):
+            self._forget(token)
+            msg = (
+                "unusable token: it holds a character no header can carry (one outside ASCII, or a line break), so it "
+                "was dropped, and the next call mints afresh"
+            )
+            raise ResponseParseError(msg, source=type(self).__name__)
         request.headers["Authorization"] = f"Bearer {token}"
 
     def skips(self, request: httpx2.Request) -> bool:

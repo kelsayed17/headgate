@@ -18,6 +18,7 @@ __all__ = [
     "check_callable",
     "check_collection",
     "check_default_headers",
+    "check_header_line",
     "check_header_name",
     "check_header_value",
     "check_headers",
@@ -39,6 +40,7 @@ __all__ = [
     "refuse_subclass",
     "refuse_undeclarable",
     "sealed",
+    "sendable_header_value",
     "type_text",
 ]
 
@@ -251,7 +253,12 @@ def check_headers(option: str, value: object) -> None:
         check_header_value(option, text, name)
 
 
-def check_header_value(option: str, value: str, header: str) -> None:
+def sendable_header_value(value: str) -> bool:
+    """Return whether *value* can go in a request's header: ASCII, as httpx2 writes a ``str``, with no line break."""
+    return value.isascii() and _LINE_BREAK.search(value) is None
+
+
+def check_header_line(option: str, value: str, header: str) -> None:
     """Refuse *value*, sent as the header *header* by *option*, when it holds CR, LF or NUL, which no header can carry.
 
     :raises ValueError: naming the option and the header but not the value, which may be a secret: a line break would
@@ -261,6 +268,22 @@ def check_header_value(option: str, value: str, header: str) -> None:
         msg = (
             f"{option_text(option)} takes header values with no CR, LF or NUL (got one under {header!r}): a line "
             "break would end the header there, and send the rest as another"
+        )
+        raise ValueError(msg)
+
+
+def check_header_value(option: str, value: str, header: str) -> None:
+    """Refuse *value*, sent as the header *header* by *option*, unless a request can carry it: ASCII, no CR, LF or NUL.
+
+    :raises ValueError: naming the option and the header but not the value, which may be a secret: a line break would
+        end the header there, and send what follows as a header the caller never wrote; httpx2 writes a ``str`` value
+        as ASCII, and a character outside it failed the call that sent it, with the value in the error.
+    """
+    check_header_line(option, value, header)
+    if not value.isascii():
+        msg = (
+            f"{option_text(option)} takes header values in ASCII, as httpx2 writes them (got a character outside ASCII "
+            f"under {header!r}): encode the value as the API asks, percent-encoded say"
         )
         raise ValueError(msg)
 

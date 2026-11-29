@@ -42,7 +42,10 @@ class KeyAuth(Auth):
         yield request
 ```
 
-A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or whose
+The flow is held to its declarations: a header or query parameter it sets on the call's request that it does not
+declare raises `TypeError` naming it before the request is sent, as for a `sign` or an `attach`, since the guard
+withholds only declared names from an origin you do not trust. A request of the flow's own (a token exchange) is its
+own. A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or whose
 names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
 class is defined (or, for a property, when the client is built). A base class of your own whose `__init_subclass__`
 skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A

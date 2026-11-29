@@ -59,6 +59,7 @@ from typing import TYPE_CHECKING, Final, override
 
 import httpx2
 
+from headgate._auth import refuse_undeclared, stamped_names
 from headgate._core import EXPLICIT_HEADERS, CredentialCarrier, CredentialStamper, ExplicitHeaders
 from headgate._url import is_secret_param
 from headgate.cache._policy import Partition
@@ -107,9 +108,14 @@ _NOTHING_SET: Final = CallerCredentials(frozenset(), frozenset())
 
 
 class _CallerMarking(httpx2.Auth):
-    """Mark each request with the :class:`CallerCredentials` it carries, then run the auth's flow unchanged."""
+    """Mark each request with the :class:`CallerCredentials` it carries, then run the auth's flow, held to its names.
 
-    def __init__(self, auth: httpx2.Auth, *, headers: frozenset[str], params: frozenset[str]) -> None:
+    What the flow sets on the call's own request is held to what the auth declares, as a ``sign``'s and an
+    ``attach``'s is: the guard takes only declared names off a hop to an untrusted origin, so an undeclared one (a
+    typo) would follow a redirect or a next page anywhere. A request of the flow's own (a token exchange) is its own.
+    """
+
+    def __init__(self, auth: Auth, *, headers: frozenset[str], params: frozenset[str]) -> None:
         """Run *auth*, marking which of *headers* (lower case) and *params* each request carries before it does."""
         self._auth = auth
         self._headers = headers
@@ -121,10 +127,13 @@ class _CallerMarking(httpx2.Auth):
             headers=frozenset(name for name in self._headers if name in request.headers),
             params=frozenset(name for name in self._params if name in request.url.params),
         )
+        before = stamped_names(request)
         flow = self._auth.async_auth_flow(request)
         try:
             sent = await anext(flow)
             while True:
+                if sent is request:
+                    refuse_undeclared(self._auth, "async_auth_flow", request, before)
                 response = yield sent
                 sent = await flow.asend(response)
         except StopAsyncIteration:

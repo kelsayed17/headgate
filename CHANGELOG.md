@@ -6,6 +6,29 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Security
+
+- An `Auth` of your own is held to what it declares, as a `sign` and an `attach` are: a header or query parameter its
+  `async_auth_flow` sets on the call's request that it does not declare (a typo, `x-api-key` for `x-key`) raises
+  `TypeError` naming it before the request is sent. It followed a redirect or a next page to any origin, since the
+  guard withholds only declared names.
+- Over curl, `CurlOpt.ALTSVC_CTRL`, `ALTSVC`, `HSTS_CTRL` and `HSTS` are refused under the SSRF guard, as the other
+  options that choose the address are: with them, a server's `Alt-Svc`, or an HSTS upgrade to port 443, sent later
+  requests to an endpoint curl resolved itself, which the guard never vetted.
+- A curl transport that already sent requests no SSRF guard vetted, through a transport of your own that wraps it (so
+  no client bound it), refuses a guarded client built on it after, with `ValueError`: the guarded client's vetted,
+  pinned requests went down the connections the unguarded ones had opened.
+- A header value outside ASCII, which httpx2 cannot write, raised `UnicodeEncodeError`, outside headgate's errors,
+  holding the whole value: a token, a key. `BearerAuth`, `StaticHeaderAuth`, default headers, a call's `headers=` and
+  `IdempotencyKeys` refuse one with `ValueError` where it is given, naming the header, not the value. A minted token no
+  header can carry stayed cached and failed every call until it was due for refresh: the default `attach` drops it,
+  and the call raises `ResponseParseError` as an unusable token, without it; the next call mints afresh.
+
+### Fixed
+
+- `events(last_event_id=)` with an id outside ASCII raised `UnicodeEncodeError` before anything was sent: the
+  `Last-Event-ID` is sent UTF-8 encoded, as the HTML standard sends it.
+
 ## [0.13.2] - 2026-11-29
 
 A fix for a regression in 0.13.1: a `stream()` or `events()` read after the head timed out at the call's deadline

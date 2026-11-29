@@ -388,9 +388,12 @@ httpx2 sends it.
 
 Every header given as an option (those four, a call's own `headers=`, and `IdempotencyKeys(header=)`) is one a request
 can carry: a name that is not an HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``, so no space, colon or line
-break), and a value holding CR, LF or NUL, raise `ValueError` where they are given, naming the option and the header,
-not the value. A transport that writes headers as given, as curl does, would end the header at the line break and send
-the rest as another.
+break), and a value holding CR, LF or NUL, or a character outside ASCII, raise `ValueError` where they are given,
+naming the option and the header, not the value. A transport that writes headers as given, as curl does, would end the
+header at the line break and send the rest as another, and httpx2 writes a `str` value as ASCII, so one outside it
+failed every call that sent it, with the value in the error: encode such a value as the API asks, percent-encoded say.
+The same holds for `BearerAuth` and `StaticHeaderAuth`, and a `CachedTokenAuth`'s default `attach` drops a minted token
+no header can carry, and fails the call as an unusable token response.
 
 A header the client's auth sets (one it declares in `credential_headers`) cannot be a default: `HttpOptions(headers=)`
 or a view's `headers=` naming one raises `ValueError` where it is given. Every request would carry it before the auth
