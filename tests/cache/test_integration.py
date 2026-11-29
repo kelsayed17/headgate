@@ -12,25 +12,28 @@ here is observed from the network leg, not the stack's internals.
 from __future__ import annotations
 
 import inspect
+import json
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Unpack, cast, override
+from typing import TYPE_CHECKING, Any, ClassVar, Unpack, cast, override
 
 import anysqlite
 import httpx2
 import pytest
 import time_machine
 
-from headgate import CallOptions, HttpCache, Json, Rate, Raw, RequestOptions
+from headgate import CallOptions, CallPolicy, HttpCache, HttpOptions, Json, Rate, Raw, RequestOptions, as_bytes, as_json
 from headgate._client import Client
 from headgate.cache._transport import served_from_cache
-from headgate.testing import FakeTransport, Respond
+from headgate.testing import FakeTransport
 from tests.cache._helpers import CloseCountingStorage, series_rules, stamped_ttl, stub_client
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncIterator
 
     from hishel import AsyncSqliteStorage
+
+    from headgate import Next
 
 _CLIENT_TTL = 3600.0
 _CALL_TTL = 99.0
@@ -91,28 +94,86 @@ async def test_cache_hit_second_call_no_network(storage: AsyncSqliteStorage) -> 
     assert served_from_cache(r2)
 
 
-async def _one_shot() -> AsyncIterator[bytes]:
-    """Yield an upload once, as a one-shot stream does."""
-    yield b'{"name": "GDP"}'
+async def _one_shot(item: str) -> AsyncIterator[bytes]:
+    """Yield *item* as JSON once, as a one-shot upload does."""
+    yield json.dumps(item).encode()
 
 
-@pytest.mark.parametrize(
-    "body",
-    [pytest.param(lambda: Json({"name": "GDP"}), id="json"), pytest.param(lambda: Raw(_one_shot()), id="one-shot")],
-)
-async def test_the_get_a_303_makes_of_a_call_with_a_body_is_cached(
-    body: Callable[[], Json | Raw], storage: AsyncSqliteStorage
-) -> None:
-    """Store the GET a 303 turns a POST into, as any GET is stored: it carries none of the POST's body."""
-    moved = httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": "/series/1"})
-    fake = FakeTransport().reply("POST", "/series", moved).reply("GET", "/series/1", Respond(json={"id": 1}))
-    client = stub_client(transport=fake, cache=HttpCache(**series_rules(), storage=storage, ttl=None))
+class _Cart:
+    """A server whose every write to ``/series/items`` adds an item and answers 303 to ``/series/cart``."""
 
-    await client.post("/series", expect=RESPONSE, body=body())
-    later = await client.get("/series/1", expect=RESPONSE)
+    def __init__(self) -> None:
+        """Start with no items."""
+        self.items: list[str] = []
 
-    assert served_from_cache(later)
-    assert [request.method for request in fake.calls] == ["POST", "GET"]
+    def write(self, request: httpx2.Request) -> httpx2.Response:
+        """Add the item the write names, then send the caller to the cart."""
+        self.items.append(request.url.params.get("item") or json.loads(request.read()))
+        return httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": "/series/cart"})
+
+    def cart(self, _request: httpx2.Request) -> httpx2.Response:
+        """List the items, as a response any GET may store."""
+        return httpx2.Response(200, json=list(self.items))
+
+
+async def _write(client: Client, method: str, item: str) -> object:
+    """Write *item* with *method*: a POST's body as JSON or a one-shot stream, a DELETE's in the query."""
+    if method == "POST":
+        return await client.post("/series/items", expect=as_json, body=Json(item))
+    if method == "POST-one-shot":
+        return await client.post("/series/items", expect=as_json, body=Raw(_one_shot(item)))
+    return await client.delete("/series/items", expect=as_json, params={"item": item})
+
+
+@pytest.mark.parametrize("method", ["POST", "POST-one-shot", "DELETE"])
+async def test_the_get_a_redirect_makes_of_a_write_is_fetched_fresh(method: str, storage: AsyncSqliteStorage) -> None:
+    """Neither look up nor store the GET a 303 makes of an unsafe call: it reads what the write changed.
+
+    A cache invalidates what an unsafe request may have changed (RFC 9111 section 4.4), so each write's own result comes
+    from the server, not from an entry an earlier GET of the same URL stored. A DELETE has no body, so only its method
+    keeps its redirect out of the cache.
+    """
+    cart = _Cart()
+    fake = (
+        FakeTransport()
+        .reply(method.partition("-")[0], "/series/items", cart.write)
+        .reply("GET", "/series/cart", cart.cart)
+    )
+    client = stub_client(transport=fake, cache=HttpCache(storage=storage, ttl=None))
+    await client.get("/series/cart", expect=as_json)
+
+    first = await _write(client, method, "A")
+    second = await _write(client, method, "B")
+
+    assert (first, second) == (["A"], ["A", "B"])
+    assert [request.url.path for request in fake.calls].count("/series/cart") == len(("before", "A", "B"))
+
+
+class _QueryAsGet:
+    """A middleware that sends a QUERY as a GET with its body, for a search API that takes a GET with a body."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Send *request* as a GET."""
+        request.method = "GET"
+        return await call_next(request)
+
+
+async def test_a_query_a_middleware_sends_as_a_get_is_not_cached_by_its_url(storage: AsyncSqliteStorage) -> None:
+    """Send a call given a body past the cache, whatever method a middleware sends it with: its URL is not its key."""
+    fake = FakeTransport().reply("GET", "/series/search", lambda request: httpx2.Response(200, content=request.read()))
+    client = Client(
+        base_url="https://x",
+        policy=CallPolicy(cache=HttpCache(storage=storage, ttl=None), rate=Rate.per_second(1000)),
+        http=HttpOptions(transport=fake),
+        middleware=(_QueryAsGet(),),
+    )
+
+    hits = [await client.query("/series/search", expect=as_bytes, body=Json({"q": q})) for q in ("apples", "oranges")]
+
+    assert hits == [b'{"q":"apples"}', b'{"q":"oranges"}']
 
 
 async def test_cache_miss_distinct_url_refetches(storage: AsyncSqliteStorage) -> None:

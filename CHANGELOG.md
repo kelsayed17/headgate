@@ -108,10 +108,15 @@ change the public API; such changes are listed under **Changed** and **Removed**
   whose re-send, or whose send to the new URI, failed before writing anything stays retryable.
 - A one-shot request body's limits followed the call past a redirect that turned it into a GET, which carries no body:
   for a POST of `Raw(chunks())` answered 303, a 503 to the GET was not re-sent (`the request body is a one-shot stream,
-  so it is not sent again`), a 307 answering the GET was not followed (`did not follow the 307 redirect: it asks for
-  the request body again`), and the GET was kept out of the cache, as the GET a 303 made of any call with a body was.
-  Each hop is now judged by its own body: the GET carries none, so it is re-sent, redirected and cached as any GET is.
-  A 307 or 308 answering the POST itself is still not followed.
+  so it is not sent again`), and a 307 answering the GET was not followed (`did not follow the 307 redirect: it asks
+  for the request body again`). Each hop is now judged by its own body for both: the GET carries none, so it is
+  re-sent and redirected as any GET is. A 307 or 308 answering the POST itself is still not followed.
+- The GET a redirect made of a write without a body (a DELETE answered 303, or a POST, PUT or PATCH sent with none)
+  was looked up in the cache and stored, so the write's own result could be served from an entry an earlier GET of
+  that URL had stored, older than the write. No hop of an unsafe call (a POST, PUT, PATCH or DELETE) is now looked up
+  or stored: what it reads is what the write changed, which a cache invalidates (RFC 9111 section 4.4), so it is
+  fetched fresh. A call given a body stays out of the cache on every hop, as it did, whatever method a middleware
+  sends it with.
 
 ## [0.14.0] - 2026-11-29
 

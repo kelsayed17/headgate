@@ -373,6 +373,9 @@ HAS_BODY = Slot[bool]("has_body")
 #: Marks a call whose route keeps it out of the cache (``Route(..., cache=None)``): neither looked up nor stored.
 UNCACHED = Slot[bool]("uncached")
 
+#: The safe methods (RFC 9110 section 9.2.1, and QUERY): a call of any other is unsafe, so no hop of it is cached.
+_SAFE_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS", "QUERY", "TRACE"})
+
 #: The request extension naming the headers a tracer stamps on each attempt (OpenTelemetry's ``traceparent``, say),
 #: which differ on every call and so are left out of what identical GETs must agree on to share a download.
 TRACE_HEADERS = "headgate.trace_headers"
@@ -697,8 +700,10 @@ class ResilientCacheTransport(AsyncCacheTransport):
 
     **A call given a body is never cached** (:data:`HAS_BODY`), whatever its method: it goes to the network as it
     arrives, never looked up, stored or shared, since the key is its URL and two bodies would share one entry. No GET or
-    HEAD takes a body, a stream's included, so this is a defense. A hop a redirect turned into a GET (a 303's, say)
-    carries none of the call's body, as httpx2 sends it, so it is cached as any GET is.
+    HEAD takes a body, a stream's included, so this is a defense, and it holds on every hop of the call, whatever
+    method a middleware sends it with. **Nor is any hop of an unsafe call** (a POST, PUT, PATCH or DELETE, with a body
+    or without): the GET a 303 makes of it reads what the write changed, which a cache invalidates (RFC 9111 section
+    4.4), so it is fetched fresh, never looked up or stored.
     """
 
     def __init__(
@@ -730,9 +735,8 @@ class ResilientCacheTransport(AsyncCacheTransport):
         if self._ttl is not None:
             stamp_ttl(request, self._ttl, keep=True)
         context = CallContext.find(request)
-        # A hop of another method than the call's is a redirect's GET, which carries none of the call's body.
         uncached = context is not None and bool(
-            context.get(UNCACHED) or (context.get(HAS_BODY) and request.method == context.info.method)
+            context.get(UNCACHED) or context.get(HAS_BODY) or context.info.method.upper() not in _SAFE_METHODS
         )
         # A Range asks for part of a body, which no stored whole one answers and whose 206 is never stored.
         if (
