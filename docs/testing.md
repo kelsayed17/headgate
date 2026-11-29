@@ -89,7 +89,9 @@ fake = (
 - A reply is a `Respond` (the step `FaultyTransport` answers with), an `httpx2.Response` built with `content=`, `json=`
   or `text=` (copied for each request), a bare status, or a function of the request returning a response, sync or
   async (the type `Reply` names all four). A status, bare or a `Respond`'s, is 100 to 599: any other raises
-  `ValueError` where it is written. A function can raise an httpx2 error to simulate a network failure.
+  `ValueError` where it is written. A function can raise an httpx2 error to simulate a network failure; one that
+  returns anything but a response (`None`, the body as a dict, a `Respond`) fails the call with `TypeError`, naming
+  its route and what it returned.
 - `fake.calls` is every request sent, in order, body read; `fake.calls_to(method, path)` filters it, a path or an
   absolute URL as a route takes it; `fake.closed` says whether the client closed it.
 - A request with no route raises `UnmatchedRequestError`, an `AssertionError` the client neither retries nor maps, naming
@@ -140,7 +142,9 @@ block.
 `install()` is `headgate.timing.timing_override(clock.timing)`. The seam is public, so a test kit of your own can
 install a clock the same way: a `Timing(clock=..., sleep=..., wall_clock=..., random=...)`, whose four fields satisfy
 the `Clock`, `Sleep` and `RandomSource` protocols, set for a block with `timing_override`, and read back with
-`current_timing()`. It is the one way in: no budget, registry, breaker or fake network takes a timing of its own, so
+`current_timing()`. Its `sleep` is an async function, or an object whose `__call__` is async; one that is not, such as
+`time.sleep`, which would block the event loop at the first backoff, raises `TypeError` where the `Timing` is built.
+It is the one way in: no budget, registry, breaker or fake network takes a timing of its own, so
 build a shared one inside the block whose clock it should run on. A client given a shared `RateBudget`,
 `BreakerRegistry` or `RetryBudget` built on another timing raises `TypeError`, as it does for a `CachedTokenAuth` on
 another, since one quota, cooldown or retry window cannot run on two clocks: build the shared object and its clients in

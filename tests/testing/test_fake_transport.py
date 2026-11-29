@@ -100,6 +100,51 @@ async def test_a_reply_function_can_fail_the_network() -> None:
         await _client(fake, policy=CallPolicy(retry=None)).get("x", expect=nothing)
 
 
+async def _answers_nothing(request: httpx2.Request) -> None:
+    """Forget to return the response, as an async reply function may."""
+    del request
+
+
+async def _answers_a_body(request: httpx2.Request) -> dict[str, int]:
+    """Return the body, not a response of it, as an async reply function may."""
+    del request
+    return {"ok": 1}
+
+
+@pytest.mark.parametrize(
+    ("route", "name"),
+    [("/v1/x", "GET /v1/x"), (f"{_BASE}/x", f"GET {_BASE}/x")],
+    ids=["path", "absolute-url"],
+)
+@pytest.mark.parametrize(
+    ("reply", "got"),
+    [
+        (lambda _request: None, "NoneType"),
+        (lambda _request: {"ok": 1}, "dict"),
+        (lambda _request: Respond, "the class Respond"),
+        (lambda _request: Respond(json={"ok": 1}), "Respond"),
+        (_answers_nothing, "NoneType"),
+        (_answers_a_body, "dict"),
+    ],
+    ids=["none", "body", "respond-class", "respond", "async-none", "async-body"],
+)
+async def test_a_reply_function_returning_no_response_fails_the_call_naming_its_route(
+    route: str, name: str, reply: object, got: str
+) -> None:
+    """Raise ``TypeError`` naming the route and what its function returned, sync or async, and send nothing again.
+
+    A sync function's ``None`` or dict failed as ``'NoneType' object can't be awaited``, naming no route.
+    """
+    fake = FakeTransport().reply("GET", route, cast("Any", reply))
+    message = (
+        rf"^the reply function for {re.escape(name)} returned {got}, not an httpx2\.Response: return one, or give "
+        r"the route a Respond or a status instead$"
+    )
+    with pytest.raises(TypeError, match=message):
+        await _client(fake).get("x", expect=nothing)
+    assert len(fake.calls) == 1
+
+
 async def test_a_compressed_reply_is_served_again_and_again() -> None:
     """Copy a response per request, so an encoded body decodes every time."""
     compressed = httpx2.Response(200, content=gzip.compress(b"hello"), headers={"content-encoding": "gzip"})

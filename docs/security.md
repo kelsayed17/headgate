@@ -148,14 +148,19 @@ name, so TLS still sends it as SNI and verifies the certificate against it, and 
   up a second time.
 - The guard cannot be combined with `proxy=`, since a proxy resolves the target itself.
 - `HttpOptions(security=SecurityOptions(resolver=...))` replaces the event loop's `getaddrinfo` (an async function of
-  host and port returning addresses as text), and is accepted only with the guard on. Inside a test's
+  host and port returning addresses as text), and is accepted only with the guard on. One that is not async raises
+  `TypeError` where `SecurityOptions` is built; an object whose `__call__` is async, and a `functools.partial` of an
+  async function, are taken. An answer that is not IP addresses as text, such as `getaddrinfo`'s own entries or a
+  name, raises `TypeError` naming the resolver at the lookup, before anything is judged or sent. Inside a test's
   `fake_network`, the fake network resolves every name in its place (see
   [testing](testing.md#names-inside-the-fake-network)), so a guarded SDK's tests make no DNS query.
 - `SecurityOptions(check=...)` replaces the judgment of each address, a function of the address as text returning why
   it is refused, or `None` to admit it; one of your own is accepted only with the guard on. Every hop, over every
   transport, is judged by it. The default is `headgate.security.forbidden_reason` itself, which says why an address is
   refused (`"loopback"`, `"site-local"`, ...), so a check can decide a few addresses and defer to it for the rest, such
-  as a test that reaches a loopback server (below).
+  as a test that reaches a loopback server (below). Any other answer, such as a `bool`, raises `TypeError` naming the
+  check at the first address it judges, and nothing is sent. An exception the check raises fails the call as it is,
+  never as a name that did not resolve; an `OSError` is a network failure, as any raised below the client is.
 
 `Resolver` and `AddressCheck`, in `headgate.security`, are the types of the two functions. A check that admits the one
 loopback address a test server listens on, and defers to the default for every other:

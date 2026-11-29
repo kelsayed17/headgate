@@ -184,7 +184,8 @@ def test_a_decode_refuses_bytes_that_are_not_utf8(decode: Callable[[bytes, type[
         decode(b'"\xff"', str)
 
 
-@pytest.mark.parametrize(
+#: Every function that takes a codec, called with one.
+_EACH_CODEC_TAKER: Final = pytest.mark.parametrize(
     "build",
     [
         lambda codec: decode_with(codec, b"1", int),
@@ -194,6 +195,9 @@ def test_a_decode_refuses_bytes_that_are_not_utf8(decode: Callable[[bytes, type[
     ],
     ids=["decode-with", "reader-for", "writer-for", "check-codec"],
 )
+
+
+@_EACH_CODEC_TAKER
 def test_a_codecs_class_is_refused_where_a_codec_goes(build: Callable[[Any], object]) -> None:
     """Refuse a codec's class, which has a codec's members as functions, saying to pass an instance."""
     message = (
@@ -202,6 +206,31 @@ def test_a_codecs_class_is_refused_where_a_codec_goes(build: Callable[[Any], obj
     )
     with pytest.raises(TypeError, match=message):
         build(MsgspecCodec)
+
+
+@_EACH_CODEC_TAKER
+@pytest.mark.parametrize(
+    ("errors", "got"),
+    [
+        ([msgspec.DecodeError], "list"),
+        (msgspec.DecodeError, "the class DecodeError"),
+        ((msgspec.DecodeError, "ValidationError"), "str among them"),
+        ((msgspec.DecodeError, int), "the class int among them"),
+    ],
+    ids=["list", "lone-class", "name", "not-an-exception"],
+)
+def test_a_codec_whose_errors_are_no_tuple_of_exception_classes_is_refused_where_a_codec_goes(
+    build: Callable[[Any], object], errors: object, got: str
+) -> None:
+    """Refuse ``errors`` of anything but exception classes in a tuple, naming the codec's class, where it is given.
+
+    A reader catches them with ``except``, which takes no list: one read every valid body, and blamed a malformed one
+    on the server, as an unreadable body whose message was Python's complaint about the ``except`` clause.
+    """
+    codec = type("_Listed", (MsgspecCodec,), {"errors": errors})()
+    message = rf"^_Listed\.errors takes a tuple of exception classes, such as \(ValueError,\) \(got {got}\)$"
+    with pytest.raises(TypeError, match=message):
+        build(codec)
 
 
 @pytest.mark.filterwarnings("error")

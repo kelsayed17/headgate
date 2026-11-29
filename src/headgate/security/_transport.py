@@ -68,11 +68,13 @@ class _VettingBackend(httpcore2.AsyncNetworkBackend):
         deadline = None if timeout is None else loop.time() + timeout
         try:
             async with asyncio.timeout(timeout):
-                addresses = await self._guard.vet(host, port)
+                found = await self._guard.lookup(host, port)
         except TimeoutError as exc:
             raise httpcore2.ConnectTimeout(str(exc)) from exc
         except OSError as exc:
             raise httpcore2.ConnectError(str(exc)) from exc
+        # Judged outside the lookup's mapping: what the check raises is its own, never a failed lookup.
+        addresses = self._guard.judge(host, found)
         # Each vetted address in turn, as an unguarded connect falls back along the resolver's answer, after a refusal
         # or a timeout. Each gets an even share of the time left, so one that hangs cannot spend the whole timeout.
         *earlier, last = addresses
@@ -140,10 +142,12 @@ async def vet_request(guard: AddressGuard, request: httpx2.Request) -> tuple[str
     host = url.raw_host.decode("ascii")
     try:
         async with asyncio.timeout(request.extensions.get("timeout", {}).get("connect")):
-            return await guard.vet(host, url.origin.port or 0)
+            found = await guard.lookup(host, url.origin.port or 0)
     except TimeoutError as exc:
         msg = f"resolving {host} timed out"
         raise httpx2.ConnectTimeout(msg, request=request) from exc
     except OSError as exc:
         msg = f"could not resolve {host}: {exc}"
         raise httpx2.ConnectError(msg, request=request) from exc
+    # Judged outside the lookup's mapping: what the check raises is its own, never a failed lookup.
+    return guard.judge(host, found)

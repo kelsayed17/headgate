@@ -13,6 +13,7 @@ test replaces the timing of everything it builds with :func:`timing_override` in
 """
 
 import asyncio
+import inspect
 import random
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
@@ -83,11 +84,12 @@ class Timing:
     """The clocks, the sleep and the random source a client, a token auth, a budget or a registry runs on.
 
     * ``clock``: monotonic seconds, which every duration is measured on: deadlines, pacing, cooldowns, token lifetimes.
-    * ``sleep``: how a wait is waited.
+    * ``sleep``: how a wait is waited: an async function, or an object whose ``__call__`` is one.
     * ``wall_clock``: Unix seconds, which a ``Retry-After`` date and a ``RateLimit`` epoch are read against.
     * ``random``: the draw a backoff's jitter is made from.
 
-    :raises TypeError: for a field that cannot be called.
+    :raises TypeError: for a field that cannot be called, and a sleep that is not async, such as ``time.sleep``, which
+        would block the event loop at the first wait and then fail, its result awaited.
     """
 
     clock: Clock = field(default=time.monotonic)
@@ -96,9 +98,18 @@ class Timing:
     random: RandomSource = field(default=system_random)
 
     def __post_init__(self) -> None:
-        """Refuse a clock, a sleep or a random source that cannot be called."""
+        """Refuse a clock, a sleep or a random source that cannot be called, and a sleep that is not async."""
         check_callable("clock", self.clock, "a function returning monotonic seconds, such as time.monotonic")
-        check_callable("sleep", self.sleep, "an async function of seconds, such as asyncio.sleep")
+        sleep_wanted = "an async function of seconds, such as asyncio.sleep"
+        check_callable("sleep", self.sleep, sleep_wanted)
+        # A coroutine function, a partial of one, or an object whose class's __call__ is one: what Python calls.
+        if not (inspect.iscoroutinefunction(self.sleep) or inspect.iscoroutinefunction(type(self.sleep).__call__)):
+            name = getattr(self.sleep, "__qualname__", type(self.sleep).__qualname__)
+            msg = (
+                f"sleep= takes {sleep_wanted} (got {name}, which is not async): a sync sleep would block the event "
+                "loop at every wait"
+            )
+            raise TypeError(msg)
         check_callable("wall_clock", self.wall_clock, "a function returning Unix seconds, such as time.time")
         check_callable("random", self.random, "a function returning a draw in [0, 1), such as random.random")
 

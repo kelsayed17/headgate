@@ -16,9 +16,10 @@ import asyncio
 import ipaddress
 import socket
 import types
-from collections.abc import Awaitable, Callable, Sequence
-from typing import Final, override
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from typing import Final, cast, override
 
+from headgate._core import named
 from headgate.errors import ForbiddenDestinationError
 
 __all__ = ["AddressCheck", "AddressGuard", "Resolver", "deciders", "forbidden_reason", "resolve_with_loop"]
@@ -88,6 +89,15 @@ def forbidden_reason(address: str) -> str | None:
     return next((reason for refused, reason in checks if refused), None)
 
 
+#: How the refusal of a resolver's answer that is not addresses starts: the option, and its contract.
+_ANSWER_WANTED: Final = (
+    "SecurityOptions(resolver=...) must return the host's IP addresses as text, such as ['93.184.216.34']"
+)
+
+#: How the refusal of a check's answer that is neither a reason nor ``None`` starts: the option, and its contract.
+_REASON_WANTED: Final = "SecurityOptions(check=...) must return why it refuses an address, a str, or None to admit it"
+
+
 def _ip_literal(host: str) -> str | None:
     """Return *host* when it is an IP address rather than a name, else ``None``."""
     try:
@@ -103,6 +113,9 @@ class AddressGuard:
     Every address must pass, not just the first: a name that answers with one public and one private address could
     otherwise be connected to the private one by any client that falls back along the list. An IP literal is checked
     as it is, without a lookup.
+
+    The two are apart, :meth:`lookup` then :meth:`judge`, so a caller maps the lookup's failures alone onto its own: an
+    ``OSError`` the check raises is its own, never a name that did not resolve.
     """
 
     __slots__ = ("_check", "_resolver")
@@ -132,21 +145,50 @@ class AddressGuard:
         """Hash by the identities :meth:`__eq__` compares."""
         return hash(self._identity())
 
-    async def vet(self, host: str, port: int) -> tuple[str, ...]:
-        """Return the addresses *host* may be connected to on *port*, in the resolver's order.
+    async def lookup(self, host: str, port: int) -> tuple[str, ...]:
+        """Return the addresses *host* resolves to on *port*, in the resolver's order: an IP literal is its own.
 
-        :raises ForbiddenDestinationError: when any address is refused.
         :raises OSError: when the name does not resolve (``socket.gaierror``), or resolves to nothing.
+        :raises TypeError: for an answer that is not IP addresses as text (``getaddrinfo``'s entries, a name),
+            naming ``SecurityOptions(resolver=...)``: the check would judge no address, and a connect would look the
+            name up itself.
         """
-        literal = _ip_literal(host)
-        addresses = (literal,) if literal is not None else tuple(await self._resolver(host, port))
+        if _ip_literal(host) is not None:
+            return (host,)
+        found: object = await self._resolver(host, port)
+        if isinstance(found, str | bytes) or not isinstance(found, Iterable):
+            msg = f"{_ANSWER_WANTED} (got {named(found)})"
+            raise TypeError(msg)
+        addresses = tuple(cast("Iterable[object]", found))
+        for address in addresses:
+            if not isinstance(address, str):
+                msg = f"{_ANSWER_WANTED} (got {named(address)} among them)"
+                raise TypeError(msg)
+            if _ip_literal(address) is None:
+                msg = f"{_ANSWER_WANTED} (got {address!r}, which is no IP address)"
+                raise TypeError(msg)
         if not addresses:
             msg = f"{host} resolved to no address"
             raise OSError(msg)
+        return cast("tuple[str, ...]", addresses)
+
+    def judge(self, host: str, addresses: tuple[str, ...]) -> tuple[str, ...]:
+        """Return *addresses*, what :meth:`lookup` found for *host*, when the check admits every one.
+
+        What the check raises is raised as it is.
+
+        :raises ForbiddenDestinationError: when any address is refused.
+        :raises TypeError: for a check returning neither a reason (a ``str``) nor ``None`` (a ``bool``, whose
+            ``False`` would refuse as surely as ``True``), naming ``SecurityOptions(check=...)``.
+        """
         for address in addresses:
-            reason = self._check(address)
-            if reason is not None:
-                where = "is" if literal is not None else f"resolves to {address}, which is"
-                msg = f"refused to connect to {host}: it {where} a {reason} address"
-                raise ForbiddenDestinationError(msg)
+            reason: object = self._check(address)
+            if reason is None:
+                continue
+            if not isinstance(reason, str):
+                msg = f"{_REASON_WANTED} (got {named(reason)})"
+                raise TypeError(msg)
+            where = "is" if _ip_literal(host) is not None else f"resolves to {address}, which is"
+            msg = f"refused to connect to {host}: it {where} a {reason} address"
+            raise ForbiddenDestinationError(msg)
         return addresses

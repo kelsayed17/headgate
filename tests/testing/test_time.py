@@ -9,7 +9,9 @@ import asyncio
 import contextlib
 import dataclasses
 import email.utils
+import functools
 import math
+import re
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -423,6 +425,64 @@ def test_the_timing_module_is_the_one_seam() -> None:
     """Export the same ``Timing`` the layers take, with all four seams."""
     assert headgate.timing.Timing is CoreTiming
     assert {field.name for field in dataclasses.fields(Timing)} == {"clock", "sleep", "wall_clock", "random"}
+
+
+class _SyncSleep:
+    """A sleep object whose ``__call__`` is not async."""
+
+    def __call__(self, seconds: float, /) -> None:
+        """Block for *seconds*."""
+        time.sleep(seconds)
+
+
+def _sleep_later(seconds: float, /) -> Awaitable[None]:
+    """Return the coroutine ``asyncio.sleep`` makes, from a function that is not async."""
+    return asyncio.sleep(seconds)
+
+
+@pytest.mark.parametrize(
+    ("sleep", "name"),
+    [(time.sleep, "sleep"), (_SyncSleep(), "_SyncSleep"), (_sleep_later, "_sleep_later")],
+    ids=["time-sleep", "callable-object", "function-returning-a-coroutine"],
+)
+def test_a_sleep_that_is_not_async_is_refused_where_the_timing_is_built(sleep: object, name: str) -> None:
+    """Refuse a sync sleep, naming it: ``time.sleep`` blocked the event loop at the first backoff, then failed."""
+    message = (
+        r"^sleep= takes an async function of seconds, such as asyncio\.sleep "
+        rf"\(got {re.escape(name)}, which is not async\): a sync sleep would block the event loop at every wait$"
+    )
+    with pytest.raises(TypeError, match=message):
+        Timing(sleep=cast("Any", sleep))
+
+
+class _AsyncSleep:
+    """A sleep object whose ``__call__`` is async, recording each wait."""
+
+    def __init__(self) -> None:
+        """Record nothing yet."""
+        self.waits: list[float] = []
+
+    async def __call__(self, seconds: float, /) -> None:
+        """Record *seconds*, and wait no time."""
+        self.waits.append(seconds)
+
+
+async def _scaled(scale: float, seconds: float, /) -> None:
+    """Wait *seconds* times *scale*: a sleep once *scale* is bound, as ``functools.partial`` binds it."""
+    await asyncio.sleep(scale * seconds)
+
+
+async def test_an_async_sleep_of_any_shape_is_taken_and_awaited() -> None:
+    """Take an async callable object, a partial of an async function and a test clock's sleep, and wait through each."""
+    recorded = _AsyncSleep()
+    clock = TestClock()
+    for sleep in (recorded, functools.partial(_scaled, 0.0), clock.sleep, asyncio.sleep):
+        await Timing(sleep=sleep).sleep(1.0)
+    with instant_waits():
+        await current_timing().sleep(1.0)
+
+    assert recorded.waits == [1.0]
+    assert clock.sleeps == [1.0]
 
 
 def test_a_retry_budget_built_in_the_block_slides_on_the_test_clock() -> None:

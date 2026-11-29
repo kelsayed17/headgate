@@ -19,6 +19,7 @@ the call's :class:`~headgate._core.CallContext`.
 import contextlib
 import itertools
 from collections import Counter
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -234,8 +235,9 @@ class Observer(Protocol):
         ...
 
 
-#: How many times each observer class raised from ``notify``, since process start, keyed by its module and qualified
-#: name (``"myapp.metrics.Exporter"``), so two classes of one name in different modules are counted apart.
+#: How many times each observer class raised from ``notify``, or returned a coroutine nothing would await, since process
+#: start, keyed by its module and qualified name (``"myapp.metrics.Exporter"``), so two classes of one name in
+#: different modules are counted apart.
 #: Unbounded, since its keys are observer classes, which a program defines a fixed few of, not hosts it is handed.
 OBSERVER_FAILURES: Counter[str] = Counter()
 
@@ -255,14 +257,21 @@ class Emitter:
         return bool(self._observers)
 
     def emit(self, event: Event) -> None:
-        """Hand *event* to every observer; one that raises is counted in :data:`OBSERVER_FAILURES` and skipped."""
+        """Hand *event* to every observer; one that raises is counted in :data:`OBSERVER_FAILURES` and skipped.
+
+        So is one whose plain ``notify`` returns a coroutine (``lambda event: queue.put(event)``), which nothing would
+        await: it is closed unrun, so Python does not warn that it was never awaited, and the count is its record.
+        """
         for observer in self._observers:
             delivered = False
             # An observer is the caller's code, outside headgate's error contract: whatever it raises must not
             # change the call's outcome, and headgate never logs, so the count is the whole record.
             with contextlib.suppress(Exception):
-                observer.notify(event)
-                delivered = True
+                returned: object = observer.notify(event)
+                if isinstance(returned, Coroutine):
+                    returned.close()
+                else:
+                    delivered = True
             if not delivered:
                 kind = type(observer)
                 OBSERVER_FAILURES[f"{kind.__module__}.{kind.__qualname__}"] += 1

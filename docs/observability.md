@@ -28,8 +28,12 @@ class Metrics:
 client = Client(base_url="https://api.example", observers=(Metrics(),))
 ```
 
-`notify` is a plain method, called in line and never awaited, so `Client()` refuses an observer whose `notify` is a
-coroutine function: its events would be dropped. Hand slow work (a network sink) to a queue or a task.
+`notify` is a plain method, called in line and never awaited, so `Client()` refuses an observer whose `notify` is
+async: a coroutine function, a `functools.partial` of one, or an object whose `__call__` is one. Its events would be
+dropped. A plain `notify` that returns a coroutine all the same (`lambda event: queue.put(event)` on an
+`asyncio.Queue`) is told only once it is called: each event it returns one for counts as a failure in
+`observer_failures()`, and the coroutine is closed unrun, as nothing would await it. Hand slow work (a network sink)
+to a queue, with `put_nowait`, or a task.
 
 | Event | When | Carries |
 | --- | --- | --- |
@@ -52,7 +56,8 @@ queue them for another thread.
 
 Observers run inline, in the order given, on the task making the call; hand slow work to a queue. An exception an
 observer raises never reaches the call: it is swallowed and counted per observer class in
-`headgate.health.observer_failures()`. A client without observers builds no events at all.
+`headgate.health.observer_failures()`, as a coroutine its `notify` returns is. A client without observers builds no
+events at all.
 
 ## OpenTelemetry
 

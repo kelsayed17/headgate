@@ -49,6 +49,20 @@ is cut off once the clock passes its deadline.
 - A pager of your own whose `page_items` returns a mapping (the page itself, say) raises `TypeError` from the walk,
   naming it as `Class.page_items()`, as a strategy's `items=` does: the walk yielded the mapping's keys as items.
   Return the list inside it, or its `.values()` (`.keys()` where the keys are the items).
+- A codec whose `errors` is not a tuple of exception classes is refused where it is given, by `reader_for`,
+  `writer_for`, `decode_with` and `check_codec`, with `TypeError` naming the codec's `errors`: write a tuple,
+  `errors = (DecodeError, ValidationError)` rather than a list, and `(DecodeError,)` for a lone class. A reader catches
+  them with `except`, which takes no list: such a codec read every valid body, and a malformed one failed as the
+  server's unreadable body, its message Python's complaint about the `except` clause.
+- `Timing(sleep=)` and `SecurityOptions(resolver=)` take an async function, a `functools.partial` of one, or an object
+  whose `__call__` is one, and refuse anything else with `TypeError` where they are built, naming it. A sync sleep
+  (`time.sleep`) blocked the event loop at the first backoff, then failed as `'NoneType' object can't be awaited`, and
+  a sync resolver failed at the first lookup as `'list' object can't be awaited`. A function that is not async but
+  returns an awaitable (`lambda seconds: asyncio.sleep(seconds)`) worked, and is refused too: write it as an
+  `async def`.
+- An observer whose `notify` is an object with an async `__call__` is refused by `Client()`, as one whose `notify` is a
+  coroutine function is: `notify` is called and never awaited, so each of its events was dropped. The refusal now says
+  the `notify` is async, where it said it is a coroutine function.
 
 ### Fixed
 
@@ -151,6 +165,26 @@ is cut off once the clock passes its deadline.
   `expect=nothing`, the reader of a response whose body is ignored.
 - A `Cursor` or `BodyCursor` `next=` that returns a number, a numeric cursor read from the body, raised `TypeError`
   saying only that a cursor is a `str`; it now says to return its text, `str(cursor)`, or `None` for the last page.
+- A `SecurityOptions(check=)` that returned neither why it refuses an address nor `None`, such as a `bool`, refused
+  every address, `False` too, as `a False address`. It now raises `TypeError` naming the check and what it must
+  return, at the first address it judges, before anything is sent.
+- A `SecurityOptions(resolver=)` that answered with anything but IP addresses as text, such as `getaddrinfo`'s own
+  entries or a name, failed as a `ValueError` from `ipaddress` naming no option; and over the default transport,
+  under a check of your own that admitted a name, the connection looked that name up itself, unvetted. Such an answer
+  now raises `TypeError` naming the resolver at the lookup, before anything is judged or sent.
+- An `OSError` or `TimeoutError` a `SecurityOptions(check=)` raised was taken for a failed lookup of the host: over a
+  custom transport and curl it read `could not resolve 203.0.113.9: <its message>`, of an IP literal nothing looks
+  up, or `resolving 203.0.113.9 timed out`, its message dropped, and over the default transport it failed the
+  connect. The guard now maps only its lookup's failures, so what a check raises fails the call as it is, the cause of
+  the error; an `OSError` is still a network failure, as any raised below the client is.
+- A `FakeTransport` reply function that returned no response (`None`, the body as a dict, a `Respond`, or the class
+  `Respond`) failed as `'NoneType' object can't be awaited` or the like, naming no route, and an async one as an
+  `AttributeError` from inside the client. Either now raises `TypeError` naming the route and what the function
+  returned.
+- An observer whose plain `notify` returns a coroutine (`lambda event: queue.put(event)` on an `asyncio.Queue`) lost
+  every event silently, but for Python's warning that a coroutine was never awaited. Each such event now counts as a
+  failure in `observer_failures()`, as an event `notify` raises on does, and the coroutine is closed unrun, so Python
+  no longer warns.
 
 ## [0.13.3] - 2026-11-29
 
