@@ -6,6 +6,16 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+## [0.13.4] - 2026-11-29
+
+Correctness fixes from a full review of 0.13.1, and one security fix. A middleware's result is checked and the
+responses it drops are closed, so a mistake there no longer re-sends the request or leaks a rate-budget slot for good.
+A URL's own query is kept as written beside `params=`, and through every layer that edits a query. A deadline is kept
+on a `TestClock` too, and the breaker no longer counts a deadline cut that the client's own queue made. The security
+fix: two session tokens that differed only in an escape that is not UTF-8 shared one cache partition, so one session
+could be served the other's response. One behavior changes for tests: under a `TestClock`, a call waiting on real I/O
+is cut off once the clock passes its deadline.
+
 ### Security
 
 - The HTTP cache keyed a request with a secret-named query parameter (`token`, `session`, a name the auth declares) by
@@ -2386,7 +2396,8 @@ Python 3.14.
 - The `headgate.msgspec` and `headgate.pydantic` codec flavors, the optional `AsyncCurlTransport` (`headgate[curl]`),
   `headgate.health` snapshots and `headgate.policy.policy_disabled()`.
 
-[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.13.3...HEAD
+[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.13.4...HEAD
+[0.13.4]: https://github.com/kelsayed17/headgate/compare/v0.13.3...v0.13.4
 [0.13.3]: https://github.com/kelsayed17/headgate/compare/v0.13.2...v0.13.3
 [0.13.2]: https://github.com/kelsayed17/headgate/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/kelsayed17/headgate/compare/v0.13.0...v0.13.1
