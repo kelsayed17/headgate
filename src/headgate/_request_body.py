@@ -41,6 +41,7 @@ __all__ = [
     "Multipart",
     "Raw",
     "RawContent",
+    "UploadContent",
     "UploadFile",
     "UploadFiles",
     "WireValue",
@@ -146,16 +147,17 @@ type RawContent = bytes | AsyncIterable[bytes] | Callable[[], AsyncIterable[byte
 A factory builds a fresh stream of the body, called once for each send of the request.
 """
 
+type UploadContent = IO[bytes] | bytes | str
+"""What one multipart file sends: a binary file, bytes or text, alone or in an :data:`UploadFile`'s tuple."""
+
 type UploadFile = (
-    IO[bytes]
-    | bytes
-    | str
-    | tuple[str | None, IO[bytes] | bytes | str]
-    | tuple[str | None, IO[bytes] | bytes | str, str | None]
-    | tuple[str | None, IO[bytes] | bytes | str, str | None, Mapping[str, str]]
+    UploadContent
+    | tuple[str | None, UploadContent]
+    | tuple[str | None, UploadContent, str | None]
+    | tuple[str | None, UploadContent, str | None, Mapping[str, str]]
 )
-"""One multipart file, as httpx2 takes it: its content (a binary file, bytes or text), or a tuple of its filename (or
-``None``) and content, then optionally its content type (or ``None``) and its headers."""
+"""One multipart file, as httpx2 takes it: its :data:`UploadContent`, or a tuple of its filename (or ``None``) and
+content, then optionally its content type (or ``None``) and its headers."""
 
 
 type UploadFiles = Mapping[str, UploadFile] | Sequence[tuple[str, UploadFile]]

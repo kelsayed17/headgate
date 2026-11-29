@@ -66,11 +66,18 @@ class ErrorDetails(TypedDict, total=False):
     """What a ``ClientError`` records about the call that raised it, beyond its message; every key is optional.
 
     ``source`` names the client that raised it, by its ``base_url``'s host. ``url`` is sanitized and bounded.
-    ``attempts`` counts the call's sends; ``retryable`` says whether the call's retry policy would re-send after the
-    outcome that raised the error (a status in its ``statuses`` or a network failure, and only when sending again is
-    safe for the method, unless the server's ``x-should-retry: true`` or ``false`` on an error status, which a policy
-    follows by default, says otherwise); ``retry_after`` is the delay the upstream asked for, in seconds; ``sent`` says
+    ``attempts`` counts the call's sends; ``retry_after`` is the delay the upstream asked for, in seconds; ``sent`` says
     whether any byte of the call can have reached the network.
+
+    ``retryable`` says whether sending the call again later could succeed and is safe as it stands. For a status or a
+    network failure it is the call's retry policy's verdict: a status in its ``statuses`` or a network failure, and only
+    when sending again is safe for the method, unless the server's ``x-should-retry: true`` or ``false`` on an error
+    status, which a policy follows by default, says otherwise. It is ``True`` for the refusals headgate makes before
+    the call is sent that a later send may pass: an open breaker, a rate budget paused past the deadline or whose turn
+    came after it, and a deadline that passed before any send of the call went to the network. It is ``True`` too for
+    a token mint's failure, nothing of the call having been sent, when sending again could cure it: a status in the
+    default policy's ``statuses`` (408, 425, 429, 500, 502, 503, 504), whatever the client's own policy, or a network
+    failure.
     """
 
     source: str | None

@@ -176,8 +176,11 @@ token), which has no `retry_after`. Errors that sending again cannot cure are no
 `ResponseTooLargeError`, `ResponseParseError`, `ClientConfigurationError` and `PageLimitError`. No retry layer judged
 a token mint's failure, and nothing of the call was sent: a network failure the mint raises itself (from a vendor SDK
 it calls) is retryable for any failure but those re-sending cannot cure, and a status the token endpoint answers is
-retryable when the default policy re-sends it (a 429, a 503), after the endpoint's `Retry-After`; a 401, a 403 or
-another 4xx is not. Whether a call that is not retryable may still have been processed is
+retryable when it is one of the default policy's `statuses` (408, 425, 429, 500, 502, 503, 504), whatever the
+client's own policy, with a 429's or a 503's `Retry-After` as its `retry_after`; any other (a 401, a 403, a 404, a
+501) is not. Before that, the client's own policy re-sent the hop where its rules allow, as for any request, so a POST
+token request answered 429 or 503 was re-sent only if it carried an idempotency key (see
+[auth](auth.md#cachedtokenauth)). Whether a call that is not retryable may still have been processed is
 [`sent`](errors.md#what-every-error-carries).
 
 ## Attempt history

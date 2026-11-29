@@ -13,6 +13,15 @@ change the public API; such changes are listed under **Changed** and **Removed**
   under a check of your own that admitted a name, the connection looked that name up itself, unvetted. Such an answer
   now raises `TypeError` naming the resolver at the lookup, before anything is judged or sent.
 
+### Added
+
+- `headgate.__version__`: the installed distribution's version, as `importlib.metadata.version("headgate")` reads it,
+  or `"unknown"` for a copy not installed as a distribution, as the `User-Agent` names it.
+- `UploadContent`, the content of one multipart file alone: bytes, text or a binary file object. `UploadFile` is
+  written with it and holds the same shapes. A helper that takes the file and builds its entry types the parameter as
+  `UploadContent`: one typed `UploadFile`, which may be a whole entry, did not type-check inside
+  `(filename, file, content_type)`.
+
 ### Changed
 
 - An `Auth` subclass whose `async_auth_flow` is not an async generator function was accepted when the class was
@@ -94,8 +103,6 @@ change the public API; such changes are listed under **Changed** and **Removed**
   object has no attribute 'url'`. Each now raises `TypeError` where the walk takes what it returned, `first` from
   `paginate()` and `next_page` from the iteration, naming the pager's class, the method and the type it returned:
   return the request, and a next page's URL as `PageRequest(url)`.
-- `expect=None` raised `TypeError` saying only that `expect=` takes a `Reader` or an `Expect`; it now says to pass
-  `expect=nothing`, the reader of a response whose body is ignored.
 - A `Cursor` or `BodyCursor` `next=` that returns a number, a numeric cursor read from the body, raised `TypeError`
   saying only that a cursor is a `str`; it now says to return its text, `str(cursor)`, or `None` for the last page.
 - A `SecurityOptions(check=)` that returned neither why it refuses an address nor `None`, such as a `bool`, refused

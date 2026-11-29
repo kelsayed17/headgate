@@ -1052,7 +1052,10 @@ class SigningAuth(Auth):
         call made. Set only the headers and parameters this class declares, but for ``User-Agent``, ``Content-Type``
         and the ``Accept`` headers, which are never a credential and need no declaration; leave the ones that frame
         the request (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2. The client sets
-        the ``Content-Length`` of a body this rewrites; one set here must be that body's length.
+        the ``Content-Length`` of a body this rewrites; one set here must be that body's length. Once a body is
+        rewritten, ``request.stream = httpx2.ByteStream(body)``, ``request.content`` still holds the body as it was, so
+        sign the bytes written ("Rewriting the body" in the auth guide,
+        https://kelsayed17.github.io/headgate/auth/#rewriting-the-body).
         """
 
     def skips(self, request: httpx2.Request) -> bool:

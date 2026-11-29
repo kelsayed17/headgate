@@ -32,7 +32,7 @@ src/headgate/
   _options.py        CallPolicy, HttpOptions, Timeouts, IdempotencyKeys, Route
   _responses.py      Reader, Expect and the built-in readers
   _failures.py       the ClientError a failed exchange becomes
-  _auth.py           StaticHeaderAuth, QueryParamAuth, CachedTokenAuth
+  _auth.py           Auth, StaticHeaderAuth, BearerAuth, QueryParamAuth, SigningAuth, CachedTokenAuth, Minted
   _codec.py          the Codec protocol, and the readers and writers built on one
   _body.py, _request_body.py, _redirects.py, _middleware.py, _attempts.py, _deprecation.py, _view.py, _url.py,
   _user_agent.py, _curl.py, _sse.py
