@@ -14,7 +14,6 @@ them without declaring it.
 
 from __future__ import annotations
 
-import itertools
 from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, cast, override
 
 import httpx2
@@ -36,6 +35,7 @@ from headgate.errors import ForbiddenDestinationError
 from headgate.msgspec import reader
 from headgate.pagination import LinkHeader
 from headgate.testing import FakeTransport, Respond
+from tests.support.body_auths import NonceInBody, TokenInBody, UnframedNonceInBody, UnframedTokenInBody
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
@@ -255,59 +255,6 @@ def test_an_auth_that_stamps_a_cookie_is_refused_beside_a_cookie_jar() -> None:
         )
 
 
-class _NonceInBody(SigningAuth):
-    """A signer that puts a fresh nonce in every body, a GET's too, in place of one an earlier hop sent.
-
-    The body's new length goes with it, unless :attr:`frames` is off.
-    """
-
-    credential_headers: ClassVar = frozenset({"api-sign"})
-    frames: ClassVar = True
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._nonces = itertools.count(1700000000001)
-
-    @override
-    def sign(self, request: httpx2.Request, now: float) -> None:
-        form = request.content.partition(b"&")[2] if request.content.startswith(b"nonce=") else request.content
-        body = b"nonce=%d&%s" % (next(self._nonces), form)
-        request.stream = httpx2.ByteStream(body)
-        if self.frames:
-            request.headers["Content-Length"] = str(len(body))
-        request.headers["API-Sign"] = "sig"
-
-
-class _UnframedNonceInBody(_NonceInBody):
-    """The same signer, leaving a body it adds unframed: curl, which frames a body itself, sends it all the same."""
-
-    frames: ClassVar = False
-
-
-class _TokenInBody(CachedTokenAuth):
-    """A token sent as the form body's ``access_token`` (RFC 6750, section 2.2), declared as the parameter it is."""
-
-    credential_params: ClassVar = frozenset({"access_token"})
-    frames: ClassVar = True
-
-    @override
-    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
-        yield Minted("tok", 3600.0)
-
-    @override
-    def attach(self, request: httpx2.Request, token: str) -> None:
-        body = b"access_token=%s&%s" % (token.encode(), request.content)
-        request.stream = httpx2.ByteStream(body)
-        if self.frames:
-            request.headers["Content-Length"] = str(len(body))
-
-
-class _UnframedTokenInBody(_TokenInBody):
-    """The same token auth, leaving a body it adds unframed."""
-
-    frames: ClassVar = False
-
-
 async def test_a_signer_that_rewrites_or_adds_a_body_sets_its_length() -> None:
     """Take a ``sign`` that rewrites the body (an exchange's nonce in a form) or adds one: its new length follows it.
 
@@ -321,7 +268,7 @@ async def test_a_signer_that_rewrites_or_adds_a_body_sets_its_length() -> None:
         return httpx2.Response(200)
 
     fake = FakeTransport().reply("POST", "/orders", answer).reply("GET", "/balance", answer)
-    client = Client(base_url="https://api.example", auth=_NonceInBody(), http=HttpOptions(transport=fake))
+    client = Client(base_url="https://api.example", auth=NonceInBody(), http=HttpOptions(transport=fake))
     async with client:
         await client.post("orders", body=Raw(b"asset=XBT"), expect=RESPONSE)
         await client.get("balance", expect=RESPONSE)
@@ -332,12 +279,12 @@ async def test_a_signer_that_rewrites_or_adds_a_body_sets_its_length() -> None:
 @pytest.mark.parametrize(
     ("auth", "method", "status"),
     [
-        (_NonceInBody, "POST", 307),
-        (_NonceInBody, "POST", 308),
-        (_TokenInBody, "POST", 307),
-        (_TokenInBody, "POST", None),
-        (_UnframedNonceInBody, "GET", 307),
-        (_UnframedTokenInBody, "GET", None),
+        (NonceInBody, "POST", 307),
+        (NonceInBody, "POST", 308),
+        (TokenInBody, "POST", 307),
+        (TokenInBody, "POST", None),
+        (UnframedNonceInBody, "GET", 307),
+        (UnframedTokenInBody, "GET", None),
     ],
     ids=[
         "sign-307",
@@ -401,7 +348,7 @@ async def test_a_signer_signs_no_hop_to_an_origin_the_client_does_not_trust(
         .reply("POST", "https://partner.example/hook", 200)
         .reply("GET", "https://cdn.example/export", 200)
     )
-    async with Client(base_url="https://api.example", auth=_NonceInBody(), http=HttpOptions(transport=fake)) as client:
+    async with Client(base_url="https://api.example", auth=NonceInBody(), http=HttpOptions(transport=fake)) as client:
         if method == "POST":
             await client.post(url, body=Raw(b"asset=XBT"), expect=RESPONSE)
         else:
@@ -435,7 +382,7 @@ async def test_a_body_a_hook_rewrote_follows_a_redirect_that_drops_it_or_is_trus
         .reply("POST", location, 200)
     )
     http = HttpOptions(transport=fake, security=SecurityOptions(trusted_origins=trusted))
-    async with Client(base_url="https://api.example", auth=_TokenInBody(), http=http) as client:
+    async with Client(base_url="https://api.example", auth=TokenInBody(), http=http) as client:
         await client.post("orders", body=Raw(b"asset=XBT"), expect=RESPONSE)
 
     *_, moved = fake.calls

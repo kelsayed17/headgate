@@ -31,7 +31,7 @@ from headgate import (
 )
 from headgate.retry import Hedge
 from headgate.testing import FakeTransport, TestClock
-from tests.integration._support import client
+from tests.integration._support import BASE, client
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterator
@@ -226,6 +226,42 @@ async def test_a_hedge_can_be_read_by_middleware() -> None:
     await built.get("x", expect=nothing)
 
     assert middleware.read == [b"", b""]
+
+
+async def test_a_hedge_of_a_hop_a_redirect_led_to_answers_the_call() -> None:
+    """Hedge the slow hop a 302 led to, which httpx2 builds over the last hop's body, unread: the copy reads it."""
+    clock = TestClock()
+
+    async def slow(_request: httpx2.Request) -> httpx2.Response:
+        await clock.sleep(_SLOW)
+        return httpx2.Response(200)
+
+    fake = (
+        FakeTransport()
+        .reply("GET", "/v1/x", httpx2.Response(302, headers={"Location": f"{BASE}/y"}))
+        .reply("GET", "/v1/y", slow, 200)
+    )
+    with clock.install():
+        built = client(fake, policy=CallPolicy(retry=RetryPolicy(hedge=_HEDGE, budget=None)))
+
+    await built.get("x", expect=nothing)
+
+    assert [request.url.path for request in fake.calls] == ["/v1/x", "/v1/y", "/v1/y"]
+
+
+async def test_a_middleware_reads_the_body_a_307_sends_again() -> None:
+    """Read ``request.content`` on the hop a 307 led to, which carries the call's body again, unread."""
+    middleware = _ReadsContent()
+    fake = (
+        FakeTransport()
+        .reply("POST", "/v1/x", httpx2.Response(307, headers={"Location": f"{BASE}/y"}))
+        .reply("POST", "/v1/y", 201)
+    )
+
+    await client(fake, http=HttpOptions(), middleware=(middleware,)).post("x", body=Raw(_BODY), expect=nothing)
+
+    assert middleware.read == [_BODY, _BODY]
+    assert [request.content for request in fake.calls] == [_BODY, _BODY]
 
 
 @pytest.mark.parametrize("key", ["", "  "], ids=["empty", "blank"])

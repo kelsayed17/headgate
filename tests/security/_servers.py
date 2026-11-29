@@ -41,6 +41,7 @@ class Seen:
     headers: dict[str, str]
     server_name: str | None
     http_version: str
+    body: bytes = b""
 
 
 #: What a handler answers: the status, the headers and the body.
@@ -97,8 +98,8 @@ async def _serve_http1(
         request_line, *lines = head.decode("latin-1").split("\r\n")[:-2]
         method, path, _version = request_line.split(" ")
         headers = {key.lower(): value.strip() for key, _, value in (line.partition(":") for line in lines)}
-        await reader.readexactly(int(headers.get("content-length", "0")))
-        seen = Seen(method, path, headers, name, "HTTP/1.1")
+        received = await reader.readexactly(int(headers.get("content-length", "0")))
+        seen = Seen(method, path, headers, name, "HTTP/1.1", received)
         server.requests.append(seen)
         status, answer_headers, body = handler(seen)
         lines_out = [f"HTTP/1.1 {status} X", f"Content-Length: {len(body)}"]

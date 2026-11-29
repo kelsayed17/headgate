@@ -60,7 +60,7 @@ from headgate._failures import CallSite, loggable_url, mint_error, shorten, tran
 from headgate._url import redact_secrets, register_secret_params
 from headgate.errors import ClientConfigurationError
 from headgate.retry._policy import REPLAYABLE_BODY
-from headgate.security._credentials import BODY_STAMPED, CHAIN_ORIGIN, check_declarations
+from headgate.security._credentials import BODY_STAMPED, CHAIN_ORIGIN, check_declarations, sends_body
 
 __all__ = [
     "AUTH_HOP",
@@ -82,6 +82,7 @@ __all__ = [
     "refuse_auth_headers",
     "refuse_jar_cookie",
     "refuse_undeclared",
+    "settled",
     "stamped_names",
     "was_checked",
 ]
@@ -453,6 +454,9 @@ type Stamped = tuple[frozenset[str], bytes, tuple[tuple[str, ...], ...], object]
 #: The headers that frame a request, in one order, so a hook's change to any of them is seen.
 _FRAMING_ORDER: Final = tuple(sorted(FRAMING))
 
+#: Where ``Content-Length`` falls in :data:`_FRAMING_ORDER`.
+_CONTENT_LENGTH: Final = _FRAMING_ORDER.index("content-length")
+
 
 def stamped_names(request: httpx2.Request) -> Stamped:
     """Return what :func:`refuse_undeclared` compares *request* against after a hook stamps it."""
@@ -473,7 +477,7 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
     now = tuple(tuple(request.headers.get_list(name)) for name in _FRAMING_ORDER)
     changed = [name for name, was, is_ in zip(_FRAMING_ORDER, framing, now, strict=True) if was != is_]
     # A body the hook rewrote (a fresh nonce in a form) carries its new length; beside a chunked body, HTTP forbids it.
-    if changed == ["content-length"] and "transfer-encoding" not in request.headers:
+    if changed == ["content-length"] and "transfer-encoding" not in request.headers and request.stream is not stream:
         changed = []
     if changed:
         msg = (
@@ -500,6 +504,35 @@ def refuse_undeclared(auth: Auth, hook: str, request: httpx2.Request, before: St
         raise TypeError(msg)
 
 
+async def settled(auth: Auth, hook: str, request: httpx2.Request, before: Stamped) -> httpx2.Request:
+    """Return *request* as it goes on once *hook* ran: itself, or a copy holding the body the hook wrote.
+
+    httpx2 keeps a request's body twice, as the ``stream`` a transport sends and the ``content`` it read when the
+    request was built, and a hook that rewrites the body replaces only the stream. The copy holds the hook's body as
+    both, so a hedge and a middleware that copy the request send what the hook wrote, under its ``Content-Length``,
+    which the client sets, so a hook need not. A chunked body streams as the hook left it. *before* is
+    :func:`stamped_names` of *request* before the hook ran.
+
+    :raises TypeError: when the hook set a ``Content-Length`` other than the length of the body it wrote.
+    """
+    framing, stream = before[2], before[3]
+    if request.stream is stream or "transfer-encoding" in request.headers:
+        return request
+    copy = httpx2.Request(
+        request.method, request.url, headers=request.headers, stream=request.stream, extensions=request.extensions
+    )
+    length = str(len(await copy.aread()))
+    declared = tuple(copy.headers.get_list("content-length"))
+    if declared not in {(), framing[_CONTENT_LENGTH], (length,)}:
+        msg = (
+            f"{type(auth).__name__}.{hook} set Content-Length {', '.join(declared)}, but the body it wrote is {length} "
+            "bytes: leave Content-Length out, and the client sets it"
+        )
+        raise TypeError(msg)
+    copy.headers["Content-Length"] = length
+    return copy
+
+
 def refuse_moved(auth: Auth, hook: str, request: httpx2.Request, origin: httpx2.Origin) -> None:
     """Raise ``TypeError`` when *hook* moved *request* off *origin*, the one it was vetted for and is signed to reach.
 
@@ -522,6 +555,11 @@ def _carries(auth: Auth, request: httpx2.Request) -> bool:
     return any(name in request.headers for name in auth.credential_headers) or any(
         name in params for name in auth.credential_params
     )
+
+
+def _reached(auth: Auth, request: httpx2.Request) -> bool:
+    """Return whether *request* went out with *auth*'s credential: a name it declares, or a body its hook rewrote."""
+    return _carries(auth, request) or (BODY_STAMPED in request.extensions and sends_body(request))
 
 
 def _takes_a_carried_credential_for_the_callers(auth: Auth) -> bool:
@@ -789,8 +827,8 @@ class SigningAuth(Auth):
         would send it to an origin the client does not trust raises :class:`~headgate.errors.ForbiddenDestinationError`
         before it is sent. Set only the headers and parameters this class declares, but for ``User-Agent``,
         ``Content-Type`` and the ``Accept`` headers, which are never a credential and need no declaration; leave the
-        ones that frame the request (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2,
-        but for the ``Content-Length`` of a body this rewrites.
+        ones that frame the request (``Host``, ``Connection``, ``Content-Length``, ``Transfer-Encoding``) to httpx2.
+        The client sets the ``Content-Length`` of a body this rewrites; one set here must be that body's length.
         """
 
     def skips(self, request: httpx2.Request) -> bool:
@@ -810,7 +848,7 @@ class SigningAuth(Auth):
         response = yield request
         # A 401 to a hop sent unsigned (one to an origin the credential guard does not trust) judged no signature, so it
         # is not re-sent.
-        if response.status_code == httpx2.codes.UNAUTHORIZED and _carries(self, response.request):
+        if response.status_code == httpx2.codes.UNAUTHORIZED and _reached(self, response.request):
             await _drop_body(response)
             yield request
 
@@ -1190,8 +1228,8 @@ class CachedTokenAuth[TokenT = str](Auth):
 
         An override declares the headers it sets in :attr:`credential_headers`. The default sends a ``str`` token as
         ``Authorization: Bearer <token>``, and raises ``TypeError`` for any other, before setting anything: a token of
-        another type is attached by an override. One that puts the token in the body sets the body's new
-        ``Content-Length``, and that body goes to a trusted origin only: a hop to another that would carry it raises
+        another type is attached by an override. One that puts the token in the body leaves its ``Content-Length`` to
+        the client, and that body goes to a trusted origin only: a hop to another that would carry it raises
         :class:`~headgate.errors.ForbiddenDestinationError` before it is sent.
         """
         if not isinstance(token, str):
@@ -1360,7 +1398,8 @@ class CachedTokenAuth[TokenT = str](Auth):
             before = stamped_names(request)
             self.attach(request, token)
             refuse_undeclared(self, "attach", request, before)
-            response = yield request
+            sent = await settled(self, "attach", request, before)
+            response = yield sent
             # ``rejected`` is set only after the first 401, so this re-sends at most once. A 401 to a request the token
             # never reached (the credential guard withheld it from an untrusted origin, or httpx2 from a cross-origin
             # redirect) judged no token, so it rejects none.
@@ -1405,7 +1444,7 @@ class CachedTokenAuth[TokenT = str](Auth):
         if (
             response.status_code != httpx2.codes.UNAUTHORIZED
             or rejected is not None
-            or not _carries(self, response.request)
+            or not _reached(self, response.request)
             or self._is_fresh(token)
         ):
             return False

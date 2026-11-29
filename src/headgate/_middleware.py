@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Protocol, override
 
 import httpx2
 
-from headgate._auth import SIGNER_EXT, SigningAuth, refuse_moved, refuse_undeclared, stamped_names
+from headgate._auth import SIGNER_EXT, SigningAuth, refuse_moved, refuse_undeclared, settled, stamped_names
 from headgate._core import CredentialCarrier
 from headgate.security._transport import VETTED_ORIGIN
 
@@ -105,12 +105,13 @@ class MiddlewareTransport(httpx2.AsyncBaseTransport):
                 auth, wall_clock, trusts = signer
                 # A hop to an origin the guard does not trust goes unsigned, as the guard would send it.
                 if request.extensions.get(SIGNER_EXT) is auth and trusts(request):
-                    # A hedge's copy and a redirect hop are new requests over the body the flow buffered: read it again.
+                    # A request a middleware built over a stream comes unread: read it, for sign's request.content.
                     await request.aread()
                     before, origin = stamped_names(request), httpx2.Origin(request.url)
                     auth.sign(request, wall_clock())
                     refuse_undeclared(auth, "sign", request, before)
                     refuse_moved(auth, "sign", request, origin)
+                    request = await settled(auth, "sign", request, before)
             for guard in guards:
                 await guard(request)
             # Vetted again unless the guard admitted this very origin: a request a middleware moved, or built afresh

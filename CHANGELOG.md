@@ -6,6 +6,26 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Fixed
+
+- A hedge of a hop a redirect led to, and a middleware that reads `request.content` on one, raised httpx2's
+  `RequestNotRead`: httpx2 builds the hop over the last hop's body without reading it. Each hop's in-memory body is
+  read as it enters the retry layer, so a hedged call that follows a redirect is answered, and a middleware reads the
+  body a 307 or 308 sends again, as the configuration guide says it may.
+- A body a `CachedTokenAuth`'s `attach` rewrote (a token in the form) was sent as it was before `attach` ran, under the
+  length `attach` set, by a hedge and by a middleware that copies the request from `request.content`: httpx2 keeps a
+  request's body twice, and a hook that rewrites it replaces only the stream. A request a hook rewrote goes on as a
+  copy holding the hook's body as both, an attempt a `SigningAuth` signed included, so a transport that reads
+  `request.content` also sees what is sent.
+- A body a hook rewrote without its `Content-Length` went out under the old one, which the default transport refused
+  with h11's own `LocalProtocolError`, outside headgate's errors (curl sent it all the same). The client sets it now, so
+  a hook need not. A hook that sets another length than its body's raises `TypeError` naming the hook and both
+  lengths, and one that changes the `Content-Length` of a body it leaves alone raises `TypeError`, before anything is
+  sent.
+- A credential carried only in the body was never sent again after a 401: a `CachedTokenAuth` whose `attach` puts the
+  token in the form kept the rejected token until it was due for refresh, and a `SigningAuth` that signs in the body
+  gave the 401 to the caller. Each re-sends once, as for a credential in a header.
+
 ## [0.13.0] - 2026-11-28
 
 The second pass over the public API, and a breaking release with no aliases: every entry under **Changed** and

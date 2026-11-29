@@ -169,8 +169,8 @@ class ExchangeAuth(SigningAuth):
   `TypeError` naming it, before the request is sent; the same holds for a `CachedTokenAuth`'s `attach`. A header that
   is never a credential (`User-Agent`, `Content-Type`, the `Accept` headers) needs no declaration, and one that frames
   the request (`Host`, `Connection`, `Content-Length`, `Transfer-Encoding`) is httpx2's: setting or changing it raises
-  `TypeError`, but for the `Content-Length` of a body `sign` rewrites (a fresh nonce in a form) on a request that is
-  not chunked. `sign` signs a hop to `base_url`'s origin or a trusted one, and runs again on each redirect hop there,
+  `TypeError`. The client sets the `Content-Length` of a body `sign` rewrites (a fresh nonce in a form); a `sign` that
+  sets one itself sets that body's length, or raises `TypeError` saying both. `sign` signs a hop to `base_url`'s origin or a trusted one, and runs again on each redirect hop there,
   over the body as it left it, so one that rewrites the body replaces what it added before rather than adding to it. A
   hop to any other origin goes out unsigned, with the body it had; one that would send there again a body `sign`
   rewrote (a 307 or 308) raises `ForbiddenDestinationError` before it is sent, since the
@@ -274,8 +274,8 @@ endpoint. The API host's breaker records nothing for it.
   `attach` must keep `authorization` in its declaration, or the class definition fails: a 401 re-mints only for a
   request that carried a declared name. The parameters are withheld from untrusted origins like the headers, a 401 to a
   request carrying one re-mints, and error messages redact them. An `attach` that puts the token in the form body (an
-  `access_token` field) sets the body's new `Content-Length`, and that body goes to a trusted origin only, as a
-  signer's does.
+  `access_token` field) leaves its `Content-Length` to the client, as a `sign` does, a 401 to a request whose body
+  carried the token re-mints, and that body goes to a trusted origin only, as a signer's does.
 - `skips(request)` says a request needs no token (by default, one that already carries a token header or parameter).
 - `mint`, `attach` and `skips` are the hooks. The flow, `async_auth_flow`, and `reject_credential_rotation` are final:
   a subclass that overrides either fails when it is defined, and ty reports `override-of-final-method`. A header every

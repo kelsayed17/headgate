@@ -198,7 +198,7 @@ class CredentialGuard:
             _remove(request, self._middleware_headers, self._middleware_params)
         if not self.trusts(request):
             stamped = request.extensions.get(BODY_STAMPED)
-            if stamped and _sends_body(request):
+            if stamped and sends_body(request):
                 msg = (
                     f"refused to send {origin_text(origin)} the body {stamped} rewrote: the guard takes a credential "
                     "off an origin it does not trust from the headers and the query, never from a body. Trust the "
@@ -218,7 +218,7 @@ class CredentialGuard:
                 httpx2.Cookies(self._cookie_jar).set_cookie_header(request)
 
 
-def _sends_body(request: httpx2.Request) -> bool:
+def sends_body(request: httpx2.Request) -> bool:
     """Return whether *request* sends a body: its stream is anything but an empty ``httpx2.ByteStream``.
 
     Its framing headers do not tell: curl frames the stream itself, so a body a hook wrote with no ``Content-Length``
