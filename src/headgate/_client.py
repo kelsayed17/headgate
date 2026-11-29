@@ -1305,13 +1305,10 @@ class Client:
 
         It is retryable as the call stands (:meth:`_reported` holds every error to that), not by the retry layer's
         verdict on the last attempt it judged, which may be an earlier hop's: a request hook's failure on a redirect's
-        hop (the SSRF guard's lookup of its host) comes before any attempt of that hop, which wrote nothing. A request
-        an auth flow sent for itself is judged by its own sends too, since it may be the call's own, rebuilt: one the
-        server may have taken is not retryable.
+        hop (the SSRF guard's lookup of its host) comes before any attempt of that hop, which wrote nothing. A mint's
+        hop is never the call's request, so what it sent leaves the call as it was.
         """
-        if isinstance(exc, httpx2.RequestError) and (mint_failure := mint_hop_failure(exc)) is not None:
-            if not self._safe_to_send_again(CallContext.of(exc.request), exc.request):
-                vars(mint_failure)["_retryable"] = False
+        if (mint_failure := mint_hop_failure(exc)) is not None:
             return mint_failure
         # The attempt that failed is the call's last: a failure raised before it reached the network tested no origin.
         # shortcut: a request hook's failure on a later hop (the SSRF guard's lookup of a redirect target) reads the

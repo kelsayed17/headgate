@@ -202,9 +202,8 @@ token request answered 429 or 503 was re-sent only if it carried an idempotency 
 [auth](auth.md#cachedtokenauth)). Whether a call that is not retryable may still have been processed is
 [`sent`](errors.md#what-every-error-carries). Like any error a call raises, a token mint's is retryable only while
 sending the call again is safe as it stands: once a send of a POST may have been processed (a 503 under the policy's
-key, a 303 that took it), the failure of its re-mint, or of an auth flow's own exchange after it, is not. A request an
-auth flow sends for itself is judged by its own sends too, since it may be the call's own request, rebuilt: one that
-wrote its body and lost its connection is not retryable, a token request's included.
+key, say), the failure of its re-mint is not. A mint's hop is never the call's request, so what it sent leaves the call
+as it was: a GET whose token request lost its connection after writing it is retryable.
 
 ## Attempt history
 

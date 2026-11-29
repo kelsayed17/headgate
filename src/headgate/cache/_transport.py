@@ -62,6 +62,7 @@ from headgate._core import CacheChecked, CacheOutcome, CallContext, Slot, keep_d
 from headgate.cache._credentials import CredentialScope
 from headgate.cache._policy import Partition, caches_request, stores_status
 from headgate.retry._policy import NETWORK_ERRORS, RETRY_POLICY
+from headgate.security._credentials import sends_body
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Generator
@@ -703,7 +704,9 @@ class ResilientCacheTransport(AsyncCacheTransport):
     HEAD takes a body, a stream's included, so this is a defense, and it holds on every hop of the call, whatever
     method a middleware sends it with. **Nor is any hop of an unsafe call** (a POST, PUT, PATCH or DELETE, with a body
     or without): the GET a 303 makes of it reads what the write changed, which a cache invalidates (RFC 9111 section
-    4.4), so it is fetched fresh, never looked up or stored.
+    4.4), so it is fetched fresh, never looked up or stored. **Nor is any request that reaches this layer with a body**
+    (:func:`~headgate.security._credentials.sends_body`), whoever wrote it: one a middleware added to a GET the call
+    sent without one is part of what the request asks, which its URL does not say.
     """
 
     def __init__(
@@ -735,9 +738,10 @@ class ResilientCacheTransport(AsyncCacheTransport):
         if self._ttl is not None:
             stamp_ttl(request, self._ttl, keep=True)
         context = CallContext.find(request)
-        uncached = context is not None and bool(
-            context.get(UNCACHED) or context.get(HAS_BODY) or context.info.method.upper() not in _SAFE_METHODS
-        )
+        uncached = (
+            context is not None
+            and bool(context.get(UNCACHED) or context.get(HAS_BODY) or context.info.method.upper() not in _SAFE_METHODS)
+        ) or sends_body(request)
         # A Range asks for part of a body, which no stored whole one answers and whose 206 is never stored.
         if (
             uncached

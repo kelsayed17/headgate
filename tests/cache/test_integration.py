@@ -176,6 +176,40 @@ async def test_a_query_a_middleware_sends_as_a_get_is_not_cached_by_its_url(stor
     assert hits == [b'{"q":"apples"}', b'{"q":"oranges"}']
 
 
+class _QueryIntoBody:
+    """A middleware that moves a GET's query into a body it adds, for a search API that takes a GET with a body."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Send *request* with its query as a JSON body, and no query."""
+        body = json.dumps(dict(request.url.params)).encode()
+        moved = httpx2.Request(
+            "GET",
+            request.url.copy_with(query=None),
+            headers=request.headers,
+            content=body,
+            extensions=request.extensions,
+        )
+        return await call_next(moved)
+
+
+async def test_a_body_a_middleware_adds_to_a_get_keeps_it_out_of_the_cache(storage: AsyncSqliteStorage) -> None:
+    """Neither look up nor store a request that reaches the cache with a body: its URL does not say what it asks."""
+    fake = FakeTransport().reply("GET", "/series/search", lambda request: httpx2.Response(200, content=request.read()))
+    client = Client(
+        base_url="https://x",
+        policy=CallPolicy(cache=HttpCache(storage=storage, ttl=None), rate=Rate.per_second(1000)),
+        http=HttpOptions(transport=fake),
+        middleware=(_QueryIntoBody(),),
+    )
+
+    hits = [await client.get("/series/search", expect=as_bytes, params={"q": q}) for q in ("apples", "oranges")]
+
+    assert hits == [b'{"q": "apples"}', b'{"q": "oranges"}']
+
+
 async def test_cache_miss_distinct_url_refetches(storage: AsyncSqliteStorage) -> None:
     """Distinct query params are distinct cache keys, so each reaches the network."""
     base = _CountingTransport()

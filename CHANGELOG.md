@@ -122,14 +122,13 @@ change the public API; such changes are listed under **Changed** and **Removed**
   it elsewhere, say no server took it, so a send after one is judged as the call's earlier sends left it: a POST
   whose re-send, or whose send to the new URI, failed before writing anything stays retryable, a new URI whose host
   the SSRF guard's lookup could not resolve included.
-- A token mint's failure, or an auth flow's own exchange's, was `retryable` whatever the call had sent before it: a
-  POST keyed by `IdempotencyKeys()` answered 503, then, re-sent under its key, 401, whose re-mint could not connect or
-  got the token endpoint's 503, raised a `TransportError` or an `UpstreamStatusError` that was retryable, as did a
-  POST a 303 took whose GET's 401 started an exchange that could not connect, so rescheduling the call repeated the
-  write. Every error a call raises is now retryable only while sending the call again is safe as it stands: no send
-  of it may have been processed, or its method is idempotent, or it carries a key you gave it. A request an auth flow
-  sends for itself is judged by its own sends too, since it may be the call's own request, rebuilt: one the server may
-  have taken, which wrote its body and lost its connection, is not retryable, a token request's included.
+- A `CachedTokenAuth` re-mint's failure was `retryable` whatever the call had sent before it: a POST keyed by
+  `IdempotencyKeys()` answered 503, then, re-sent under its key, 401, whose re-mint could not connect or got the token
+  endpoint's 503, raised a `TransportError` or an `UpstreamStatusError` that was retryable, so rescheduling the call
+  repeated the write. Every error a call raises is now retryable only while sending the call again is safe as it stands,
+  whichever layer raised it: no send of it may have been processed, or its method is idempotent, or it carries a key you
+  gave it. A mint's hop is never the call's request, so what it sent leaves the call as it was: a GET whose token
+  request lost its connection after writing it stays retryable, as does a POST nothing of which was sent.
 - A one-shot request body's limits followed the call past a redirect that turned it into a GET, which carries no body:
   for a POST of `Raw(chunks())` answered 303, a 503 to the GET was not re-sent (`the request body is a one-shot stream,
   so it is not sent again`), and a 307 answering the GET was not followed (`did not follow the 307 redirect: it asks
@@ -141,6 +140,10 @@ change the public API; such changes are listed under **Changed** and **Removed**
   or stored: what it reads is what the write changed, which a cache invalidates (RFC 9111 section 4.4), so it is
   fetched fresh. A call given a body stays out of the cache on every hop, as it did, whatever method a middleware
   sends it with.
+- A body a middleware added to a GET the call sent without one (moving the query into a JSON body, for a search API that
+  takes a GET with a body) was cached by the URL alone, as in 0.14.0, so a search for oranges was answered from the
+  entry the search for apples had stored. A request that reaches the cache with a body is now neither looked up nor
+  stored, whoever wrote the body.
 
 ## [0.14.0] - 2026-11-29
 

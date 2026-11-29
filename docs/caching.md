@@ -42,7 +42,9 @@ statuses=frozenset({200}))`:
   `get()`, `head()` and a GET or HEAD `stream()` take no `body=`, and a call given one goes straight to the network,
   never looked up or stored, on every hop and whatever method a middleware sends it with. Nor is any hop of a call
   whose method is unsafe (a POST, PUT, PATCH or DELETE, with a body or without): the GET a 303 makes of it reads what
-  the write changed, which a cache invalidates (RFC 9111 section 4.4), so it is fetched fresh.
+  the write changed, which a cache invalidates (RFC 9111 section 4.4), so it is fetched fresh. Nor is any request
+  that reaches the cache with a body, whoever wrote it: a body a middleware adds to a GET the call sent without one is
+  part of what it asks, which its URL does not say.
 - **`statuses` names 2xx statuses other than 206 only.** hishel stores no other response, and a 206 holds part of a
   body; any other status raises `ValueError`, rather than being accepted and never stored.
 - **A request the three do not name is sent straight past hishel**: never looked up, never stored. A cache shows

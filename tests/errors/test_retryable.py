@@ -478,23 +478,6 @@ class _ReAuthenticates(Auth):
             yield request
 
 
-class _Rebuilds(Auth):
-    """An auth of one's own that sends the call's request rebuilt, without the call's extensions."""
-
-    credential_headers: ClassVar = frozenset({"x-api-key"})
-    credential_params: ClassVar = frozenset[str]()
-
-    @override
-    def credential_identity(self) -> bytes:
-        return b"key"
-
-    @override
-    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        headers = request.headers.copy()
-        headers["X-Api-Key"] = "key"
-        yield httpx2.Request(request.method, request.url, headers=headers, content=request.content)
-
-
 def _over(network: FaultyTransport, auth: Auth, policy: CallPolicy | None = None) -> Client:
     """Return a client with *auth* over *network*, re-sending once without waiting unless *policy* says otherwise."""
     return Client(
@@ -545,20 +528,20 @@ async def test_a_401_after_a_303_took_the_post_ends_the_flow_before_its_own_exch
     ]
 
 
-async def test_a_rebuilt_post_the_server_took_before_the_connection_dropped_is_not_retryable() -> None:
-    """Judge a request an auth flow sent for itself by its own sends too: this one is the call's POST, rebuilt."""
-    network = FaultyTransport(schedule=[DropMidBody(after_bytes=1_000_000)])
-
-    error = await _raised(_over(network, _Rebuilds()).post("orders", expect=nothing, body=_ORDER))
-
-    assert type(error) is TransportError
-    assert error.retryable is False
-
-
+@pytest.mark.parametrize(
+    "hop",
+    [
+        pytest.param(ConnectFail(), id="refused"),
+        pytest.param(DropMidBody(after_bytes=1_000_000), id="dropped-after-writing"),
+    ],
+)
 @pytest.mark.parametrize("method", ["GET", "POST"])
-async def test_a_mint_hop_refused_before_anything_of_the_call_was_sent_stays_retryable(method: str) -> None:
-    """Say a call whose mint could not connect is retryable, whatever its method: nothing of it was sent."""
-    client = _over(FaultyTransport(schedule=[ConnectFail(), ConnectFail()]), _MintsByHop())
+async def test_a_mint_hops_failure_before_anything_of_the_call_was_sent_stays_retryable(method: str, hop: Step) -> None:
+    """Say a call whose mint failed is retryable, whatever its method and whatever the hop sent: nothing of it was.
+
+    A mint's hop is never the call's request, so a token request the server may have taken leaves the call as it was.
+    """
+    client = _over(FaultyTransport(schedule=[hop, hop]), _MintsByHop())
 
     call = (
         client.get("orders", expect=nothing) if method == "GET" else client.post("orders", expect=nothing, body=_ORDER)
