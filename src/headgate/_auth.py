@@ -59,7 +59,7 @@ from headgate._core import (
     type_text,
 )
 from headgate._errors import ClientError
-from headgate._failures import CallSite, loggable_url, mint_error, shorten, transport_error
+from headgate._failures import CallSite, loggable_url, mint_error, reader_misuse, shorten, transport_error
 from headgate._url import redact_secrets, register_secret_params, with_query_pairs
 from headgate.errors import ClientConfigurationError, ResponseParseError
 from headgate.retry._policy import REPLAYABLE_BODY
@@ -282,14 +282,31 @@ async def _read_hop(response: httpx2.Response, source: str) -> httpx2.Response:
     return response
 
 
-def _prepare_hop(hop: httpx2.Request, call: httpx2.Request, source: str) -> None:
-    """Mark *hop*, a request a mint flow yielded for *call*, as *source*'s auth hop, and give it the call's timeouts.
+def _prepare_hop(hop: object, call: httpx2.Request, source: str) -> httpx2.Request:
+    """Return *hop*, a step *source*'s mint flow yielded for *call* before its ``Minted``, marked as its auth hop.
 
     The marks are :data:`AUTH_HOP` and the :data:`~headgate.security.CHAIN_ORIGIN` the credential guard trusts for the
     hop. A hop that sets no ``timeout`` extension of its own takes the call's: a request built by hand has none, and a
     token host that never answered would hold the call, and the mint's lock, until the deadline. Either way the hop's
     timeouts are cut to the time the call's deadline leaves.
+
+    :raises TypeError: for a step that is no request (the token alone, or a tuple of it and its lifetime), named by its
+        type alone, since it may be the token.
+    :raises ValueError: for a hop to a relative URL: httpx2 sends a hop as it is, not joined onto ``base_url``.
     """
+    if not isinstance(hop, httpx2.Request):
+        msg = (
+            f"{source}.mint yields each request the exchange needs, then Minted(token, lifetime) (got {named(hop)}): "
+            "wrap the token and the seconds it lives in Minted"
+        )
+        raise TypeError(msg)
+    if not hop.url.is_absolute_url:
+        msg = (
+            f"{source}.mint yielded a request to a relative URL, {loggable_url(str(hop.url))}: a hop needs an absolute "
+            "URL, since it is sent as it is, not joined onto base_url, so write the token endpoint's in full, such as "
+            "https://login.example/token"
+        )
+        raise ValueError(msg)
     extensions = {**hop.extensions, AUTH_HOP: True, _MINTED_BY: source, CHAIN_ORIGIN: origin_text(hop.url.origin)}
     timeout = call.extensions.get("timeout")
     if "timeout" not in extensions and isinstance(timeout, dict):
@@ -298,6 +315,7 @@ def _prepare_hop(hop: httpx2.Request, call: httpx2.Request, source: str) -> None
     context = CallContext.find(call)
     if context is not None:
         context.fit_timeouts(hop)
+    return hop
 
 
 class Auth(httpx2.Auth, ABC):
@@ -315,7 +333,9 @@ class Auth(httpx2.Auth, ABC):
     third-party auth is wrapped in a subclass that declares its names, and a fixed header is a
     :class:`StaticHeaderAuth`. A subclass that leaves a member out cannot be built, and one whose declaration is a
     class attribute is checked when it is defined: each must be a ``frozenset`` of names, not all of them one character
-    long, as ``frozenset("X-Api-Key")`` is. A declaration through a property is checked when a client is built.
+    long, as ``frozenset("X-Api-Key")`` is. A declaration through a property is checked when a client is built. Its
+    ``async_auth_flow`` must be an async generator function, checked when it is defined, and its identity ``bytes``,
+    checked when it is read.
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
@@ -323,7 +343,8 @@ class Auth(httpx2.Auth, ABC):
 
         Refuse an ``auth_flow`` override too, below one of headgate's own ``async_auth_flow``: a client runs only
         ``async_auth_flow``, and headgate's never calls ``auth_flow``. An ``async_auth_flow`` of your own may drive
-        ``auth_flow``, so one below it is yours to override. It marks *cls* as checked, so a class below a base
+        ``auth_flow``, so one below it is yours to override; one that is not an async generator function is refused,
+        since httpx2 cannot drive it. It marks *cls* as checked, so a class below a base
         whose ``__init_subclass__`` skips ``super()``, and so escapes every check here and in ``SigningAuth`` and
         ``CachedTokenAuth``, is refused by ``Client()``.
         """
@@ -341,6 +362,8 @@ class Auth(httpx2.Auth, ABC):
                 "never calls: a header computed per request belongs in a SigningAuth's sign()"
             )
             raise TypeError(msg)
+        _check_flow(cls)
+        _check_identity(cls)
         setattr(cls, _CHECKED, True)
 
     @property
@@ -441,22 +464,72 @@ def _refuse_async_hooks(cls: type, base: type, *hooks: str) -> None:
             raise TypeError(msg)
 
 
+def _not_async_generator(function: object) -> str | None:
+    """Return what *function* is when it is not an async generator function, or ``None`` when it is one or abstract."""
+    if getattr(function, "__isabstractmethod__", False) or inspect.isasyncgenfunction(function):
+        return None
+    if inspect.iscoroutinefunction(function):
+        return "coroutine function"
+    if inspect.isgeneratorfunction(function):
+        return "generator function"
+    return "plain function"
+
+
 def _check_mint(cls: type[CachedTokenAuth[Any]]) -> None:
     """Refuse a ``mint`` *cls* defines that is not an async generator function, which the flow alone can drive."""
-    mint = cls.mint
-    if getattr(mint, "__isabstractmethod__", False) or inspect.isasyncgenfunction(mint):
+    if (kind := _not_async_generator(cls.mint)) is not None:
+        msg = (
+            f"{cls.__name__}.mint is a {kind}: write async def mint(self, request): ... yield Minted(token, lifetime), "
+            "an async generator that yields each request the exchange needs and ends with the Minted"
+        )
+        raise TypeError(msg)
+
+
+def _check_flow(cls: type[Auth]) -> None:
+    """Refuse an ``async_auth_flow`` *cls* runs that is not an async generator function, which httpx2 alone can drive.
+
+    httpx2's own drives ``auth_flow``, so a class that writes neither, or only ``auth_flow``, passes. One below a flow
+    headgate keeps final is left to that base's refusal of the override (:func:`_refuse_final_overrides`).
+    """
+    kind = _not_async_generator(cls.async_auth_flow)
+    finals = (getattr(vars(klass).get("async_auth_flow"), "__final__", False) for klass in cls.__mro__[1:])
+    if kind is not None and not any(finals):
+        msg = (
+            f"{cls.__name__}.async_auth_flow is a {kind}: write async def async_auth_flow(self, request): ... yield "
+            "request, an async generator that yields each request to send, as httpx2 drives it"
+        )
+        raise TypeError(msg)
+
+
+#: The method an auth names its credential with, which :func:`_check_identity` holds to returning ``bytes``.
+_IDENTITY: Final = "credential_identity"
+
+
+def _check_identity(cls: type[Auth]) -> None:
+    """Hold the ``credential_identity`` *cls* takes to returning ``bytes``, which a client's cache hashes.
+
+    Only a client with a cache reads the identity, when it is built, so a ``str`` (the key as text) or ``None`` was
+    taken until a cache was added, and then failed inside the hash. *cls* wraps the one it takes, its own or one from a
+    base that is no checked auth; ``functools.wraps`` copies an abstract one's mark, so it stays abstract.
+    """
+    owner = next(klass for klass in cls.__mro__ if _IDENTITY in vars(klass))
+    written = vars(owner)[_IDENTITY]
+    if vars(owner).get(_CHECKED) or not inspect.isfunction(written):
         return
-    if inspect.iscoroutinefunction(mint):
-        kind = "coroutine function"
-    elif inspect.isgeneratorfunction(mint):
-        kind = "generator function"
-    else:
-        kind = "plain function"
-    msg = (
-        f"{cls.__name__}.mint is a {kind}: write async def mint(self, request): ... yield Minted(token, lifetime), "
-        "an async generator that yields each request the exchange needs and ends with the Minted"
-    )
-    raise TypeError(msg)
+
+    @functools.wraps(written)
+    def credential_identity(self: Auth) -> bytes:
+        identity = written(self)
+        if not isinstance(identity, bytes):
+            # Its type alone: the identity is the credential's secret material.
+            msg = (
+                f"{type(self).__name__}.credential_identity returns bytes, the credential's secret material, such as "
+                f"key.encode() (got {named(identity)})"
+            )
+            raise TypeError(msg)
+        return identity
+
+    setattr(cls, _IDENTITY, credential_identity)
 
 
 #: What a request carries before a hook stamps it: its header names (lower case, as httpx2 keys them), its raw query,
@@ -1044,7 +1117,8 @@ class Minted[TokenT]:
 
         A token that is not a ``str`` is left to the ``attach`` that sends it.
 
-        :raises TypeError: for a lifetime that is not a number, a ``bool`` included.
+        :raises TypeError: for a lifetime that is not a number, a ``bool`` included: the mint's own mistake, which a
+            mint raises as it is, where a ``ValueError`` here fails it as an unreadable token response.
         :raises ValueError: for an empty or blank ``str`` token (a token endpoint's empty ``access_token``), which would
             be sent as ``Bearer `` alone; and for a lifetime not above 0, NaN included.
         """
@@ -1053,7 +1127,11 @@ class Minted[TokenT]:
             msg = "Minted takes a token that is not empty or blank: is the value it was read from set?"
             raise ValueError(msg)
         wanted = "the seconds the token lives, a number above 0"
-        check_number("Minted(lifetime=)", self.lifetime, wanted)
+        try:
+            check_number("Minted(lifetime=)", self.lifetime, wanted)
+        except TypeError as refused:
+            # A value the endpoint sent is judged below; one of another type is the mint's to convert, not unreadable.
+            raise reader_misuse(str(refused)) from None
         if not self.lifetime > 0:
             msg = f"Minted(lifetime=) takes {wanted} (got {self.lifetime!r})"
             raise ValueError(msg)
@@ -1226,6 +1304,32 @@ def _check_margin(cls: type[CachedTokenAuth[Any]]) -> None:
         raise ValueError(msg)
 
 
+@final
+class _ClassMargin(float):
+    """A :class:`CachedTokenAuth` subclass's checked ``refresh_margin``, which an instance cannot set.
+
+    The cache reads the class's margin, so one an instance set was never read. A ``float``, so the class attribute is
+    still the number its annotation says, and a data descriptor, so an instance's assignment reaches :meth:`__set__`.
+    """
+
+    __slots__ = ()
+
+    def __get__(self, instance: object, owner: type | None = None) -> float:
+        """Return the margin, read from the class or an instance."""
+        del instance, owner
+        return self
+
+    def __set__(self, instance: object, value: object) -> None:
+        """Refuse a margin *instance* sets, saying to set it on the class."""
+        del value
+        msg = (
+            f"{type(instance).__name__}.refresh_margin is read from the class, so a margin an instance sets would "
+            "never be read: set it on the class, as refresh_margin: ClassVar = 30.0, or refresh_margin = 30.0 in the "
+            "class body"
+        )
+        raise AttributeError(msg)
+
+
 class CachedTokenAuth[TokenT = str](Auth):
     """Bearer auth for providers that mint a short-lived token over the network.
 
@@ -1322,7 +1426,7 @@ class CachedTokenAuth[TokenT = str](Auth):
     credential_params: ClassVar[frozenset[str]] = frozenset[str]()
 
     #: Seconds before a token expires that it is re-minted, at half its life when that is shorter. A subclass sets its
-    #: own as a class attribute, checked when the class is defined (:func:`_check_margin`).
+    #: own as a class attribute, checked when the class is defined (:func:`_check_margin`); an instance cannot.
     refresh_margin: ClassVar[float] = 120.0
 
     # -- Subclass contract ---------------------------------------------------
@@ -1333,7 +1437,7 @@ class CachedTokenAuth[TokenT = str](Auth):
         When a subclass overrides :meth:`attach`, that class or one below it must declare :attr:`credential_headers` or
         :attr:`credential_params`, not both empty; when it keeps the default, :attr:`credential_headers` must name
         ``authorization``. Its parameters are registered as secret, and its
-        :attr:`refresh_margin` is checked.
+        :attr:`refresh_margin` is checked, and held so that an instance cannot set one.
         """
         super().__init_subclass__(**kwargs)
         _refuse_final_overrides(cls, CachedTokenAuth, "mint, attach and skips")
@@ -1341,6 +1445,7 @@ class CachedTokenAuth[TokenT = str](Auth):
         _check_mint(cls)
         declared = _declares_names(cls)
         _check_margin(cls)
+        cls.refresh_margin = _ClassMargin(cls.refresh_margin)
         mro = cls.__mro__
         attaching = next(klass for klass in mro if "attach" in vars(klass))
         # The default attach sets Authorization, and a 401 re-mints only for a request that carried a declared name.
@@ -1397,15 +1502,18 @@ class CachedTokenAuth[TokenT = str](Auth):
     def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[TokenT], httpx2.Response]:
         """Mint a token: yield each request the exchange needs, and end by yielding :class:`Minted`.
 
-        Write it as an ``async def`` that yields. Each request travels the owning client's stack, and its response is
-        sent back in already read (up to 1 MiB), so ``.content`` and ``.json()`` work on it. A hop that sets no
-        ``timeout`` extension is sent with the call's timeouts, and every hop's timeouts are cut to what the call's
-        deadline leaves. A mint with no request of its own yields only the :class:`Minted`. *request* is the call that
-        needs the credential, for a hop that wants another of its extensions. Called with its event loop's lock held,
-        so an implementation need not guard against concurrent mints on one loop; an auth shared by clients on several
-        loops (threads) may mint on two at once. ``Minted`` refuses an empty or blank ``str`` token, which fails the
-        mint as an unreadable token response (``ResponseParseError``) naming the hop it was read from. A mint whose
-        provider may rotate its long-lived credential calls :meth:`reject_credential_rotation` with the returned value.
+        Write it as an ``async def`` that yields: a step that is neither a request nor a :class:`Minted` raises
+        ``TypeError``. Each request is sent as it is, not joined onto ``base_url``, so its URL is absolute (a relative
+        one raises ``ValueError``); it travels the owning client's stack, and its response is sent back in already read
+        (up to 1 MiB), so ``.content`` and ``.json()`` work on it. A hop that sets no ``timeout`` extension is sent with
+        the call's timeouts, and every hop's timeouts are cut to what the call's deadline leaves. A mint with no request
+        of its own yields only the :class:`Minted`. *request* is the call that needs the credential, for a hop that
+        wants another of its extensions. Called with its event loop's lock held, so an implementation need not guard
+        against concurrent mints on one loop; an auth shared by clients on several loops (threads) may mint on two at
+        once. ``Minted`` refuses an empty or blank ``str`` token, and a lifetime not above 0, which fails the mint as an
+        unreadable token response (``ResponseParseError``) naming the hop it was read from; a lifetime that is no number
+        is the mint's to convert, so its ``TypeError`` is raised as it is. A mint whose provider may rotate its
+        long-lived credential calls :meth:`reject_credential_rotation` with the returned value.
         """
 
     def attach(self, request: httpx2.Request, token: TokenT) -> None:
@@ -1450,6 +1558,7 @@ class CachedTokenAuth[TokenT = str](Auth):
 
         :raises TypeError: for a *returned* that is neither a ``str`` nor ``None``, or a *configured* that is not a
             ``str``, naming both kinds: ``b"key"`` never equals ``"key"``, so it would read as a rotated credential.
+            It is the mint's own mistake, which a mint raises as it is, not as an unreadable token response.
         """
         provider = type(self).__name__
         if not (isinstance(configured, str) and isinstance(returned, str | None)):
@@ -1457,7 +1566,7 @@ class CachedTokenAuth[TokenT = str](Auth):
                 f"returned= and configured= take the two credentials as str, to compare them (got {named(returned)} "
                 f"against {named(configured)}): pass each as text, decoding one read as bytes"
             )
-            raise TypeError(msg)
+            raise reader_misuse(msg)
         if returned is None or returned in {"", configured}:
             return
         msg = (
@@ -1571,9 +1680,8 @@ class CachedTokenAuth[TokenT = str](Auth):
                         mint = self.mint(request)
                         try:
                             step = await self._mint_step(anext(mint))
-                            while isinstance(step, httpx2.Request):
-                                _prepare_hop(step, request, type(self).__name__)
-                                hop_response = yield step
+                            while not isinstance(step, Minted):
+                                hop_response = yield _prepare_hop(step, request, type(self).__name__)
                                 hop_response = await self._mint_step(_read_hop(hop_response, type(self).__name__))
                                 step = await self._mint_step(mint.asend(hop_response), hop_response.request)
                         except StopAsyncIteration:

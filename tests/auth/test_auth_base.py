@@ -34,7 +34,7 @@ from headgate.security import CredentialStamper
 from headgate.testing import FakeTransport, Respond
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Generator, Iterator
     from pathlib import Path
 
 
@@ -125,6 +125,71 @@ def test_an_auth_missing_a_member_cannot_be_built() -> None:
 
     with pytest.raises(TypeError, match="credential_identity"):
         cast("Any", Forgetful)()
+
+
+def _returns_the_request(_self: object, request: httpx2.Request) -> httpx2.Request:
+    """Stamp the request and return it, as a hook does, instead of yielding it."""
+    request.headers["X-Api-Key"] = "secret"
+    return request
+
+
+async def _never_yields(_self: object, request: httpx2.Request) -> None:
+    """Stamp the request, and forget to yield it."""
+    request.headers["X-Api-Key"] = "secret"
+
+
+def _sync_generator(_self: object, request: httpx2.Request) -> Iterator[httpx2.Request]:
+    """Yield the request from a sync generator, in the async flow's place."""
+    request.headers["X-Api-Key"] = "secret"
+    yield request
+
+
+@pytest.mark.parametrize(
+    ("flow", "kind"),
+    [
+        (_never_yields, "coroutine function"),
+        (_sync_generator, "generator function"),
+        (_returns_the_request, "plain function"),
+    ],
+    ids=["no-yield", "sync-generator", "plain"],
+)
+def test_a_flow_that_is_not_an_async_generator_is_refused_when_defined(flow: object, kind: str) -> None:
+    """Refuse an ``async_auth_flow`` httpx2 cannot drive, showing the spelling to write (E4).
+
+    httpx2 drives the flow with ``__anext__`` and ``asend``, so each of these was accepted and failed at the first call,
+    with an ``AttributeError`` from inside the client.
+    """
+    refusal = (
+        rf"^_Wrong\.async_auth_flow is a {kind}: write async def async_auth_flow\(self, request\): \.\.\. yield "
+        r"request, an async generator"
+    )
+    with pytest.raises(TypeError, match=refusal):
+        type("_Wrong", (_KeyAuth,), {"async_auth_flow": flow})
+
+
+class _SyncFlowKeyAuth(headgate.Auth):
+    """A key auth written as httpx2's sync ``auth_flow``, which httpx2's own ``async_auth_flow`` runs."""
+
+    credential_headers: ClassVar = frozenset({"x-api-key"})
+    credential_params: ClassVar = frozenset[str]()
+
+    @override
+    def credential_identity(self) -> bytes:
+        return b"secret"
+
+    @override
+    def auth_flow(self, request: httpx2.Request) -> Generator[httpx2.Request, httpx2.Response]:
+        request.headers["X-Api-Key"] = "secret"
+        yield request
+
+
+async def test_a_sync_flow_in_an_auth_that_writes_no_async_flow_runs() -> None:
+    """Accept an ``auth_flow`` of an auth that writes no ``async_auth_flow``, and send what it stamps."""
+    fake = FakeTransport().reply("GET", "/x", Respond(json={}))
+    async with Client(base_url="https://api.example", auth=_SyncFlowKeyAuth(), http=HttpOptions(transport=fake)) as c:
+        await c.get("x", expect=as_json)
+
+    assert [call.headers.get("x-api-key") for call in fake.calls] == ["secret"]
 
 
 @pytest.mark.parametrize("auth_class", [StaticHeaderAuth, BearerAuth, QueryParamAuth, SigningAuth, CachedTokenAuth])

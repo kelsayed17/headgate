@@ -926,6 +926,27 @@ async def test_an_instance_margin_does_not_skip_the_check(client_factory: _Facto
     assert auth.mints == _MINT_AND_RE_MINT
 
 
+class _MarginPerInstance(_CountingAuth):
+    """Set ``refresh_margin`` on the instance, in ``__init__``, where the cache never read it."""
+
+    def __init__(self, margin: float) -> None:
+        """Set *margin* on the instance, untyped: ty reports the assignment to a ``ClassVar`` on a typed one."""
+        super().__init__()
+        cast("Any", self).refresh_margin = margin
+
+
+def test_a_refresh_margin_set_on_an_instance_is_refused() -> None:
+    """Refuse a margin an instance sets, saying to set it on the class: the cache reads the class's, as before (E11)."""
+    message = (
+        r"^_MarginPerInstance\.refresh_margin is read from the class, so a margin an instance sets would never be "
+        r"read: set it on the class, as refresh_margin: ClassVar = 30\.0, or refresh_margin = 30\.0 in the class body$"
+    )
+    with pytest.raises(AttributeError, match=message):
+        _MarginPerInstance(10.0)
+
+    assert _MarginPerInstance.refresh_margin == _CountingAuth().refresh_margin == _MARGIN_S
+
+
 def _client_for(auth: CachedTokenAuth) -> Client:
     """Build a client for *auth* over a transport that answers 200."""
     return Client(base_url="https://api.example", auth=auth, http=HttpOptions(transport=httpx2.MockTransport(_ok)))

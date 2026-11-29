@@ -31,6 +31,17 @@ is cut off once the clock passes its deadline.
   its deadline, which another task's sleep or an `advance()` can do, as the clock's time is every call's; it ran on
   before, the deadline kept in real seconds alone. Build a client that waits on real I/O beside calls that sleep on the
   clock outside `TestClock.install()`, or give its calls no deadline.
+- An `Auth` subclass whose `async_auth_flow` is not an async generator function was accepted when the class was
+  defined: a plain `def` that returns the request, an `async def` that forgets to `yield` it, or a sync generator. Each
+  failed at its first call with an `AttributeError` from inside the client, and a plain `def` that returns an async
+  generator ran. The class definition now raises `TypeError`, naming the class and saying to write
+  `async def async_auth_flow(self, request): ... yield request`, as a `CachedTokenAuth`'s `mint` is refused; write a
+  flow that returns another's generator as an async generator of its own. An `auth_flow` of an auth that writes no
+  `async_auth_flow`, which httpx2's own async flow runs, is still taken, as is an auth that writes neither.
+- A `CachedTokenAuth` subclass that set `refresh_margin` on an instance (`self.refresh_margin = 30.0` in `__init__`,
+  or a dataclass field of that name) was accepted, and its margin ignored: the cache reads the class's. Setting it on
+  an instance now raises `AttributeError` naming the class and saying to set it on the class, as
+  `refresh_margin: ClassVar = 30.0`, or `refresh_margin = 30.0` in the class body.
 
 ### Fixed
 
@@ -107,6 +118,22 @@ is cut off once the clock passes its deadline.
   with no `method` or `url`. When the mint was reading a hop's response, the error now names that request, its
   secrets redacted, and sets its `method` and `url`; a missing field is named as a key:
   `unreadable token response for POST https://auth.example/token: missing key 'access_token'`.
+- A `CachedTokenAuth` mint that yielded its token bare (`yield token`), or as a tuple with its lifetime, rather than
+  `Minted(token, lifetime)`, failed with `AttributeError: 'str' object has no attribute 'token'`. It now raises
+  `TypeError` naming the mint and the type it yielded, never the value, and saying to wrap the token and its lifetime
+  in `Minted`. A hop with a relative URL (`httpx2.Request("POST", "/oauth/token")`) failed with httpx2's bare
+  `ValueError: URL must be absolute to have an origin`; it now raises `ValueError` naming the mint and the URL, its
+  secrets redacted, and saying a hop needs an absolute URL, since it is sent as it is, not joined onto `base_url`.
+- A mint's own mistake with headgate's API failed as an unreadable token response (`ResponseParseError`), though the
+  response was read: a lifetime that is no number (`Minted(token, "3600")`, an `expires_in` passed on as text, or
+  `None`), or `reject_credential_rotation()` given a credential that is no `str`. Each now raises its `TypeError` as
+  it is. A lifetime that is a number but not above 0 still fails as an unreadable token response, as an empty token
+  does, since it is what the endpoint sent.
+- A `credential_identity()` that returned the key as text, or `None`, failed only once the client had a cache, at its
+  first call, inside the cache's hash (`TypeError: Strings must be encoded before hashing`). It now raises `TypeError`
+  where it is read, as a client with a cache is built, naming the class's `credential_identity` and the type it
+  returned, never the value, and saying to return bytes, such as `key.encode()`. A client without a cache never reads
+  it.
 
 ## [0.13.3] - 2026-11-29
 

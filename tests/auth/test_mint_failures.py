@@ -13,7 +13,7 @@ from __future__ import annotations
 import gzip
 import math
 import traceback
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, cast, override
 
 import httpx2
 import pytest
@@ -328,6 +328,114 @@ async def test_a_bug_in_a_mint_propagates_as_itself() -> None:
     """Leave an exception outside the mapping alone: it is a bug in the mint, not a failure to report."""
     with pytest.raises(NotImplementedError, match="half-written mint"):
         await _call(_Raises(NotImplementedError("half-written mint")))
+
+
+class _EndsWith(CachedTokenAuth):
+    """A mint that sends one hop, then yields *step* where its ``Minted`` goes."""
+
+    def __init__(self, step: object) -> None:
+        """End the mint with *step*."""
+        super().__init__()
+        self._step = step
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        yield httpx2.Request("POST", f"https://{_API_HOST}/token")
+        yield cast("Minted[str]", self._step)
+
+
+def _recorded(paths: list[str]) -> Callable[[httpx2.Request], httpx2.Response]:
+    """Answer every request 200, recording its path in *paths*."""
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        paths.append(request.url.path)
+        return httpx2.Response(httpx2.codes.OK)
+
+    return handle
+
+
+@pytest.mark.parametrize(
+    ("step", "got"),
+    [("t0k3n", "str"), (("t0k3n", 3600.0), "tuple"), (None, "NoneType")],
+    ids=["token", "tuple", "none"],
+)
+async def test_a_mint_that_ends_with_no_minted_is_refused_by_what_it_yielded(step: object, got: str) -> None:
+    """Refuse a step that is no request and no ``Minted``, by its type alone; it was an ``AttributeError`` (E3)."""
+    sent: list[str] = []
+    message = (
+        r"^_EndsWith\.mint yields each request the exchange needs, then Minted\(token, lifetime\) "
+        rf"\(got {got}\): wrap the token and the seconds it lives in Minted$"
+    )
+    with pytest.raises(TypeError, match=message) as raised:
+        await _call(_EndsWith(step), _recorded(sent))
+
+    assert "t0k3n" not in str(raised.value)
+    assert sent == ["/token"], "the call is never sent"
+
+
+async def test_a_hop_to_a_relative_url_is_refused_naming_the_mint() -> None:
+    """Refuse a hop with no scheme and host, which httpx2 refused as a bare ``ValueError`` (E3), its secret redacted."""
+    sent: list[str] = []
+    message = (
+        r"^_FlowReadsJson\.mint yielded a request to a relative URL, token\?client_secret=\*\*\*: a hop needs an "
+        r"absolute URL, since it is sent as it is, not joined onto base_url"
+    )
+    with pytest.raises(ValueError, match=message) as raised:
+        await _call(_FlowReadsJson("token?client_secret=S3CR3T"), _recorded(sent))
+
+    assert "S3CR3T" not in str(raised.value)
+    assert sent == []
+
+
+class _ReadsTheLifetime(CachedTokenAuth):
+    """A mint that hands ``Minted`` the token response's ``expires_in`` as it was read."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        response = yield httpx2.Request("POST", _EXCHANGE_URL)
+        body = response.json()
+        yield Minted(body["access_token"], body["expires_in"])
+
+
+def _token_response(expires_in: object) -> Callable[[httpx2.Request], httpx2.Response]:
+    """Answer every request with a token response whose ``expires_in`` is *expires_in*."""
+    return lambda _request: httpx2.Response(httpx2.codes.OK, json={"access_token": "t", "expires_in": expires_in})
+
+
+async def test_a_lifetime_of_the_wrong_type_is_the_mints_own_type_error() -> None:
+    """Raise ``Minted``'s ``TypeError`` as it is: converting ``expires_in`` to seconds is the mint's to do (E3).
+
+    It read as an unreadable token response, though the response was read.
+    """
+    message = r"^Minted\(lifetime=\) takes the seconds the token lives, a number above 0 \(got str\)$"
+    with pytest.raises(TypeError, match=message):
+        await _call(_ReadsTheLifetime(), _token_response("3600"))
+
+
+async def test_a_lifetime_that_is_no_positive_number_is_an_unreadable_token_response() -> None:
+    """Keep ``Minted``'s ``ValueError`` an unreadable token response, as for an empty token: the endpoint said it."""
+    message = (
+        r"^\[_ReadsTheLifetime\] unreadable token response for POST https://auth\.example\.test/token\?client_secret="
+        r"\*\*\*: Minted\(lifetime=\) takes the seconds the token lives, a number above 0 \(got 0\)"
+    )
+    with pytest.raises(ResponseParseError, match=message):
+        await _call(_ReadsTheLifetime(), _token_response(0))
+
+
+class _ComparesBytes(CachedTokenAuth):
+    """A mint that hands the rotation check the configured key as bytes."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        self.reject_credential_rotation("k3y", cast("Any", b"k3y"), setting="API_KEY")
+        yield Minted("t", 3600.0)
+
+
+async def test_a_misused_rotation_check_is_the_mints_own_type_error() -> None:
+    """Raise the rotation check's ``TypeError`` as it is, not as an unreadable token response (E3)."""
+    message = r"^returned= and configured= take the two credentials as str, to compare them \(got str against bytes\)"
+    with pytest.raises(TypeError, match=message):
+        await _call(_ComparesBytes())
 
 
 class _ThreeHops(CachedTokenAuth):

@@ -16,8 +16,20 @@ from typing import TYPE_CHECKING, Any, ClassVar, cast, override
 
 import httpx2
 import pytest
+from hishel import AsyncSqliteStorage
 
-from headgate import Auth, BearerAuth, CachedTokenAuth, Client, Minted, QueryParamAuth, SigningAuth, StaticHeaderAuth
+from headgate import (
+    Auth,
+    BearerAuth,
+    CachedTokenAuth,
+    CallPolicy,
+    Client,
+    HttpCache,
+    Minted,
+    QueryParamAuth,
+    SigningAuth,
+    StaticHeaderAuth,
+)
 from headgate._core import CredentialStamper
 from headgate._url import is_secret_param
 from tests.support.tokens import premint
@@ -210,6 +222,65 @@ class TestIdentity:
 
         assert first.credential_identity() == second.credential_identity()
         assert first.credential_identity() != _KeyedBearer("key-2").credential_identity()
+
+    @pytest.mark.parametrize(("identity", "got"), [("k3y", "str"), (None, "NoneType")], ids=["text", "none"])
+    def test_an_identity_that_is_not_bytes_is_refused(self, identity: object, got: str) -> None:
+        """Refuse the key as text, or ``None``, which failed only inside a cache's hash (E9), naming its type alone."""
+        message = (
+            rf"^_KeyIdentity\.credential_identity returns bytes, the credential's secret material, such as "
+            rf"key\.encode\(\) \(got {got}\)$"
+        )
+        with pytest.raises(TypeError, match=message):
+            _KeyIdentity(identity).credential_identity()
+
+    def test_a_client_with_a_cache_refuses_it_when_it_is_built(self) -> None:
+        """Refuse a text identity as the client is built, where its cache reads the identity to keep entries apart."""
+        cache = HttpCache(storage=AsyncSqliteStorage(database_path=":memory:"), ttl=None)
+
+        with pytest.raises(TypeError, match=r"^_KeyIdentity\.credential_identity returns bytes"):
+            Client(base_url="https://api.example", auth=_KeyIdentity("k3y"), policy=CallPolicy(cache=cache))
+
+    def test_an_identity_from_a_base_of_another_kind_is_checked_too(self) -> None:
+        """Check an identity an auth takes from a base that is no auth, as its own would be."""
+        mixed = type("_Mixed", (_NamesItself, _KeyIdentity), {})
+
+        with pytest.raises(TypeError, match=r"^_Mixed\.credential_identity returns bytes, .* \(got str\)$"):
+            mixed(b"k3y").credential_identity()
+        assert _KeyIdentity(b"k3y").credential_identity() == b"k3y"
+
+    def test_an_identity_that_is_no_plain_function_is_left_as_written(self) -> None:
+        """Leave a static method, which takes no ``self``, as it was written: wrapped, it would be handed one."""
+        static = type("_Static", (_KeyIdentity,), {"credential_identity": staticmethod(lambda: b"k3y")})
+
+        assert static(b"unused").credential_identity() == b"k3y"
+
+
+class _KeyIdentity(Auth):
+    """A key auth that names its credential with what it was given, as an untyped subclass may."""
+
+    credential_headers: ClassVar = frozenset({"x-api-key"})
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self, identity: object) -> None:
+        """Name the credential *identity*."""
+        self._identity = identity
+
+    @override
+    def credential_identity(self) -> bytes:
+        return cast("bytes", self._identity)
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["X-Api-Key"] = "k3y"
+        yield request
+
+
+class _NamesItself:
+    """A base of no auth's kind that names a credential, as text."""
+
+    def credential_identity(self) -> str:
+        """Return the key as text."""
+        return "k3y"
 
 
 async def test_a_bearer_auth_is_the_static_bearer_header() -> None:

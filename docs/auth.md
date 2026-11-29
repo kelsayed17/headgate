@@ -54,7 +54,11 @@ request it sends again after a 401, nor for `Authorization`, `Proxy-Authorizatio
 withholds from every origin you do not trust whatever an auth declares (httpx2's `DigestAuth` sends back the cookies a
 401 sets). A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or
 whose names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
-class is defined (or, for a property, when the client is built). A base class of your own whose `__init_subclass__`
+class is defined (or, for a property, when the client is built). An `async_auth_flow` is an async generator, an
+`async def` that yields, since httpx2 drives it: a plain `def` that returns the request, or an `async def` that never
+yields it, raises `TypeError` when the class is defined. `credential_identity()` returns `bytes`, the credential's
+secret material (`key.encode()` for a key held as text), which a client's cache hashes: anything else raises
+`TypeError` where it is read, as a client with a cache is built. A base class of your own whose `__init_subclass__`
 skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A declaration
 of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way, since each names the client, the
 body or the format it wants, never a credential; so does one that frames the request (`Host`, `Connection`,
@@ -203,8 +207,9 @@ it:
   turn; a request that starts later mints afresh;
 - **refresh before expiry**, `refresh_margin` (120 s, a class attribute a subclass may set, `refresh_margin = 30.0`)
   before the token expires, or at half its life when that is shorter, because a token expiring mid-flight fails a
-  request that may be a write. A refresh that fails while the held token has not expired yet sends that token instead
-  of failing the call;
+  request that may be a write. An instance cannot set its own: the cache reads the class's, so
+  `self.refresh_margin = 30.0` raises `AttributeError`. A refresh that fails while the held token has not expired yet
+  sends that token instead of failing the call;
 - **one re-mint on a 401**, for a token revoked early, and never a loop. A token minted in the last 60 seconds is not
   re-minted: a 401 on it is a permissions problem, which reaches the caller as the `AuthError` it is. Nor is a token
   re-minted for a 401 to a request sent without it, such as a call to an origin you do not trust, where the credential
@@ -247,7 +252,10 @@ class PartnerAuth(CachedTokenAuth):
 
 The base class has no constructor to call: its token cache is made on first use, so `__init__` sets only your
 own state. A mint that makes no request of its own, such as one that calls a vendor SDK, yields only the `Minted`:
-`yield Minted(await vendor.fetch_token(), 3600.0)`. A subclass without a `mint` cannot be built.
+`yield Minted(await vendor.fetch_token(), 3600.0)`. Each request a mint yields is sent as it is, not joined onto
+`base_url`, so its URL is absolute: a relative one raises `ValueError` naming the mint. A step that is neither a request
+nor a `Minted`, such as the token alone or a tuple of it and its lifetime, raises `TypeError` naming its type. A
+subclass without a `mint` cannot be built.
 [`examples/orders_client.py`](https://github.com/kelsayed17/headgate/blob/main/examples/orders_client.py) has a complete
 one. What the flow can count on:
 
@@ -278,7 +286,9 @@ that the default retry policy re-sends (a 429, a 503) is `retryable`, with the e
 `retry_after`; a 401, a 403 or another 4xx is not. An unreadable response names the hop it came back to and the key it
 lacked: `unreadable token response for POST https://login.partner.example/token: missing key 'access_token'`.
 `Minted` refuses an empty or blank token, so an endpoint that answers an empty `access_token` fails the mint the same
-way, and no call goes out with `Bearer ` alone.
+way, and no call goes out with `Bearer ` alone; so does a lifetime that is not above 0. A lifetime that is no number at
+all (an `expires_in` read as text, or `None`) is the mint's to convert: `Minted` raises its `TypeError` as it is, not as
+an unreadable response, as `reject_credential_rotation` does for a credential that is no `str`.
 
 ### Other credential shapes
 
