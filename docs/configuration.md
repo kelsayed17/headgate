@@ -198,6 +198,16 @@ middleware returns. A response a middleware returns of its own is judged as the 
 middleware that answers for a host in maintenance is retried under the call's policy, through the middleware again,
 and raises as the network's 503 would once the retries are spent.
 
+What a middleware returns must be a response. One that returns anything else, `None` from a forgotten `return`, the
+unawaited `call_next(request)` or a task running it, raises `TypeError` naming it, and the request is not sent again.
+A response `call_next` returned that the middleware does not return (it asked again, answered with its own, returned
+nothing or raised) is closed once the middleware has returned, giving back its connection and its
+[`max_in_flight`](rate-budgets.md#rates-and-budgets) slot. When the middleware returns a streamed body of its own
+making (one that counts, logs or decompresses the body it was sent), the responses it dropped are closed with that one
+instead, since it may still read from them. The one it returns is left open and unread. A middleware that asks again
+under a budget with a single slot closes the first response itself (`await response.aclose()`) before it does, or the
+second send waits for that slot until the call's deadline.
+
 A signature that must be fresh on every attempt (a timestamp, a nonce) belongs in a
 [`SigningAuth`](auth.md#signingauth) passed as the client's `auth=`, not in a middleware: it signs each attempt inside
 the retry layer too, after the last middleware and the rate-limit wait, and the class refuses a signer that declares
@@ -315,6 +325,15 @@ same values, and a `Multipart` field takes `bytes` too, sent as they are. Any ot
 parameter, before anything is sent (a `Form` or `Multipart` when it is built): a mapping, a set, `bytes`, a dataclass or
 a model, whose text would be its Python `repr`, and a list or tuple inside a list or tuple. Encode such a value into
 text first, with `json.dumps` or the API's own format.
+
+A URL with a query of its own keeps it as written, less each parameter whose name `params=` gives too, and `params=`
+follow it, encoded as httpx2 encodes them: `get("items?limit=5&status=open", expect=..., params={"limit": 10})` sends
+`items?status=open&limit=10`. A name is compared decoded (`li%6Dit` is `limit`, and a `+` a space), and nothing else in
+the URL's query is decoded or encoded again, so a percent-escape that is not UTF-8 (`q=r%E9sum%E9`), a name with no
+value (`?uploads`) and a `;` go out as the URL has them. Without `params=`, or with `params=` that add no parameter,
+the URL goes out as written. A `QueryParamAuth` adds its parameters after the query the same way, and the credential
+guard takes a declared one off a request to another origin the same way (by decoded name, so `api%5Fkey` is
+`api_key`), so neither changes the rest of the query.
 
 `cache_ttl=None` removes headgate's lifetime only: the cache is TTL-only and never reads a response's own cache headers,
 so an entry stored with `cache_ttl=None` is served until its storage evicts it, past any `Cache-Control: max-age` and

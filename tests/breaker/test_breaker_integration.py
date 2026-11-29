@@ -42,7 +42,8 @@ from headgate import (
 from headgate.breaker import BreakerRegistry, BreakerState
 from headgate.breaker._registry import table_of
 from headgate.errors import CircuitOpenError, ClientConfigurationError, ResponseTooLargeError
-from headgate.testing import policy_disabled
+from headgate.retry import Backoff, Hedge
+from headgate.testing import TestClock, breakers_of, policy_disabled
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
@@ -304,6 +305,188 @@ async def test_a_deadline_passing_before_the_send_counts_nothing(breaker: Circui
 
     assert transport.calls == 0
     assert breaker.failure_count == 0
+
+
+class _SpendsTestTime:
+    """A middleware that spends *seconds* of the test clock before it sends, as a rate-budget turn or a mint would."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self, clock: TestClock, seconds: float) -> None:
+        """Spend *seconds* of *clock* before each send."""
+        self._clock = clock
+        self._seconds = seconds
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Wait, then send *request* on."""
+        await self._clock.sleep(self._seconds)
+        return await call_next(request)
+
+
+class _HangsOnTheTestClock(httpx2.AsyncBaseTransport):
+    """An origin that hangs, asleep on the test clock, so the call's deadline cuts it off at the deadline's reading."""
+
+    def __init__(self, clock: TestClock) -> None:
+        """Hang on *clock*."""
+        self._clock = clock
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        await self._clock.sleep(3600.0)
+        return httpx2.Response(200)
+
+
+@pytest.mark.parametrize(("spent", "failures"), [(3.0, 0), (2.0, 1)], ids=["most-spent-before-the-send", "most-left"])
+async def test_a_deadline_cut_counts_only_when_the_attempt_held_most_of_the_deadline(
+    spent: float, failures: int
+) -> None:
+    """Count an attempt the deadline cut off only when it was sent with at least half the call's deadline left.
+
+    An attempt the client's own side sent with a sliver of the deadline left (after a rate-budget turn, a middleware or
+    a mint) was cut off and counted, so a healthy origin's breaker opened behind a paced budget.
+    """
+    clock = TestClock()
+    with clock.install():
+        client = Client(
+            base_url=_URL,
+            policy=CallPolicy(
+                rate=Rate.per_second(1000), retry=RetryPolicy(attempts=1), breaker=BreakerPolicy(), deadline=5.0
+            ),
+            http=HttpOptions(transport=_HangsOnTheTestClock(clock)),
+            middleware=(_SpendsTestTime(clock, spent),),
+        )
+
+    with pytest.raises(ClientTimeoutError, match="deadline exceeded"):
+        await client.get("x", expect=RESPONSE)
+
+    registry = breakers_of(client)
+    assert registry is not None
+    assert table_of(registry).breaker_for(_URL).failure_count == failures
+
+
+class _TimesOutThenHangs(httpx2.AsyncBaseTransport):
+    """An origin whose first answer times out after *spent* seconds of the test clock, and that hangs after it."""
+
+    def __init__(self, clock: TestClock, spent: float) -> None:
+        """Time out once after *spent* seconds of *clock*, then hang on it."""
+        self._clock = clock
+        self._spent = spent
+        self.sends = 0
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.sends += 1
+        await self._clock.sleep(self._spent if self.sends == 1 else 3600.0)
+        msg = "the origin did not answer in time"
+        raise httpx2.ReadTimeout(msg, request=request)
+
+
+async def test_a_deadline_cut_counts_when_the_calls_first_send_held_most_of_the_deadline() -> None:
+    """Count an origin that hangs on a retry, its first send having gone out with the whole deadline left.
+
+    Only the last attempt was judged, and a retry goes out after the attempts before it spent the deadline on the
+    origin, so an origin that hangs was never counted once the call had retried, under the default policy too.
+    """
+    clock = TestClock(random=lambda: 1.0)
+    origin = _TimesOutThenHangs(clock, 2.0)
+    retry = RetryPolicy(attempts=2, backoff=Backoff(factor=1.0, max_wait=1.0))
+    with clock.install():
+        client = Client(
+            base_url=_URL,
+            policy=CallPolicy(rate=Rate.per_second(1000), retry=retry, breaker=BreakerPolicy(), deadline=5.0),
+            http=HttpOptions(transport=origin),
+        )
+
+    with pytest.raises(ClientTimeoutError, match="deadline exceeded"):
+        await client.get("x", expect=RESPONSE)
+
+    registry = breakers_of(client)
+    assert registry is not None
+    assert (origin.sends, table_of(registry).breaker_for(_URL).failure_count) == (2, 1)
+
+
+class _ThrottlesThenHangs(httpx2.AsyncBaseTransport):
+    """An origin that answers its first request with a 429 asking for *wait* seconds, then hangs on the test clock."""
+
+    def __init__(self, clock: TestClock, wait: float) -> None:
+        """Throttle once for *wait* seconds, then hang on *clock*."""
+        self._clock = clock
+        self._wait = wait
+        self.sends = 0
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.sends += 1
+        if self.sends == 1:
+            return httpx2.Response(429, headers={"retry-after-ms": str(int(self._wait * 1000))})
+        await self._clock.sleep(3600.0)
+        return httpx2.Response(200)
+
+
+async def test_a_deadline_cut_after_a_429_counts_only_the_time_since_the_wait_it_asked_for() -> None:
+    """Record nothing for a retry the deadline cut short after the wait a 429 asked for left it a sliver.
+
+    A 429 records nothing, but the wait it asked for was counted as the origin's, so an origin that throttled and then
+    answered slowly opened its breaker.
+    """
+    clock = TestClock(random=lambda: 1.0)
+    origin = _ThrottlesThenHangs(clock, 0.6)
+    with clock.install():
+        client = Client(
+            base_url=_URL,
+            policy=CallPolicy(
+                rate=Rate.per_second(1000), retry=RetryPolicy(attempts=2), breaker=BreakerPolicy(), deadline=1.0
+            ),
+            http=HttpOptions(transport=origin),
+        )
+
+    with pytest.raises(ClientTimeoutError, match="deadline exceeded"):
+        await client.get("x", expect=RESPONSE)
+
+    registry = breakers_of(client)
+    assert registry is not None
+    assert (origin.sends, table_of(registry).breaker_for(_URL).failure_count) == (2, 0)
+
+
+class _HangsWhileItsHedgeIsThrottled(httpx2.AsyncBaseTransport):
+    """An origin that hangs on the first request, on the test clock, and answers the hedge beside it with a 429."""
+
+    def __init__(self, clock: TestClock) -> None:
+        """Hang on *clock*."""
+        self._clock = clock
+        self.sends = 0
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.sends += 1
+        if self.sends == 1:
+            await self._clock.sleep(3600.0)
+        return httpx2.Response(429, headers={"retry-after-ms": "100"})
+
+
+async def test_a_429_to_a_hedge_leaves_the_hanging_first_send_counted() -> None:
+    """Count an origin that hangs on the first send, though the hedge sent beside it got a 429.
+
+    The 429 forgot the call's first send while that send was still on the network, so the deadline's cut of it
+    recorded nothing.
+    """
+    clock = TestClock(random=lambda: 1.0)
+    origin = _HangsWhileItsHedgeIsThrottled(clock)
+    retry = RetryPolicy(attempts=2, budget=None, hedge=Hedge(after=0.3))
+    with clock.install():
+        client = Client(
+            base_url=_URL,
+            policy=CallPolicy(rate=Rate.per_second(1000), retry=retry, breaker=BreakerPolicy(), deadline=1.0),
+            http=HttpOptions(transport=origin),
+        )
+
+    with pytest.raises(ClientError):
+        await client.get("x", expect=RESPONSE)
+
+    registry = breakers_of(client)
+    assert registry is not None
+    assert (origin.sends, table_of(registry).breaker_for(_URL).failure_count) == (2, 1)
 
 
 async def test_a_retried_request_counts_one_failure(breaker: CircuitBreaker) -> None:

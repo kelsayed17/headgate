@@ -58,7 +58,7 @@ import httpx2
 from hishel import AsyncBaseStorage, Entry, Request, Response
 from hishel.httpx2 import AsyncCacheTransport
 
-from headgate._core import CacheChecked, CacheOutcome, CallContext, Slot, url_path
+from headgate._core import CacheChecked, CacheOutcome, CallContext, Slot, keep_deadline, url_path
 from headgate.cache._credentials import CredentialScope
 from headgate.cache._policy import Partition, caches_request, stores_status
 from headgate.retry._policy import NETWORK_ERRORS, RETRY_POLICY
@@ -323,7 +323,7 @@ class _Store:
         entry, body = self._deferred.entry, self._body
         response = dataclasses.replace(entry.response, stream=_one_chunk(body))
         try:
-            async with asyncio.timeout(None if context is None else context.remaining()):
+            async with keep_deadline(context.clock, context.deadline) if context is not None else asyncio.timeout(None):
                 with _storage_faults():
                     stored = await self._backend.create_entry(
                         entry.request, response, self._deferred.key, ttl=self._deferred.ttl, tti=self._deferred.tti

@@ -24,6 +24,8 @@ _HTTP_DATE = "Fri, 30 Jun 2023 23:59:59 GMT"
 _SUNSET = "Sun, 30 Jun 2024 23:59:59 GMT"
 _SUNSET_WHEN = datetime(2024, 6, 30, 23, 59, 59, tzinfo=UTC)
 _TWO_HOURS = timedelta(hours=2)
+#: An HTTP-date on the last day ``datetime`` holds, in a zone west of UTC: past its range once it is read as UTC.
+_PAST_RANGE_IN_UTC = "Fri, 31 Dec 9999 23:59:59 -2359"
 
 
 @pytest.mark.parametrize(
@@ -38,6 +40,7 @@ _TWO_HOURS = timedelta(hours=2)
             "Fri, 30 Jun 2023 23:59:59 +0200", (True, datetime(2023, 6, 30, 21, 59, 59, tzinfo=UTC)), id="zone"
         ),
         pytest.param("@" + "9" * 15, (False, None), id="past-datetime-range"),
+        pytest.param(_PAST_RANGE_IN_UTC, (False, None), id="http-date-past-datetime-range-in-utc"),
         pytest.param("@1.5", (False, None), id="decimal-not-date"),
         pytest.param("soon", (False, None), id="garbage"),
         pytest.param("", (False, None), id="empty"),
@@ -116,11 +119,13 @@ async def test_a_sunset_alone_is_reported_without_deprecation() -> None:
         pytest.param({}, id="neither"),
         pytest.param({"Deprecation": "maybe"}, id="invalid-deprecation"),
         pytest.param({"Sunset": "later"}, id="invalid-sunset"),
+        pytest.param({"Deprecation": _PAST_RANGE_IN_UTC}, id="deprecation-past-datetime-range-in-utc"),
+        pytest.param({"Sunset": _PAST_RANGE_IN_UTC}, id="sunset-past-datetime-range-in-utc"),
         pytest.param({"Link": '</d>; rel="deprecation"'}, id="link-alone"),
     ],
 )
 async def test_nothing_valid_announces_nothing(headers: dict[str, str]) -> None:
-    """Emit no event without a valid ``Deprecation`` or ``Sunset`` header."""
+    """Emit no event without a valid ``Deprecation`` or ``Sunset`` header, and let the call it came on succeed."""
     fake, recorder = _headers_call(headers)
     await client(fake, recorder).get("old", expect=nothing)
     assert recorder.of(DeprecationNoticed) == []

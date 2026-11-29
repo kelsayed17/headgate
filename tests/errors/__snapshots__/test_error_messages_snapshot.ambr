@@ -326,10 +326,10 @@
   dict({
     'attempts': 1,
     'code': None,
-    'message': '[api.example.test] transient 503 for POST orders (status=503)',
+    'message': '[api.example.test] transient 503 for POST orders, not re-sent: the retry policy re-sends a POST only with an idempotency key (status=503)',
     'method': 'POST',
     'notes': list([
-      'attempt 1/1: 503 Service Unavailable after 0.0s',
+      'attempt 1/3: 503 Service Unavailable after 0.0s',
     ]),
     'problem': None,
     'request_id': None,

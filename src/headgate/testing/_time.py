@@ -14,7 +14,7 @@ import math
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import Final, Self, final
+from typing import Final, Self, cast, final
 
 from headgate._core import (
     RandomSource,
@@ -72,6 +72,8 @@ class TestClock:
         self._random = random
         self._sleeps: list[float] = []
         self._sleepers: list[tuple[float, int, asyncio.Future[None]]] = []
+        # The deadlines waiting on the clock (_wake_at): woken once it reads theirs, but never a wake it moves to.
+        self._deadlines: list[tuple[float, int, asyncio.Future[None]]] = []
         self._order = itertools.count()
         self._driven_on: asyncio.AbstractEventLoop | None = None
         self._quiet_turns = 0
@@ -96,9 +98,13 @@ class TestClock:
         return list(self._sleeps)
 
     def advance(self, seconds: float) -> None:
-        """Move the clock forward by *seconds*; ``ValueError`` for a negative, NaN or infinite step, no clock's step."""
+        """Move the clock forward by *seconds*; ``ValueError`` for a negative, NaN or infinite step, no clock's step.
+
+        A call's deadline that the step reaches passes then.
+        """
         _check_step("seconds", seconds)
         self._now += seconds
+        self._wake_deadlines()
 
     async def sleep(self, seconds: float, /) -> None:
         """Record *seconds* and return once the clock reads *seconds* past now, moving it there if nothing wakes first.
@@ -113,6 +119,34 @@ class TestClock:
         heapq.heappush(self._sleepers, (self._now + seconds, next(self._order), wake))
         self._drive(loop)
         await wake
+
+    def _wake_at(self, reading: float) -> asyncio.Future[None]:
+        """Return a future done once the clock reads *reading*: a call's deadline waits on it.
+
+        See :func:`~headgate._core.keep_deadline`. It is recorded as no sleep, and the clock never moves to it on its
+        own: a sleep or :meth:`advance` that takes the clock there or past wakes it, at its reading, so a fake that
+        sleeps past the deadline on this clock is cut off there, while a call that waits on anything else (a real
+        server, a database) keeps the event loop's own timer, in real seconds.
+        """
+        loop = asyncio.get_running_loop()
+        wake = cast("asyncio.Future[None]", loop.create_future())
+        self._drop_ended_deadlines()
+        heapq.heappush(self._deadlines, (reading, next(self._order), wake))
+        return wake
+
+    def _drop_ended_deadlines(self) -> None:
+        """Drop the deadlines at the head whose calls ended, so the clock keeps no wait for a call that is gone."""
+        deadlines = self._deadlines
+        while deadlines and deadlines[0][2].done():
+            heapq.heappop(deadlines)
+
+    def _wake_deadlines(self) -> None:
+        """Wake every deadline the clock has reached, and drop the ones whose calls ended or whose loop has closed."""
+        deadlines = self._deadlines
+        while deadlines and (deadlines[0][0] <= self._now or deadlines[0][2].done()):
+            _, _, wake = heapq.heappop(deadlines)
+            if not (wake.done() or wake.get_loop().is_closed()):
+                wake.set_result(None)
 
     def _drive(self, loop: asyncio.AbstractEventLoop) -> None:
         """Restart the count of quiet turns, and keep the clock's turns going on *loop*."""
@@ -132,13 +166,29 @@ class TestClock:
         if self._quiet_turns < _SETTLE_TURNS:
             self._quiet_turns += 1
         else:
-            self._now = max(self._now, sleepers[0][0])
-            while sleepers and sleepers[0][0] <= self._now:
-                _, _, wake = heapq.heappop(sleepers)
-                if not wake.done():
-                    wake.set_result(None)
+            self._move_to(sleepers[0][0])
             self._quiet_turns = 0
         loop.call_soon(self._turn, loop)
+
+    def _move_to(self, wake_at: float) -> None:
+        """Move the clock to the earliest sleeper's *wake_at*, waking what is due, or to a deadline that comes first.
+
+        A deadline before the wake stops the clock at the deadline's reading: the call it cuts off may take the sleeper
+        with it, so the next quiet turn looks again.
+        """
+        self._drop_ended_deadlines()
+        deadlines = self._deadlines
+        if deadlines and deadlines[0][0] < wake_at:
+            self._now = max(self._now, deadlines[0][0])
+            self._wake_deadlines()
+            return
+        self._now = max(self._now, wake_at)
+        sleepers = self._sleepers
+        while sleepers and sleepers[0][0] <= self._now:
+            _, _, wake = heapq.heappop(sleepers)
+            if not wake.done():
+                wake.set_result(None)
+        self._wake_deadlines()
 
     def wall_clock(self) -> float:
         """Return Unix seconds: the *epoch* plus the current reading."""

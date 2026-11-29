@@ -185,8 +185,11 @@ async def _surviving_500() -> None:
 
 
 async def _surviving_503_on_a_post() -> None:
-    """Answer 503 to a POST without an idempotency key: transient, but not retryable."""
-    async with _client(503) as client:
+    """Answer 503 to a POST without an idempotency key, under a policy that re-sends a 503: sent once, not retryable.
+
+    The message says why it was not re-sent.
+    """
+    async with _client(503, policy=CallPolicy(breaker=None)) as client:
         await client.post("orders", expect=nothing, body=Json({"sku": "a"}))
 
 

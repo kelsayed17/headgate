@@ -5,7 +5,8 @@
 
 A custom pager returns ``PageRequest(httpx2.URL(target))`` for a URL it read off the wire, as the docs say. The walk
 resolves it against the URL that answered (after any redirect), so a relative one does not resolve against
-``base_url``, and refuses a next page that would take an ``https`` walk down to plain ``http``, before it is sent.
+``base_url``, and refuses a next page that would take an ``https`` walk down to plain ``http``, before it is sent. A
+next URL keeps its own query, with the request's params merged into it.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import pytest
 from headgate import BearerAuth, Client, HttpOptions, Reader
 from headgate.errors import ForbiddenDestinationError
 from headgate.pagination import PageRequest
+from headgate.testing import FakeTransport
 
 type _Page = dict[str, list[int]]
 
@@ -59,6 +61,25 @@ class _BodyStr:
         del request, response
         following: Any = page.get("next")
         return None if following is None else PageRequest(following)
+
+
+@dataclass(frozen=True)
+class _FilteredNext:
+    """A pager following the body's ``next`` URL with the caller's params on every page, less the cursor's name."""
+
+    read: Reader[_Page] = _INTS
+
+    def first(self, request: PageRequest) -> PageRequest:
+        return request
+
+    def page_items(self, page: _Page) -> list[int]:
+        return page["items"]
+
+    def next_page(self, page: _Page, request: PageRequest, response: httpx2.Response) -> PageRequest | None:
+        del response
+        following: Any = page.get("next")
+        filters = {name: value for name, value in (request.params or {}).items() if name != "cursor"}
+        return None if following is None else PageRequest(httpx2.URL(following), filters)
 
 
 def _client(answers: dict[str, httpx2.Response], sent: list[httpx2.Request]) -> Client:
@@ -133,3 +154,22 @@ async def test_a_relative_str_next_url_still_joins_base_url() -> None:
 
     assert items == [1, 2]
     assert str(sent[-1].url) == "https://api.example/v1/page2"
+
+
+async def test_a_next_urls_own_query_is_sent_with_the_requests_params() -> None:
+    """Send the cursor a next URL carries with the caller's filters after it, on a walk resumed from a saved cursor."""
+    fake = FakeTransport().reply(
+        "GET",
+        "/v1/items",
+        httpx2.Response(200, json={"items": [1], "next": "https://api.example/v1/items?cursor=c2"}),
+        httpx2.Response(200, json={"items": [2]}),
+    )
+    async with Client(base_url="https://api.example/v1", http=HttpOptions(transport=fake)) as client:
+        walk = client.paginate("items", pager=_FilteredNext(), params={"cursor": "c1", "status": "open"})
+        items = await walk.collect()
+
+    assert items == [1, 2]
+    assert [str(call.url) for call in fake.calls] == [
+        "https://api.example/v1/items?cursor=c1&status=open",
+        "https://api.example/v1/items?cursor=c2&status=open",
+    ]

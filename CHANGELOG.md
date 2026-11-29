@@ -6,6 +6,76 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Security
+
+- The HTTP cache keyed a request with a secret-named query parameter (`token`, `session`, a name the auth declares) by
+  the rest of its query decoded and encoded again, and labeled the parameter by its value decoded, so two requests that
+  differed only in an escape that is not UTF-8 were one entry, and the second was served the first's response:
+  `search?q=r%E9sum%E9&token=T` and `search?q=r%EAsum%EA&token=T`, or two binary session tokens, `session=%FA%01` and
+  `session=%FB%01`, so that one session was served the other's. The key now keeps the query as the request sends it,
+  less the secret-named parameters, each of which labels it by its value as sent.
+
+### Changed
+
+- Under a `TestClock`, a call waiting on real I/O (a database, a local server) is cut off once the test clock passes
+  its deadline, which another task's sleep or an `advance()` can do, as the clock's time is every call's; it ran on
+  before, the deadline kept in real seconds alone. Build a client that waits on real I/O beside calls that sleep on the
+  clock outside `TestClock.install()`, or give its calls no deadline.
+
+### Fixed
+
+- A middleware that returned something other than an `httpx2.Response` failed the call with an `AttributeError` from
+  inside httpx2 or the retry layer, and one that returned `None` (a forgotten `return`) was first taken for a network
+  failure and sent again, up to the policy's attempts. Such a call now raises `TypeError`, naming the middleware and
+  the type it returned and saying to write `return await call_next(request)`, and nothing is sent again. The
+  unawaited `call_next(request)` a middleware returns is closed, so Python no longer warns that it was never awaited,
+  and a task it returns (`asyncio.ensure_future(call_next(request))`) is cancelled, so the response it would get never
+  holds a `max_in_flight` slot.
+- A response `call_next` returned that the middleware did not return held its `max_in_flight` slot for good, so a
+  budget whose slots were spent that way sent no call again, from any client. That happened when a middleware asked
+  again without closing the first response, answered with another, returned nothing or raised. The middleware layer
+  now closes each such response, giving back its connection and its slot, once the middleware has returned or raised;
+  when the middleware returns a streamed body of its own making (one that counts, logs or decompresses the body it was
+  sent), as that one is closed instead, since it may still read from one dropped. The response the middleware returns
+  is left open and unread, as is one it built around the same body. A middleware that asks again while the first
+  response holds a budget's only slot still waits for that slot until the deadline, which now gives it back.
+- A URL's own query was dropped when `params=` was given too: `client.get("items?status=open", params={"limit": 10})`
+  sent `items?limit=10`, on every verb, `stream()`, `events()` and every page of a walk. A pager that followed a
+  page's next URL and kept the caller's filters with `PageRequest(url, filters)` lost the cursor that URL carried, and
+  a `Cursor`, `Offset` or `PageNumber` walk of a URL with a query lost it once the walk added its parameter. httpx2
+  replaces a URL's query with `params=`; the client now keeps the URL's query as written, less each parameter whose
+  name `params=` gives too, and sends `params=` after it.
+- A `QueryParamAuth` added its key by decoding the request's whole query and encoding it again, with or without
+  `params=`, which lost bytes: `search?q=r%E9sum%E9&uploads` went out as
+  `search?q=r%EF%BF%BDsum%EF%BF%BD&uploads=&api_key=…`, an escape that is not UTF-8 replaced and a name with no value
+  given an `=`. It now adds its parameters after the query as written.
+- The credential guard took a declared parameter off a request to an origin the client does not trust by decoding the
+  rest of the query and encoding it again: `cursor=%FA%01&flag` went out as `cursor=%EF%BF%BD%01&flag=`. It now
+  removes those pairs alone, matched by decoded name as before (`api%5Fkey` is `api_key`), and sends the rest as
+  written.
+- A `Sunset` or `Deprecation` header naming a date on the last day `datetime` holds, in a zone west of UTC
+  (`Fri, 31 Dec 9999 23:59:59 -2359`), made a call on a client with observers raise a bare `OverflowError`: the date
+  runs past `datetime`'s range once converted to UTC, and that conversion was left out of the check that catches a
+  malformed date. Such a date is now treated as unreadable, as a malformed one is: the header is ignored and the call
+  succeeds.
+- A surviving 503 (or another status the retry policy re-sends) on a POST without an idempotency key read
+  `transient 503 for POST orders`, though a policy that allows more than one send did not re-send it and the error is
+  not `retryable`. The message now says why, in the policy's terms: `transient 503 for POST orders, not re-sent: the
+  retry policy re-sends a POST only with an idempotency key`, as it does for a PUT the policy's `methods` leave out.
+  Under `retry=None`, which sends a keyed call once too, and for a status the server marked `x-should-retry: false`,
+  which no key would have had re-sent, the message is as it was.
+- `Form({})` was sent with no `Content-Type`, as no body at all, where a form with fields is sent as
+  `application/x-www-form-urlencoded`. It is now sent as an empty form: an empty body of that type.
+- Under a `TestClock`, a client's deadline was kept by the event loop alone, though the clock's guide puts deadlines
+  on it, so a fake that slept past the deadline on the test clock outlasted it. The deadline passes once the test
+  clock reads it, as a sleep or `advance()` takes the clock there, at its reading, with the event loop's timer kept
+  beneath for a call that waits on anything else. A cache write bounded by its call's deadline keeps it the same way.
+- A deadline cutting off a call whose first send went out with less than half its deadline left counted against the
+  origin's breaker, so calls queued on a paced rate budget, each sent with a sliver of its deadline, opened the
+  breaker against an origin that answered every call it was given time for. Such a cut records nothing. Once the call
+  has gone to the network, its attempts' time there is the origin's, so an origin that hangs still counts, a retry cut
+  off after the first attempt timed out included; the wait a 429 asks for is the client's, as a 429 records nothing.
+
 ## [0.13.3] - 2026-11-29
 
 Security fixes from a full review of 0.13.1. An `Auth` of your own is held to what it declares, on every request its

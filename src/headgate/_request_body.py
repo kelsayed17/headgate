@@ -340,7 +340,7 @@ class Form:
 
     A value is a ``str``, number, ``bool`` or ``None``, an ``Enum`` (sent as its value), a ``UUID`` or ``Decimal`` (its
     text), a ``date``, ``datetime`` or ``time`` (ISO 8601), or a list or tuple of them, which repeats the field. The
-    fields are kept encoded.
+    fields are kept encoded. A form of no fields is sent as one too: an empty body, under the same ``Content-Type``.
 
     :raises TypeError: for *fields* that are not a mapping, and for a value that is none of those.
     """
@@ -515,7 +515,8 @@ def lowered(body: Body | None) -> Lowered:
         case Json(_encoded=encoded):
             return Lowered(encoded, "application/json")
         case Form(fields=fields):
-            return Lowered(data=fields)
+            # httpx2 sends an empty data= as no body at all, without the form's Content-Type.
+            return Lowered(data=fields) if fields else Lowered(b"", "application/x-www-form-urlencoded")
         case Multipart(files=files, fields=fields):
             return Lowered(data=fields, files=_sized(files), replayable=body.replayable)
         case Raw(content=content):

@@ -48,3 +48,13 @@ async def test_a_control_character_in_a_url_cannot_forge_a_log_line() -> None:
         await client.aclose()
     assert raised.value.url == "a%0AERROR forged%0D%7F"
     assert "\n" not in str(raised.value)
+
+
+async def test_params_merged_past_the_longest_query_are_a_client_error() -> None:
+    """Raise ``ClientError`` for ``params=`` that make a URL's own query longer than httpx2 takes, as for any URL."""
+    client = _client()
+    try:
+        with pytest.raises(ClientError, match=r"^\[example\.test\] invalid URL x\?b=1: URL component 'query' too long"):
+            await client.get("x?b=1", expect=as_bytes, params={"a": "x" * 100_000})
+    finally:
+        await client.aclose()

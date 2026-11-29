@@ -180,12 +180,31 @@ async def test_an_absolute_foreign_url_is_sent_unsigned(auth: Auth) -> None:
 
 
 async def test_only_the_stamped_query_parameter_is_removed() -> None:
-    """Keep the call's own parameters when the auth's is removed from a foreign URL."""
+    """Keep the call's own parameters, its URL's and its ``params=``, when the auth's is removed from a foreign URL."""
     web = Web()
     async with web.client(auth=QueryParamAuth({"api_key": "k"})) as client:
-        await client.get("https://cdn.example/page", expect=RESPONSE, params={"series": "Y"})
+        await client.get("https://cdn.example/page?cursor=2", expect=RESPONSE, params={"series": "Y"})
 
-    assert dict(web.sent[0].url.params) == {"series": "Y"}
+    assert web.sent[0].url.params.multi_items() == [("cursor", "2"), ("series", "Y")]
+
+
+@pytest.mark.parametrize(
+    ("url", "sent"),
+    [
+        ("https://cdn.example/page?api_key=mine&cursor=%FA%01&flag", b"/page?cursor=%FA%01&flag"),
+        ("https://cdn.example/page?api%5Fkey=mine&q=1", b"/page?q=1"),
+        ("https://cdn.example/page?cursor=%FA%01&flag", b"/page?cursor=%FA%01&flag"),
+        ("https://cdn.example/page", b"/page"),
+    ],
+    ids=["the-urls-own-key", "an-encoded-spelling", "the-auths-own-stamp", "the-whole-query"],
+)
+async def test_the_stamped_parameter_leaves_the_rest_of_the_query_as_written(url: LiteralString, sent: bytes) -> None:
+    """Take the auth's parameter off a foreign URL, whatever its spelling, and send every other byte as written."""
+    web = Web()
+    async with web.client(auth=QueryParamAuth({"api_key": "k"})) as client:
+        await client.get(url, expect=RESPONSE)
+
+    assert web.sent[0].url.raw_path == sent
 
 
 @pytest.mark.parametrize("name", ["Authorization", "Proxy-Authorization", "Cookie"])

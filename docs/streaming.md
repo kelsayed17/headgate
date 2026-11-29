@@ -111,7 +111,7 @@ stays retryable. `body=` takes one `Body`, whose class says what it is:
 | --- | --- | --- |
 | `EncodedBody`, from a `writer` | its bytes, with its `Content-Type` | yes |
 | `Json(value)` | JSON of builtins (a codec's `to_builtins` builds them), `application/json` | yes |
-| `Form(fields)` | `application/x-www-form-urlencoded` | yes |
+| `Form(fields)` | `application/x-www-form-urlencoded`, and with no fields an empty body of that type | yes |
 | `Multipart(files, fields)` | `multipart/form-data`: files as httpx2 takes them, beside form fields | unless a file cannot be rewound |
 | `Raw(content)` | bytes, an async iterable of bytes, or a callable returning one | unless it is an async iterable |
 

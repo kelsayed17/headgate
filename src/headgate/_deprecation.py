@@ -8,10 +8,10 @@ announces into a :class:`~headgate.events.DeprecationNoticed` event, and :func:`
 call's observers, once per call, from the final response's head.
 
 Both formats of ``Deprecation`` are read: RFC 9745's structured-field date (``@1688169599``, seconds since the epoch)
-and the older drafts' ``true`` or HTTP-date. ``Sunset`` is an HTTP-date. A header whose value is neither is ignored, as
-RFC 9745 asks of an invalid one. The ``Link`` targets with ``rel="deprecation"`` and ``rel="sunset"`` are reported
-when either header is, resolved against the request URL and with any credential in them redacted; a target that is no
-URL is skipped.
+and the older drafts' ``true`` or HTTP-date. ``Sunset`` is an HTTP-date. A header whose value is neither, or names a
+date ``datetime`` cannot hold in UTC, is ignored, as RFC 9745 asks of an invalid one. The ``Link`` targets with
+``rel="deprecation"`` and ``rel="sunset"`` are reported when either header is, resolved against the request URL and
+with any credential in them redacted; a target that is no URL is skipped.
 """
 
 import re
@@ -33,17 +33,22 @@ __all__ = ["announce_deprecation", "deprecation_of", "parse_deprecation", "parse
 #: An RFC 9651 Date: ``@`` and an Integer of at most 15 digits.
 _SF_DATE: Final = re.compile(r"@(-?[0-9]{1,15})")
 
-#: What parsing a date can raise: a value ``parsedate_to_datetime`` rejects, or a timestamp past ``datetime``'s range.
+#: What reading a date can raise: a value ``parsedate_to_datetime`` rejects, or a date past ``datetime``'s range, as a
+#: timestamp or once converted to UTC.
 _DATE_ERRORS = (TypeError, ValueError, OverflowError, OSError)
 
 
 def parse_http_date(value: str) -> datetime | None:
-    """Return the HTTP-date *value* as an aware UTC ``datetime``, or ``None`` when it is not one."""
+    """Return the HTTP-date *value* as an aware UTC ``datetime``, or ``None`` when it is not one.
+
+    A date ``datetime`` cannot hold in UTC (the last day of year 9999, in a zone west of UTC) is ``None`` too, as a
+    malformed one is: the header is advisory, so it never fails the call.
+    """
     try:
         when = parsedate_to_datetime(value.strip())
+        return when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
     except _DATE_ERRORS:
         return None
-    return when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
 
 
 def parse_deprecation(value: str) -> tuple[bool, datetime | None]:

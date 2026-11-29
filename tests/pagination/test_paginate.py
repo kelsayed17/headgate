@@ -133,6 +133,19 @@ async def test_cursor_pages_are_followed_and_items_are_typed() -> None:
     ]
 
 
+async def test_cursor_pages_keep_the_urls_own_query() -> None:
+    """Keep the URL's own query on every page, with the caller's parameters and the cursor merged into it."""
+    api = _Api(_by_cursor)
+    pager = Cursor(reader(Page), items=items_of, next=cursor_of, param="after")
+    items = [item.id async for item in api.client().paginate("v1/items?kind=a", pager=pager, params={"limit": 2})]
+    assert items == [1, 2, 3, 4]
+    assert [str(url) for url in api.sent] == [
+        f"{_BASE}/v1/items?kind=a&limit=2",
+        f"{_BASE}/v1/items?kind=a&limit=2&after=b",
+        f"{_BASE}/v1/items?kind=a&limit=2&after=c",
+    ]
+
+
 async def test_iteration_is_lazy_and_restarts_from_the_first_page() -> None:
     """Fetch nothing before iteration, only what the iteration reached, and start again on a new iteration."""
     api = _Api(_by_cursor)

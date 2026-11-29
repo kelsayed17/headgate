@@ -157,11 +157,16 @@ call stands (its method is idempotent, it carries an idempotency key, or nothing
 network failure, that is the retry policy's own verdict on the outcome that ended the call, by the rules above: it is
 `True` exactly when the call's `RetryPolicy` would re-send after it. So a surviving 503 on a GET is retryable, while a
 501 or 505 (outside `statuses`), a 503 the server marked `x-should-retry: false`, a 503 on a POST without an idempotency
-key, and a redirect loop are not. The message follows the same rule for a surviving 429 or 5xx: it calls the status
-`transient` when the policy counts it as a failure to retry (`transient 503 for GET orders`), and `upstream` when it
-does not (`upstream 501 for GET orders`). A network failure while reading the body is judged as one in the send would
-be: retryable for an idempotent or keyed request, not for a POST that was written in full. The flag ignores what stopped
-the sequence (spent attempts, the budget, the deadline), since it answers whether sending again later could help.
+key, and a redirect loop are not. The message of a surviving 429 or 5xx says what the policy made of it: it calls the
+status `transient` when the policy counts it as a failure to retry (`transient 503 for GET orders`), and `upstream`
+when it does not (`upstream 501 for GET orders`). When a policy that allows more than one send did not re-send a
+transient status because of the call's method, the message says so in the policy's terms (`transient 503 for POST
+orders, not re-sent: the retry policy re-sends a POST only with an idempotency key`), as it does for a PUT the policy's
+`methods` leave out. It adds nothing under `retry=None`, which sends a keyed call once too, nor when the server marked
+the status `x-should-retry: false`, which no key would have had re-sent. A network failure while reading the body is
+judged as one in the send would be: retryable for an idempotent or keyed request, not for a POST that was written in
+full. The flag ignores what stopped the sequence (spent attempts, the budget, the deadline), since it answers whether
+sending again later could help.
 
 The refusals headgate makes itself, before the request leaves, are retryable after their `retry_after`: a
 `CircuitOpenError` after the breaker's cooldown, a `RateLimitError` from a [rate budget](rate-budgets.md) paused past

@@ -203,6 +203,32 @@ async def test_an_undeclared_credential_partitions_too(storage: AsyncSqliteStora
     assert len(network.sent) == len(("one", "two"))
 
 
+async def test_queries_that_differ_only_in_a_byte_beside_a_secret_are_two_entries(storage: AsyncSqliteStorage) -> None:
+    """Key a request by its query as sent, less its secret: escapes that are not UTF-8 never decode into one entry."""
+    network = _Recorder()
+    client = _client(network, storage, None)
+
+    await client.get("https://x/series?q=r%E9sum%E9&token=T", expect=RESPONSE)
+    other = await client.get("https://x/series?q=r%EAsum%EA&token=T", expect=RESPONSE)
+    again = await client.get("https://x/series?q=r%EAsum%EA&token=T", expect=RESPONSE)
+
+    assert [raw for raw, _ in network.sent] == [b"/series?q=r%E9sum%E9&token=T", b"/series?q=r%EAsum%EA&token=T"]
+    assert not served_from_cache(other)
+    assert served_from_cache(again)
+
+
+async def test_secrets_that_differ_only_in_a_byte_are_two_partitions(storage: AsyncSqliteStorage) -> None:
+    """Label a dropped secret by its value as sent, so two binary tokens that decode alike never share an entry."""
+    network = _Recorder()
+    client = _client(network, storage, None)
+
+    await client.get("https://x/series?session=%FA%01", expect=RESPONSE)
+    other = await client.get("https://x/series?session=%FB%01", expect=RESPONSE)
+
+    assert len(network.sent) == len(("first", "other"))
+    assert not served_from_cache(other)
+
+
 async def test_a_shared_partition_serves_every_credential(storage: AsyncSqliteStorage) -> None:
     """Under ``Partition.SHARED`` an entry one credential stored is a hit for another."""
     network = _Recorder()

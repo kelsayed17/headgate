@@ -60,6 +60,7 @@ class PageRequest[B = None]:
     """The request for one page, as a :class:`Pager` reads and returns it: its URL (as a verb takes it), its params.
 
     ``paginate`` builds the first from its URL, ``params=`` and ``payload=``; a pager derives each next one from it.
+    It is sent as a verb sends its URL and ``params=``: the URL's own query kept, with the params merged into it.
 
     A request with no ``payload`` is a GET, and one with a ``payload`` a POST. The payload stays the caller's own
     value, of type ``B``, so that a pager can rewrite it for the next page; how it is sent as the request body is the

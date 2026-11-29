@@ -83,6 +83,7 @@ from headgate._core._time import (
     Timing,
     asyncio_sleep,
     current_timing,
+    keep_deadline,
     system_random,
     timing_override,
 )
@@ -149,6 +150,7 @@ __all__ = [
     "declared_length",
     "is_model_class",
     "is_type",
+    "keep_deadline",
     "named",
     "option_text",
     "origin_of",
