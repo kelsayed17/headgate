@@ -34,6 +34,7 @@ from headgate._core import CallContext
 from headgate.cache._transport import served_from_cache
 from headgate.curl import AsyncCurlTransport
 from headgate.retry._policy import RETRY_POLICY
+from tests.security._servers import serving
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
@@ -920,3 +921,25 @@ async def test_a_body_its_content_length_misstates_is_refused_before_curl_sends_
             await transport.handle_async_request(request)
     finally:
         await transport.aclose()
+
+
+async def test_a_head_with_a_body_is_refused_before_curl_drops_it() -> None:
+    """Refuse a HEAD that carries a body (a signer's nonce in every body): curl sends none, under the body's length."""
+    transport = AsyncCurlTransport(impersonate="chrome")
+    request = httpx2.Request("HEAD", "https://api.example.test/", content=b"nonce=1&")
+    try:
+        with pytest.raises(httpx2.LocalProtocolError, match=r"^curl sends no body with a HEAD request \(8 bytes\)"):
+            await transport.handle_async_request(request)
+    finally:
+        await transport.aclose()
+
+
+@pytest.mark.parametrize("lengths", [["09"], [str(len(b"asset=XBT"))] * 2], ids=["leading-zero", "repeated"])
+async def test_a_content_length_that_reads_as_the_bodys_length_is_sent_over_curl(lengths: list[str]) -> None:
+    """Send a ``Content-Length`` spelled with a leading zero, or given twice, which states the body's length."""
+    async with serving() as server:
+        transport = AsyncCurlTransport(impersonate="chrome")
+        headers = [("Content-Length", length) for length in lengths]
+        async with httpx2.AsyncClient(transport=transport) as client:
+            response = await client.post(server.url("/x"), headers=headers, content=b"asset=XBT")
+    assert (response.status_code, [seen.body for seen in server.requests]) == (httpx2.codes.OK, [b"asset=XBT"])

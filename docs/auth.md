@@ -171,11 +171,10 @@ class ExchangeAuth(SigningAuth):
   the request (`Host`, `Connection`, `Transfer-Encoding`) is httpx2's: setting or changing it raises `TypeError`. The
   client frames a body `sign` rewrites (a fresh nonce in a form) with its `Content-Length`; a `Content-Length` that
   `sign` sets must be the length of the body sent, or it raises `TypeError` saying both, and a chunked upload takes
-  none. `sign` signs a hop to `base_url`'s origin or a trusted one, and runs again on each redirect hop there,
-  over the body as it left it, so one that rewrites the body replaces what it added before rather than adding to it. A
-  hop to any other origin goes out unsigned, with the body it had; one that would send there again a body `sign`
-  rewrote (a 307 or 308) raises `ForbiddenDestinationError` before it is sent, since the
-  [credential guard](security.md#credentials-stay-on-your-origin) cannot take a credential out of a body.
+  none. `sign` signs a hop to `base_url`'s origin or a trusted one, and runs again on each redirect hop there, each
+  time over the call's own body: a body it rewrites goes out on a copy, so a retry, a hedge and a redirect hand it the
+  body the call made. A hop to any other origin goes out unsigned, with the call's own body, a 307's or 308's too:
+  the body `sign` wrote never goes there.
 - `skips(request)` says a request is sent unsigned: by default, one already carrying a signed header or parameter.
   Override it for requests that need no signature, such as a provider's public reads.
 - `sign` and `skips` are the hooks. The flow, `async_auth_flow`, is final: it holds the guarantees above, so a subclass

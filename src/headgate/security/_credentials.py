@@ -37,11 +37,12 @@ as :class:`~headgate.errors.ForbiddenDestinationError` before it is sent, rather
 credentials are not only what the guard knows to remove (a client secret in a header of the flow's own, or in the form
 body, which httpx2 sends again on a 307 or 308).
 
-**A body an auth's hook rewrote** (marked with :data:`BODY_STAMPED`: a nonce, a key or a token a ``sign`` or an
-``attach`` put in the form) goes to trusted origins only, for the same reason: a hop to any other origin that sends
-it, a 307 or 308 redirect or a call naming that origin, is refused as
-:class:`~headgate.errors.ForbiddenDestinationError` before it is sent, since nothing here can take a credential out of
-a body. A hop sends a body when its stream holds one, whatever frames it: curl frames a body itself.
+**A body an auth's hook rewrote** (marked with :data:`BODY_STAMPED`: a token an ``attach`` put in the form) goes to
+trusted origins only, for the same reason: a hop to any other origin that sends it, a 307 or 308 redirect or a call
+naming that origin, is refused as :class:`~headgate.errors.ForbiddenDestinationError` before it is sent, since nothing
+here can take a credential out of a body. A hop sends a body when its stream holds one, whatever frames it: curl frames
+a body itself. What a ``sign`` writes into a body goes out on a copy to a trusted origin alone, so a redirect sends the
+call's own body again.
 
 **A middleware's credentials**, and a :class:`~headgate.SigningAuth`'s signature, follow the same rule. Both are
 stamped inside the transport stack, once per attempt, after the request hooks, so they would reach a cross-origin

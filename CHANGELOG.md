@@ -8,11 +8,21 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ### Security
 
-- Over curl, a request whose `Content-Length` was not its body's length went out as given, with the whole body after
-  it, so a server that read the declared length took the rest as the start of the next request on the connection. A
-  hook that rewrote the body without its length sent one, as did a middleware or a call that set a wrong length.
-  `AsyncCurlTransport` refuses such a request before it is sent, as httpx2's own transport does: the call raises
-  `TransportError`, not retryable.
+- A request whose `Content-Length` was not its body's length went out over curl as given, with the whole body after
+  it, or with none for a HEAD, so a server that read the stated length took the rest, or the next request, as the
+  body. A hook that rewrote the body without its length sent one, and so did a middleware or a call that set a wrong
+  length. The client now counts each body as it is sent and refuses one that runs past its `Content-Length` or ends
+  short of it, over every transport, and `AsyncCurlTransport` refuses one, and a HEAD with a body, before curl takes
+  it. The call raises `TransportError`, not retryable, saying so, where the default transport raised h11's own
+  `LocalProtocolError`, outside headgate's errors.
+
+### Changed
+
+- A 307 or 308 that leads a request a `SigningAuth` signed to an origin the client does not trust is followed, unsigned,
+  with the call's own body, where it was refused (`ForbiddenDestinationError`): what `sign` writes into a body goes
+  out on a copy to a trusted origin alone, so the request httpx2 sends again keeps the call's body. A `sign` is handed
+  the call's own body on every send, a retry's, a hedge's and a redirect hop's included, rather than the body an
+  earlier send signed.
 
 ### Fixed
 
@@ -23,19 +33,20 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - A body a `CachedTokenAuth`'s `attach` rewrote (a token in the form) was sent as it was before `attach` ran, under the
   length `attach` set, by a hedge and by a middleware that copies the request from `request.content`: httpx2 keeps a
   request's body twice, and a hook that rewrites it replaces only the stream. A body a hook rewrites in memory goes on
-  as a copy holding it as both, a chunked one and an attempt a `SigningAuth` signed included, so a transport that
-  reads `request.content` sees what is sent too. A streamed upload a hook wraps streams as before.
-- A body a hook rewrote without its `Content-Length` went out under the old one, which the default transport refused
-  with h11's own `LocalProtocolError`, outside headgate's errors. The client frames a body that was in memory: its
-  `Content-Length` is the length it sends (none on a chunked request, nor on an empty body that had none), so a hook
-  need not set it, and `response.request` shows the length the request went out under. A `Content-Length` a hook sets
-  must be that length, whether it rewrote the body or not: another raises `TypeError` naming the hook and both
-  lengths, and one on a chunked request raises `TypeError` saying to leave it out.
+  as a copy holding it as both, chunked or not, so whatever copies or reads what goes out sends what the hook wrote,
+  and the request the client holds keeps the call's own body and its length. A streamed upload a hook wraps streams
+  as before.
+- A body a hook rewrote without its `Content-Length` went out under the old one. The client frames a body that was in
+  memory: its `Content-Length` is the length it sends (none on a chunked request, nor on an empty body that had none),
+  so a hook need not set one. A `Content-Length` a hook sets on such a body must be that length, whether it rewrote
+  the body or not: another raises `TypeError` naming the hook and both lengths, and one on a chunked request raises
+  `TypeError` saying to leave it out. A wrong length on a streamed upload fails as it is sent (see **Security**).
 - A credential carried only in the body was never sent again after a 401: a `CachedTokenAuth` whose `attach` puts the
   token in the form kept the rejected token until it was due for refresh, and a `SigningAuth` that signs in the body
-  gave the 401 to the caller. Each re-sends once, as for a credential in a header, judging a 401 by the body only when
-  the hook set none of the headers and parameters it declares. The re-send attaches to the call's own body, not to
-  what the first `attach` wrote.
+  gave the 401 to the caller. A signer re-sends once after a 401 to a hop it signed, wherever the call began, and a
+  token auth once after a 401 to a hop its token reached: in the body, when `attach` set none of the headers and
+  parameters it declares. Each re-send's `attach` starts from the call's own URL, headers and body, not from what the
+  first one wrote, so a token in the query or a wrapped upload is not sent twice.
 
 ## [0.13.0] - 2026-11-28
 

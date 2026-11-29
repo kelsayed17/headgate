@@ -14,6 +14,7 @@ __all__ = [
     "FRAMING",
     "NEVER_CREDENTIALS",
     "UNDECLARABLE",
+    "BodyLengthError",
     "check_callable",
     "check_collection",
     "check_default_headers",
@@ -29,6 +30,7 @@ __all__ = [
     "check_status",
     "check_statuses",
     "check_str_mapping",
+    "declared_length",
     "is_model_class",
     "is_type",
     "named",
@@ -370,6 +372,25 @@ FRAMING: Final = frozenset({"host", "connection", "content-length", "transfer-en
 #: The headers no auth or middleware may declare a credential: those that are never one, and those that frame a
 #: request. A guard never withholds either kind. Lower case.
 UNDECLARABLE: Final = NEVER_CREDENTIALS | FRAMING
+
+
+class BodyLengthError(httpx2.LocalProtocolError):
+    """A request whose body is not the length its ``Content-Length`` states, refused before the server takes it.
+
+    A server that reads the stated length takes what follows as the start of the next request on the connection.
+    """
+
+
+def declared_length(request: httpx2.Request) -> int | None:
+    """Return the body length *request*'s ``Content-Length`` states, or ``None`` when it states none, or no one length.
+
+    Each value is decimal digits, and the header may be given more than once with one length, as HTTP allows.
+    """
+    values = request.headers.get_list("content-length")
+    if not values or not all(value.isascii() and value.isdecimal() for value in values):
+        return None
+    lengths = {int(value) for value in values}
+    return lengths.pop() if len(lengths) == 1 else None
 
 
 def refuse_undeclarable(where: str, names: Collection[str]) -> None:

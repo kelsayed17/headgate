@@ -16,7 +16,21 @@ import httpx2
 from headgate import CachedTokenAuth, Minted, SigningAuth
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, AsyncIterator
+
+
+class Prefixed(httpx2.AsyncByteStream):
+    """A stream that sends *prefix* before what *inner* sends, reading *inner* only as it is sent."""
+
+    def __init__(self, prefix: bytes, inner: httpx2.AsyncByteStream) -> None:
+        """Send *prefix*, then *inner*."""
+        self._prefix, self._inner = prefix, inner
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._prefix
+        async for chunk in self._inner:
+            yield chunk
 
 
 class NonceInBody(SigningAuth):

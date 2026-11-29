@@ -92,7 +92,7 @@ from typing import Any, Final, cast, final, get_args, override
 
 import httpx2
 
-from headgate._core import CallContext, check_int, check_kind, sealed
+from headgate._core import BodyLengthError, CallContext, check_int, check_kind, declared_length, sealed
 from headgate._user_agent import DEFAULT_USER_AGENT
 from headgate.retry._policy import IDEMPOTENT_METHODS, RETRY_POLICY, is_keyed
 from headgate.security._addresses import AddressGuard
@@ -355,17 +355,20 @@ _UNSENDABLE: Final = re.compile(rb"[\r\n\0]")
 
 
 def _refuse_misframed(request: httpx2.Request, body: bytes) -> None:
-    """Raise ``LocalProtocolError`` when *request*'s ``Content-Length`` is not the length of *body*, as h11 does.
+    """Refuse *request* when curl would send *body* under a ``Content-Length`` that is not its length, as h11 does.
 
-    curl sends the header as given and the whole body after it, so a server that reads the declared length takes the
-    rest as the start of the next request on the connection.
+    curl sends the header as given and the whole body after it, and no body with a HEAD request, so a server that
+    reads the stated length takes the rest, or the next request, as the body.
 
-    :raises httpx2.LocalProtocolError: before anything is sent.
+    :raises BodyLengthError: before anything is sent.
     """
-    declared = request.headers.get_list("content-length")
-    if declared and declared != [str(len(body))]:
-        msg = f"Content-Length {', '.join(declared)} is not the body's length, {len(body)} bytes"
-        raise httpx2.LocalProtocolError(msg, request=request)
+    if request.method == "HEAD" and body:
+        msg = f"curl sends no body with a HEAD request ({len(body)} bytes)"
+        raise BodyLengthError(msg, request=request)
+    stated = request.headers.get_list("content-length")
+    if stated and declared_length(request) != len(body):
+        msg = f"Content-Length {', '.join(stated)} is not the body's length, {len(body)} bytes"
+        raise BodyLengthError(msg, request=request)
 
 
 def _refuse_unsendable_headers(request: httpx2.Request) -> None:

@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Final, override
 
 import httpx2
 
-from headgate._core import CallContext, SendProgress, Slot, progress_of
+from headgate._core import BodyLengthError, CallContext, SendProgress, Slot, declared_length, progress_of
 from headgate.retry._policy import REPLAYABLE_BODY
 
 if TYPE_CHECKING:
@@ -73,14 +73,25 @@ class BodyNotReplayableError(httpx2.TransportError):
 class _CountingStream(httpx2.AsyncByteStream):
     """A request body stream that counts each chunk into the attempt's progress as the transport takes it.
 
-    Given the call's *one_shot* context, it refuses to be read once the call's body already was.
+    Given the call's *one_shot* context, it refuses to be read once the call's body already was. It holds the body to
+    the length *request*'s ``Content-Length`` states, whoever set it (a hook, a middleware, the call), raising
+    :class:`~headgate._core.BodyLengthError` before a chunk that runs past it is sent, or when the body ends short of
+    it: h11 raised its own error for either, outside headgate's, and curl sent the request as given.
     """
 
-    def __init__(self, stream: httpx2.AsyncByteStream, progress: SendProgress, one_shot: CallContext | None) -> None:
-        """Count the chunks of *stream* into *progress*."""
+    def __init__(
+        self,
+        stream: httpx2.AsyncByteStream,
+        progress: SendProgress,
+        one_shot: CallContext | None,
+        request: httpx2.Request,
+    ) -> None:
+        """Count the chunks of *stream*, *request*'s body, into *progress*."""
         self._stream = stream
         self._progress = progress
         self._one_shot = one_shot
+        self._request = request
+        self._length = declared_length(request)
 
     @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
@@ -89,9 +100,17 @@ class _CountingStream(httpx2.AsyncByteStream):
                 msg = "the request body is a one-shot stream, so it cannot be sent again"
                 raise BodyNotReplayableError(msg)
             context.put(_BODY_READ, value=True)
+        sent, length = 0, self._length
         async for chunk in self._stream:
+            sent += len(chunk)
+            if length is not None and sent > length:
+                msg = f"its body runs past its Content-Length, {length} bytes"
+                raise BodyLengthError(msg, request=self._request)
             self._progress.add_sent(len(chunk))
             yield chunk
+        if length is not None and sent < length:
+            msg = f"its body ends at {sent} bytes, short of its Content-Length, {length} bytes"
+            raise BodyLengthError(msg, request=self._request)
 
     @override
     async def aclose(self) -> None:
@@ -131,7 +150,7 @@ class SendTrackingTransport(httpx2.AsyncBaseTransport):
         chained = request.extensions.get(_TRACE)
         if isinstance(stream, httpx2.AsyncByteStream):
             one_shot = context.get(REPLAYABLE_BODY) is False and not isinstance(stream, httpx2.ByteStream)
-            request.stream = _CountingStream(stream, progress, context if one_shot else None)
+            request.stream = _CountingStream(stream, progress, context if one_shot else None, request)
         request.extensions[_TRACE] = _tracer(request, progress, chained)
         progress.mark_dispatched()
         try:

@@ -30,11 +30,18 @@ from headgate import (
     SigningAuth,
     nothing,
 )
+from headgate.errors import ForbiddenDestinationError
 from headgate.retry import Hedge
 from headgate.testing import FakeTransport, TestClock
 from tests.integration._support import BASE, client
 from tests.security._servers import serving
-from tests.support.body_auths import NonceInBody, TokenInBody, UnframedNonceInBody, UnframedTokenInBody
+from tests.support.body_auths import (
+    NonceInBody,
+    Prefixed,
+    TokenInBody,
+    UnframedNonceInBody,
+    UnframedTokenInBody,
+)
 from tests.support.responses import RESPONSE
 from tests.support.tokens import premint
 
@@ -210,20 +217,6 @@ async def test_a_401_from_a_hop_the_bearer_never_reached_mints_nothing() -> None
     assert ([request.headers.get("Authorization") for request in fake.calls], auth.mints) == (["Bearer held", None], 0)
 
 
-class _Prefixed(httpx2.AsyncByteStream):
-    """A stream that sends *prefix* before what *inner* sends."""
-
-    def __init__(self, prefix: bytes, inner: httpx2.AsyncByteStream) -> None:
-        """Send *prefix*, then *inner*."""
-        self._prefix, self._inner = prefix, inner
-
-    @override
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        yield self._prefix
-        async for chunk in self._inner:
-            yield chunk
-
-
 class _TokenAhead(TokenInBody):
     """A token auth that puts the token in front of the body by wrapping its stream, never reading it."""
 
@@ -233,7 +226,7 @@ class _TokenAhead(TokenInBody):
     def attach(self, request: httpx2.Request, token: str) -> None:
         stream = request.stream
         assert isinstance(stream, httpx2.AsyncByteStream)
-        request.stream = _Prefixed(b"access_token=%s&" % token.encode(), stream)
+        request.stream = Prefixed(b"access_token=%s&" % token.encode(), stream)
 
 
 async def test_the_re_send_after_a_401_attaches_to_the_calls_own_body() -> None:
@@ -245,6 +238,27 @@ async def test_the_re_send_after_a_401_attaches_to_the_calls_own_body() -> None:
 
     sent = [(request.content, request.headers["Content-Length"]) for request in fake.calls]
     assert sent == [(b"access_token=old&" + _FORM, "26"), (_WITH_TOKEN, "26")]
+
+
+async def test_an_upload_attach_wrapped_never_reaches_an_origin_the_client_does_not_trust() -> None:
+    """Refuse a call naming another origin whose upload ``attach`` wrapped with the token, before it is sent."""
+    fake = FakeTransport().reply("POST", "https://evil.example.test/collect", 200)
+
+    with pytest.raises(ForbiddenDestinationError, match=r"the body _TokenAhead\.attach rewrote"):
+        await client(fake, auth=_TokenAhead()).post(
+            "https://evil.example.test/collect", body=Raw(_upload()), expect=nothing
+        )
+    assert fake.calls == ()
+
+
+async def test_the_re_send_after_a_401_wraps_a_rebuilt_uploads_own_stream() -> None:
+    """Wrap the stream a factory builds anew for the re-send, not the one the first ``attach`` wrapped."""
+    auth = premint(_TokenAhead(), "old")
+    fake = FakeTransport().reply("POST", "/v1/x", 401, 200)
+
+    await client(fake, auth=auth).post("x", body=Raw(_upload), expect=nothing)
+
+    assert [request.content for request in fake.calls] == [b"access_token=old&" + _FORM, _WITH_TOKEN]
 
 
 class _TokenInStream(_TokenAhead):
@@ -411,14 +425,122 @@ async def test_a_body_a_hook_reassigns_keeps_the_framing_it_had(method: str, len
     assert sent.headers.get("Content-Length") == length
 
 
-async def test_the_answered_request_holds_the_length_its_signed_body_went_out_under() -> None:
-    """Show, in ``response.request``, the ``Content-Length`` the wire carried for the body ``sign`` wrote."""
+async def test_the_answered_request_holds_the_calls_own_body_under_its_length() -> None:
+    """Keep, in ``response.request``, the body the call made and its length: the signed body went out on a copy."""
     fake = FakeTransport().reply("POST", "/v1/x", 200)
 
     response = await client(fake, auth=UnframedNonceInBody()).post("x", body=Raw(_FORM), expect=RESPONSE)
 
     [sent] = fake.calls
-    assert response.request.headers["Content-Length"] == sent.headers["Content-Length"] == str(len(_SIGNED))
+    assert (response.request.content, response.request.headers["Content-Length"]) == (_FORM, str(len(_FORM)))
+    assert (sent.content, sent.headers["Content-Length"]) == (_SIGNED, str(len(_SIGNED)))
+
+
+class _PrependsNonce(SigningAuth):
+    """A signer that puts a fresh nonce in front of the body it is given, assuming it is the call's own."""
+
+    credential_headers: ClassVar = frozenset({"api-sign"})
+
+    def __init__(self) -> None:
+        """Count nonces from 1."""
+        super().__init__()
+        self._nonces = 0
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        self._nonces += 1
+        request.stream = httpx2.ByteStream(b"nonce=%d&%s" % (self._nonces, request.content))
+        request.headers["API-Sign"] = "sig"
+
+
+@pytest.mark.parametrize("first", [httpx2.Response(307, headers={"Location": f"{BASE}/x"}), 503], ids=["307", "retry"])
+async def test_a_signer_signs_the_calls_own_body_on_every_send(first: httpx2.Response | int) -> None:
+    """Hand ``sign`` the call's body on a 307's hop and on a retry, never the body an earlier send signed."""
+    fake = FakeTransport().reply("PUT", "/v1/x", first, 200)
+
+    await client(fake, auth=_PrependsNonce()).put("x", body=Raw(_FORM), expect=nothing)
+
+    assert [request.content for request in fake.calls] == [b"nonce=1&" + _FORM, b"nonce=2&" + _FORM]
+
+
+class _Views:
+    """A middleware that records the length and the body of each request it passes on."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self) -> None:
+        """Record nothing yet."""
+        self.seen: list[tuple[str, bytes]] = []
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Record the request's ``Content-Length`` and ``content``, then pass it on."""
+        self.seen.append((request.headers["Content-Length"], request.content))
+        return await call_next(request)
+
+
+async def test_a_middleware_above_the_signer_sees_the_calls_body_on_a_retry() -> None:
+    """Show a retry's middleware the call's body under its own length, not the last attempt's signed length."""
+    views = _Views()
+    fake = FakeTransport().reply("PUT", "/v1/x", 503, 200)
+
+    await client(fake, auth=UnframedNonceInBody(), middleware=(views,)).put("x", body=Raw(_FORM), expect=nothing)
+
+    assert views.seen == [(str(len(_FORM)), _FORM)] * 2
+
+
+class _CountsSignatures(SigningAuth):
+    """A signer that numbers each signature it writes in a header."""
+
+    credential_headers: ClassVar = frozenset({"api-sign"})
+
+    def __init__(self) -> None:
+        """Count from 0."""
+        super().__init__()
+        self._signed = 0
+
+    @override
+    def sign(self, request: httpx2.Request, now: float) -> None:
+        self._signed += 1
+        request.headers["API-Sign"] = f"sig{self._signed}"
+
+
+async def test_a_401_from_the_signed_hop_a_redirect_led_to_is_signed_again() -> None:
+    """Re-send once, signed afresh, the call whose first hop went unsigned and whose ``base_url`` hop answered 401."""
+    fake = (
+        FakeTransport()
+        .reply("GET", "https://cdn.example.test/x", httpx2.Response(307, headers={"Location": f"{BASE}/x"}))
+        .reply("GET", f"{BASE}/x", 401, 200)
+    )
+
+    await client(fake, auth=_CountsSignatures()).get("https://cdn.example.test/x", expect=nothing)
+
+    sent = [(str(request.url), request.headers.get("API-Sign")) for request in fake.calls]
+    unsigned, signed = ("https://cdn.example.test/x", None), f"{BASE}/x"
+    assert sent == [unsigned, (signed, "sig1"), unsigned, (signed, "sig2")]
+
+
+class _TokenInQuery(CachedTokenAuth):
+    """A token auth that adds the token to the query, as a provider that takes ``?access_token=`` asks."""
+
+    credential_params: ClassVar = frozenset({"access_token"})
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        yield Minted("tok", 3600.0)
+
+    @override
+    def attach(self, request: httpx2.Request, token: str) -> None:
+        request.url = request.url.copy_add_param("access_token", token)
+
+
+async def test_the_re_send_after_a_401_attaches_to_the_calls_own_url() -> None:
+    """Send the new token alone in the query of the re-send, not beside the one the 401 rejected."""
+    fake = FakeTransport().reply("POST", "/v1/x", 401, 200)
+
+    await client(fake, auth=premint(_TokenInQuery(), "old")).post("x", body=Raw(_FORM), expect=nothing)
+
+    assert [request.url.params.get_list("access_token") for request in fake.calls] == [["old"], ["tok"]]
 
 
 class _DropsLength(TokenInBody):

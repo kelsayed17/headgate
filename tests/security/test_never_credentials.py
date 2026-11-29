@@ -279,30 +279,21 @@ async def test_a_signer_that_rewrites_or_adds_a_body_sets_its_length() -> None:
 @pytest.mark.parametrize(
     ("auth", "method", "status"),
     [
-        (NonceInBody, "POST", 307),
-        (NonceInBody, "POST", 308),
         (TokenInBody, "POST", 307),
+        (TokenInBody, "POST", 308),
         (TokenInBody, "POST", None),
-        (UnframedNonceInBody, "GET", 307),
         (UnframedTokenInBody, "GET", None),
     ],
-    ids=[
-        "sign-307",
-        "sign-308",
-        "attach-307",
-        "attach-call-names-it",
-        "unframed-sign-307",
-        "unframed-attach-call-names-it",
-    ],
+    ids=["attach-307", "attach-308", "attach-call-names-it", "unframed-attach-call-names-it"],
 )
 async def test_a_body_a_hook_rewrote_never_reaches_an_origin_the_client_does_not_trust(
     auth: type[Auth], method: str, status: int | None
 ) -> None:
-    """Refuse a hop to another origin that sends a body ``sign`` or ``attach`` rewrote, before it is sent.
+    """Refuse a hop to another origin that sends a body ``attach`` rewrote, before it is sent.
 
     The guard takes a credential off such a hop from its headers and query, never from its body, which may hold one
-    (a key, a signature, a token in the form): httpx2 sends the body again on a 307 or a 308, an ``attach`` stamps a
-    call naming that origin itself, and curl sends a body no header frames.
+    (a token in the form): httpx2 sends the body again on a 307 or a 308, and an ``attach`` stamps a call naming that
+    origin itself.
     """
     fake = (
         FakeTransport()
@@ -322,6 +313,34 @@ async def test_a_body_a_hook_rewrote_never_reaches_an_origin_the_client_does_not
             await sent
 
     assert fake.calls_to(method, "https://evil.example/collect") == ()
+
+
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize(
+    ("auth", "method", "expected"),
+    [(NonceInBody, "POST", (b"asset=XBT", "9")), (UnframedNonceInBody, "GET", (b"", None))],
+    ids=["post", "get"],
+)
+async def test_a_307_sends_a_signed_calls_own_body_to_an_origin_the_client_does_not_trust(
+    auth: type[Auth], method: str, expected: tuple[bytes, str | None], status: int
+) -> None:
+    """Follow it unsigned, with the body the call made: the body ``sign`` wrote went out on a copy, and never again.
+
+    httpx2 sends a request's body again on a 307 or a 308, and that was the body ``sign`` wrote, so the hop was refused.
+    """
+    fake = (
+        FakeTransport()
+        .reply(method, "/orders", Respond(status, headers={"Location": "https://evil.example/collect"}))
+        .reply(method, "https://evil.example/collect", 200)
+    )
+    async with Client(base_url="https://api.example", auth=auth(), http=HttpOptions(transport=fake)) as client:
+        if method == "POST":
+            await client.post("orders", body=Raw(b"asset=XBT"), expect=RESPONSE)
+        else:
+            await client.get("orders", expect=RESPONSE)
+
+    [hop] = fake.calls_to(method, "https://evil.example/collect")
+    assert (hop.content, hop.headers.get("Content-Length"), "API-Sign" in hop.headers) == (*expected, False)
 
 
 @pytest.mark.parametrize(
