@@ -238,8 +238,9 @@ middleware that lacks either, for one whose names are all one character long (`f
 letters: write `frozenset({"X-Api-Key"})`), and for a plain function. `request.content` is available for a
 buffered body; a streamed body is not readable there. A middleware that replaces the request
 (`call_next(httpx2.Request(...))`) keeps `request.extensions` on the new one, or a `SigningAuth` cannot sign that
-attempt. A `SigningAuth` signs a copy of the request below the last middleware, so no middleware sees the signature;
-and since the attempt it signed is then the replacement, not the request the client made, its one re-send on a 401 is
+attempt. A `SigningAuth` signs a copy of the request below the last middleware, so no middleware sees the signature,
+and it reads the body to sign it, so a stream a middleware wraps (upload progress) is read whole before it is sent;
+since the attempt it signed is then the replacement, not the request the client made, its one re-send on a 401 is
 lost. A middleware may send to another host, and the [SSRF guard](security.md#the-ssrf-guard)
 vets that host as it vets the hop's own: the default and curl transports where they connect, any other transport
 below the last middleware.

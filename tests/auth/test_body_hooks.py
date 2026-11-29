@@ -46,7 +46,7 @@ from tests.support.responses import RESPONSE
 from tests.support.tokens import premint
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 
     from headgate import Auth, Next
 
@@ -572,6 +572,72 @@ async def test_a_signer_signs_a_body_a_middleware_wrapped() -> None:
 
     [sent] = fake.calls
     assert (sent.content, sent.headers["API-Sign"]) == (_FORM, "sig1")
+
+
+class _SendsItsOwnTwice:
+    """A middleware that sends a request of its own over a one-shot stream, and sends it again after a 503."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Send a copy over a one-shot stream, twice when the first answer is a 503."""
+        own = httpx2.Request(
+            request.method,
+            request.url,
+            headers=request.headers,
+            stream=_Once(request.content),
+            extensions=request.extensions,
+        )
+        response = await call_next(own)
+        if response.status_code == httpx2.codes.SERVICE_UNAVAILABLE:
+            await response.aclose()
+            response = await call_next(own)
+        return response
+
+
+async def test_a_middlewares_own_request_over_a_one_shot_stream_is_signed_twice() -> None:
+    """Sign both sends of a request a middleware built over a stream it can read once, which is buffered first."""
+    fake = FakeTransport().reply("POST", "/v1/x", 503, 200)
+
+    await client(fake, auth=_CountsSignatures(), middleware=(_SendsItsOwnTwice(),)).post(
+        "x", body=Raw(_FORM), expect=nothing
+    )
+
+    assert [(request.content, request.headers["API-Sign"]) for request in fake.calls] == [
+        (_FORM, "sig1"),
+        (_FORM, "sig2"),
+    ]
+
+
+class _SyncOnly(httpx2.SyncByteStream):
+    """A stream an async client cannot send: it iterates synchronously alone."""
+
+    @override
+    def __iter__(self) -> Iterator[bytes]:
+        yield _FORM
+
+
+class _SetsASyncStream:
+    """A middleware that gives the request a stream it iterates synchronously alone, a bug of its own."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Set the stream, then pass the request on."""
+        request.stream = _SyncOnly()
+        return await call_next(request)
+
+
+async def test_a_stream_an_async_client_cannot_send_fails_as_a_type_error_under_a_signer() -> None:
+    """Raise the ``TypeError`` that names the stream, not a bare ``AssertionError``, when the signer reads it."""
+    fake = FakeTransport().reply("POST", "/v1/x", 200)
+    built = client(fake, auth=_CountsSignatures(), middleware=(_SetsASyncStream(),))
+
+    with pytest.raises(TypeError, match=r"_SyncOnly"):
+        await built.post("x", body=Raw(_FORM), expect=nothing)
+    assert fake.calls == ()
 
 
 class _FailsOver:

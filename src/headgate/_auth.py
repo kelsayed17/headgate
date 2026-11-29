@@ -571,17 +571,33 @@ async def signed(auth: SigningAuth, request: httpx2.Request, now: float) -> http
     *request* is left as the call made it, so a retry, a hedge and a redirect send its own body and headers again, and
     nothing ``sign`` writes reaches a hop it does not sign.
     """
+    try:
+        _ = request.content
+    except httpx2.RequestNotRead:
+        # A request a middleware built over a stream: buffered, so the middleware can send it again.
+        request.stream = httpx2.ByteStream(await _read(request))
+        request.read()
+    # Read from the stream, which a middleware may have wrapped in place (upload progress, compression), as it is sent.
+    body = await _read(request)
     copy = httpx2.Request(
-        request.method, request.url, headers=request.headers, stream=request.stream, extensions=request.extensions
+        request.method,
+        request.url,
+        headers=request.headers,
+        stream=httpx2.ByteStream(body),
+        extensions=request.extensions,
     )
-    # Read from the stream, which a middleware may have wrapped (upload progress, compression), as it is sent.
-    await copy.aread()
+    copy.read()
     before, origin = stamped_names(copy), httpx2.Origin(copy.url)
     auth.sign(copy, now)
     refuse_undeclared(auth, "sign", copy, before)
     refuse_moved(auth, "sign", copy, origin)
     request.extensions[SIGNED_HOP] = weakref.ref(request)
     return await settled(auth, "sign", copy, before)
+
+
+async def _read(request: httpx2.Request) -> bytes:
+    """Return the body *request*'s stream sends; one an async client cannot send raises ``TypeError``."""
+    return b"".join([chunk async for chunk in cast("httpx2.AsyncByteStream", request.stream)])
 
 
 def unsigned(request: httpx2.Request) -> None:
