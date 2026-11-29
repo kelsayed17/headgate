@@ -81,15 +81,16 @@ change the public API; such changes are listed under **Changed** and **Removed**
   sending the call again (the auth guide's `Digest`, httpx2's `DigestAuth`, a refresh) all did. Once a 301, 302 or
   303 that made the POST a GET has carried it to an answer, of any status, the call now goes on as that GET: an auth
   of your own that yields the call's own request again (the request it was given, or one built with its extensions,
-  with its method and URL) has the last request of the call's the server answered sent in its place, the GET,
-  carrying the headers and query parameters the auth declares as the yielded request carries them, and the POST is
-  never sent again. Whatever else the flow yields goes as it is: a token exchange, the refused GET
-  (`response.request`), a copy of it, another GET. A credential that names the POST's method and path, as a digest
-  does, is refused on the GET, and that 401 is the call's `AuthError`, with one POST. A `SigningAuth` and a
-  `CachedTokenAuth` send nothing again after such a redirect's 401, which is the call's `AuthError` with its body; a
-  `CachedTokenAuth` drops the rejected token, unless it is less than 60 seconds old, so the next call mints, as after
-  a one-shot upload's 401. A refusal after a redirect that keeps the method and the body (a 307, a 308, any redirect
-  of a GET) is re-sent as before.
+  with its method and URL) has the last request of the call's the server answered sent in its place, a new copy of
+  the GET as its redirect gave it, carrying the headers and query parameters the auth declares as the yielded request
+  carries them, but for a declared parameter the redirect's URL already holds, which keeps the server's value (a
+  presigned `Location`'s own `token`); nothing the flow holds is edited, and the POST is never sent again. Whatever
+  else the flow yields goes as it is: a token exchange, the refused GET (`response.request`), a copy of it, another
+  GET. A credential that names the POST's method and path, as a digest does, is refused on the GET, and that 401 is
+  the call's `AuthError`, with one POST. A `SigningAuth` and a `CachedTokenAuth` send nothing again after such a
+  redirect's 401, which is the call's `AuthError` with its body; a `CachedTokenAuth` drops the rejected token, unless
+  it is less than 60 seconds old, so the next call mints, as after a one-shot upload's 401. A refusal after a
+  redirect that keeps the method and the body (a 307, a 308, any redirect of a GET) is re-sent as before.
 - A `CachedTokenAuth` mint's hops went out with no `User-Agent` over the default transport, while the API call
   carried the client's (`shop-sync/1.4 headgate/...`), so a provider that refuses a request without one (GitHub's
   API) refused the mint. Every hop now carries the call's `User-Agent`, the client's, unless the mint set one itself.

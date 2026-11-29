@@ -17,6 +17,7 @@ redirected GET sent in its place, with the credential the yield carries, and wha
 from __future__ import annotations
 
 import asyncio
+import itertools
 from abc import abstractmethod
 from typing import TYPE_CHECKING, ClassVar, override
 
@@ -24,7 +25,7 @@ import httpx2
 import pytest
 
 from headgate import Auth, AuthError, CachedTokenAuth, Client, HttpOptions, Json, Minted, Raw, SigningAuth
-from headgate._responses import nothing
+from headgate._responses import as_bytes, nothing
 from tests.support.tokens import premint
 
 if TYPE_CHECKING:
@@ -556,3 +557,155 @@ async def test_the_get_the_call_goes_on_as_carries_the_credential_as_the_flow_le
         ("GET", "/orders/1"),
     ]
     assert (str(last.url), "x-session" in last.headers) == (f"{_BASE}/orders/1?view=full&sig=fresh", False)
+
+
+class _StampsAToken(_OwnAuth):
+    """Sends a ``token`` query parameter with its bearer; refused, stamps both afresh on the call and sends it again.
+
+    It keeps each request a refusal came back for, as it was handed them.
+    """
+
+    credential_params: ClassVar = frozenset({"token"})
+
+    def __init__(self) -> None:
+        """Keep no refused request yet."""
+        self.refused: list[httpx2.Request] = []
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["Authorization"] = "Bearer stale"
+        request.url = request.url.copy_merge_params({"token": "stale"})
+        response = yield request
+        while response.status_code == httpx2.codes.UNAUTHORIZED:
+            self.refused.append(response.request)
+            request.headers["Authorization"] = "Bearer fresh"
+            request.url = request.url.copy_merge_params({"token": "fresh"})
+            response = yield request
+
+
+@pytest.mark.parametrize(
+    ("location", "sent_as"),
+    [
+        pytest.param("/files/1?token=one-time-download", "/files/1?token=one-time-download", id="the-servers-kept"),
+        pytest.param("/files/1?part=2", "/files/1?part=2&token=fresh", id="one-it-lacks-carried"),
+    ],
+)
+async def test_the_get_the_call_goes_on_as_keeps_a_declared_parameter_its_redirect_gave(
+    location: str, sent_as: str
+) -> None:
+    """Keep the server's value of a declared parameter the redirect's URL holds; carry one it lacks as the call has it.
+
+    The redirect's GET was edited in place: a presigned URL's own ``token``, named as the auth's, went out as the
+    flow's, and the GET the flow was handed changed under it.
+    """
+    sent: list[httpx2.Request] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        if request.method == "POST":
+            return httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": f"{_BASE}{location}"})
+        fresh = request.headers.get("Authorization") == "Bearer fresh"
+        return httpx2.Response(httpx2.codes.OK if fresh else httpx2.codes.UNAUTHORIZED)
+
+    auth = _StampsAToken()
+    async with _client(auth, httpx2.MockTransport(answer)) as client:
+        await client.post("orders", body=_ORDER, expect=nothing)
+
+    *_, last = sent
+    assert [request.method for request in sent] == ["POST", "GET", "GET"]
+    assert (last.method, last.url.raw_path.decode(), last.headers["Authorization"]) == ("GET", sent_as, "Bearer fresh")
+    assert [request.headers["Authorization"] for request in auth.refused] == ["Bearer stale"], "left as it was handed"
+
+
+#: How many polls the job answers ``pending`` before ``done``.
+_PENDING_POLLS = 2
+
+
+class _PollsByResending(_OwnAuth):
+    """Sends the call, then its own request again for as long as the answer says ``pending``."""
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["Authorization"] = "Bearer t"
+        response = yield request
+        while await response.aread() == b"pending":
+            response = yield request
+
+
+async def test_a_flow_that_polls_with_the_calls_own_request_polls_the_get_the_call_goes_on_as() -> None:
+    """Send the 303's GET each time a flow yields the call's own request again, as polling does: one POST, then GETs."""
+    sent: list[tuple[str, str]] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append((request.method, request.url.path))
+        if request.method == "POST":
+            return httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": f"{_BASE}/jobs/1"})
+        polls = sum(method == "GET" for method, _ in sent)
+        return httpx2.Response(httpx2.codes.OK, content=b"pending" if polls <= _PENDING_POLLS else b"done")
+
+    async with _client(_PollsByResending(), httpx2.MockTransport(answer)) as client:
+        assert await client.post("jobs", body=_ORDER, expect=as_bytes) == b"done"
+
+    assert sent == [("POST", "/jobs"), ("GET", "/jobs/1"), ("GET", "/jobs/1"), ("GET", "/jobs/1")]
+
+
+class _EditsTheGetThenSendsTheCall(_StampsAToken):
+    """Scribbles a token of its own on the refused GET it is handed, then stamps the call afresh and sends it again."""
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        request.headers["Authorization"] = "Bearer stale"
+        response = yield request
+        if response.status_code == httpx2.codes.UNAUTHORIZED:
+            response.request.url = response.request.url.copy_merge_params({"token": "the-flows-own"})
+            request.headers["Authorization"] = "Bearer fresh"
+            request.url = request.url.copy_merge_params({"token": "fresh"})
+            yield request
+
+
+async def test_the_get_the_call_goes_on_as_is_the_one_its_redirect_gave_not_one_the_flow_edited() -> None:
+    """Build the GET the call goes on as from the redirect's hop as it was sent, whatever the flow did to it since."""
+    sent: list[httpx2.Request] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        if request.method == "POST":
+            return httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": f"{_BASE}/files/1"})
+        fresh = request.headers.get("Authorization") == "Bearer fresh"
+        return httpx2.Response(httpx2.codes.OK if fresh else httpx2.codes.UNAUTHORIZED)
+
+    async with _client(_EditsTheGetThenSendsTheCall(), httpx2.MockTransport(answer)) as client:
+        await client.post("orders", body=_ORDER, expect=nothing)
+
+    *_, last = sent
+    assert last.url.raw_path.decode() == "/files/1?token=fresh"
+
+
+class _PollsSigningEach(_OwnAuth):
+    """Polls by sending the call's own request again, signing each send with a ``sig`` of its own in the query."""
+
+    credential_params: ClassVar = frozenset({"sig"})
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        for sig in itertools.count(1):
+            request.url = request.url.copy_set_param("sig", str(sig))
+            response = yield request
+            if await response.aread() != b"pending":
+                return
+
+
+async def test_each_get_the_call_goes_on_as_is_built_afresh_for_the_credential_of_its_yield() -> None:
+    """Sign every poll's GET with its own yield's ``sig``: the GET each is built from is the redirect's, untouched."""
+    sent: list[str] = []
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        sent.append(f"{request.method} {request.url.raw_path.decode()}")
+        if request.method == "POST":
+            return httpx2.Response(httpx2.codes.SEE_OTHER, headers={"Location": f"{_BASE}/jobs/1"})
+        return httpx2.Response(httpx2.codes.OK, content=b"pending" if len(sent) <= _PENDING_POLLS + 1 else b"done")
+
+    async with _client(_PollsSigningEach(), httpx2.MockTransport(answer)) as client:
+        await client.post("jobs", body=_ORDER, expect=nothing)
+
+    assert sent == ["POST /jobs?sig=1", "GET /jobs/1", "GET /jobs/1?sig=2", "GET /jobs/1?sig=3"]

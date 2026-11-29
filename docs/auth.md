@@ -94,11 +94,13 @@ Once a redirect that changed the call's method (a POST a 303, a 302 or a 301 mad
 to an answer, of any status, the server answered the call, and the call goes on as that redirected request. A flow
 that then yields the call's own request again (the request it was given, or one built with its extensions, with its
 method and URL), as httpx2's `DigestAuth` does on a 401 and a refresh does on a 401 or a 403, has the last request of
-the call's the server answered sent in its place: the GET, carrying the headers and query parameters the auth declares
-as the yielded request carries them. The POST is never sent again, so no flow places an order twice. Whatever else
-the flow yields goes as it is: a token exchange, the refused GET (`response.request`) re-authenticated, a copy of it,
-another GET. A credential that names the POST's method and path, as a digest does, is refused on the GET too, and
-that 401 is the call's `AuthError`.
+the call's the server answered sent in its place: a new copy of the GET as its redirect gave it, carrying the headers
+and query parameters the auth declares as the yielded request carries them, but for a declared parameter the
+redirect's URL already holds, which keeps the server's value: a presigned `Location`'s own `token`, say, is not
+replaced by the auth's. Nothing the flow holds is edited, the GET it was handed (`response.request`) included. The POST
+is never sent again, so no flow places an order twice. Whatever else the flow yields goes as it is: a token exchange,
+the refused GET (`response.request`) re-authenticated, a copy of it, another GET. A credential that names the POST's
+method and path, as a digest does, is refused on the GET too, and that 401 is the call's `AuthError`.
 
 Digest auth is httpx2's own flow with the declarations added, since `httpx2.DigestAuth` declares nothing:
 

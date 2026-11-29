@@ -353,8 +353,9 @@ class Auth(httpx2.Auth, ABC):
 
     Once a redirect that changed the call's method (a POST a 303 made a GET) carried the call's request to an answer,
     of any status, the server answered the call, and the call goes on as that redirected request: a later yield of the
-    call's own request is sent as it, with the credential the yield carries, so the POST is never sent again. Whatever
-    else the flow yields goes as it is.
+    call's own request is sent as a new copy of it, with the credential the yield carries (but a declared parameter the
+    redirect's URL holds keeps the server's value), so the POST is never sent again. Whatever else the flow yields goes
+    as it is.
     """
 
     def __init_subclass__(cls, **kwargs: object) -> None:
