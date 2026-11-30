@@ -245,16 +245,29 @@ def test_a_drop_mid_response_takes_a_respond_step() -> None:
 
 
 @pytest.mark.parametrize(
-    ("method", "status"), [("HEAD", 200), ("GET", 204), ("GET", 304)], ids=["head", "no-content", "not-modified"]
+    ("method", "status", "length", "content"),
+    [
+        ("HEAD", 200, None, b""),
+        ("GET", 204, None, b""),
+        ("GET", 304, None, b""),
+        ("GET", 200, "0", b""),
+        ("GET", 200, "3", b"abc"),
+        ("GET", 200, " 3 ", b"abc"),
+    ],
+    ids=["head", "no-content", "not-modified", "length-zero", "length-reached", "length-padded"],
 )
 @pytest.mark.parametrize("stalled", [False, True], ids=["dropped", "stalled"])
-async def test_a_response_with_no_body_is_whole_before_the_drop(method: str, status: int, *, stalled: bool) -> None:
-    """Answer a HEAD, a 204 or a 304 whole: such a response is complete once its head arrives, so the drop cuts nothing.
+async def test_a_response_whose_framing_completed_is_whole_before_the_drop(
+    method: str, status: int, length: str | None, content: bytes, *, stalled: bool
+) -> None:
+    """Answer whole a response complete before the drop, so the drop after it cuts nothing, as on the network.
 
-    Each raised ``ReadError`` when its body was read, where on the network nothing fails.
+    A HEAD, a 204 and a 304 have no body, and one whose body reaches the ``Content-Length`` its head declares
+    (``Content-Length: 0`` included) has all of it. Each raised ``ReadError`` when its body was read.
     """
     clock = TestClock()
-    step = DropMidResponse(Respond(status, headers={"X-Id": "7"}), timeout=stalled)
+    declared = {} if length is None else {"Content-Length": length}
+    step = DropMidResponse(Respond(status, headers={"X-Id": "7", **declared}, content=content), timeout=stalled)
     network = built_on(clock.timing, lambda: FaultyTransport(schedule=[step]))
     request = httpx2.Request(method, "https://api.test/orders", extensions={"timeout": {"read": _READ_TIMEOUT}})
 
@@ -262,8 +275,19 @@ async def test_a_response_with_no_body_is_whole_before_the_drop(method: str, sta
     body = await response.aread()
     await response.aclose()
 
-    assert (response.status_code, response.headers["X-Id"], body) == (status, "7", b"")
+    assert (response.status_code, response.headers["X-Id"], body) == (status, "7", content)
     assert (network.calls[0].error, network.calls[0].response_closed, clock.sleeps) == (None, True, [])
+
+
+async def test_a_body_short_of_its_declared_length_is_cut_by_the_drop() -> None:
+    """Drop a body that falls short of the ``Content-Length`` its head declares: the head says more was to come."""
+    network = FaultyTransport(schedule=[DropMidResponse(Respond(headers={"Content-Length": "10"}, content=b"abc"))])
+    request, _ = _request()
+
+    response = await network.handle_async_request(request)
+    with pytest.raises(httpx2.ReadError):
+        await response.aread()
+    await response.aclose()
 
 
 async def test_a_stalled_response_times_out_at_the_read_timeout_after_what_arrived() -> None:

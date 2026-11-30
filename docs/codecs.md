@@ -74,9 +74,10 @@ Every member, and every function `decoder` and `encoder` build, is synchronous: 
 await. A member that breaks the protocol raises `TypeError` naming it as it was called, such as
 `MyCodec.decoder(list[Order])`, never `ResponseParseError` or an option you did not write:
 
-- a `decoder` or an `encoder` that is async, returns no function (a forgotten `return`, or a class or a type in its
-  place, such as the one it was asked for, whose constructor takes fields, not bytes) or returns an async one, where
-  the reader or the writer is built;
+- a `decoder` or an `encoder` that is async, returns no function (a forgotten `return`, or a model class in its place,
+  such as the one it was asked for, which takes its fields, not bytes: return the function the library builds for the
+  type) or returns an async one, where the reader or the writer is built. A class that takes the bytes, such as
+  `bytes` or `int`, is a function of them, and is taken;
 - a `media_type` that is not a `str`, where the writer is built and in `check_codec`, or `ValueError` where the writer
   is built for one that is empty, is not `type/subtype` (parameters may follow), or holds a line break, a NUL or a
   character outside ASCII;

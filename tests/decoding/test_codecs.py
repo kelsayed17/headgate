@@ -16,6 +16,7 @@ import json
 import re
 import sys
 import traceback
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, Literal, Optional, cast, override
 
 import httpx2
@@ -342,10 +343,27 @@ def _builds_a_class(self: object, type_: object, /) -> type:
     return _Row
 
 
+@dataclass(frozen=True)
+class _Boxed[T]:
+    """A generic model, which takes its one field, of any type."""
+
+    value: T
+
+
+def _builds_a_parametrized_model(self: object, type_: object, /) -> object:
+    """Return a parametrized model where a function goes, as a decoder of a generic model asked for one returns it."""
+    del self, type_
+    return _Boxed[int]
+
+
 def _builds_its_type(self: object, type_: object, /) -> object:
-    """Return the type it was asked for, where a function of the body's bytes goes, as a forgotten decoder does."""
+    """Return the type it was asked for, as a function of the body's bytes: ``int(b"42")`` is ``42``."""
     del self
     return type_
+
+
+#: What a refusal of a model class in a function's place says to write.
+_NOT_THE_TYPE: Final = "return the function the library builds for the type, not the type itself"
 
 
 #: Why a codec's member, or a function it builds, is refused for being async.
@@ -378,10 +396,16 @@ _ENCODES: Final = "a function writing a value as bytes"
             _builds_an_async_function,
             f"returns {_DECODES} (got the coroutine function _runs_later): {_MEMBERS_SYNCHRONOUS}",
         ),
-        (_builds_a_class, f"returns {_DECODES} (got the class _Row)"),
-        (_builds_its_type, f"returns {_DECODES} (got the type dict[str, int])"),
+        (
+            _builds_a_class,
+            f"returns {_DECODES} (got the class _Row, a model class, which takes its fields): {_NOT_THE_TYPE}",
+        ),
+        (
+            _builds_a_parametrized_model,
+            f"returns {_DECODES} (got the type _Boxed[int], a model class, which takes its fields): {_NOT_THE_TYPE}",
+        ),
     ],
-    ids=["async", "no-return", "async-function", "a-class", "its-type"],
+    ids=["async", "no-return", "async-function", "a-model", "a-parametrized-model"],
 )
 def test_a_decoder_that_builds_no_synchronous_function_is_refused_where_it_is_built(
     build: Callable[[Codec], object], decoder: object, says: str
@@ -390,8 +414,8 @@ def test_a_decoder_that_builds_no_synchronous_function_is_refused_where_it_is_bu
 
     Each was taken, and every body failed as the server's unreadable one (``'coroutine' object is not callable``) or
     read as a coroutine; ``check_codec`` said the codec built a decoder for a class it cannot decode, or read back a
-    coroutine. A coroutine ``decoder()`` returned is closed unrun, so Python warns of nothing. A class or a type in
-    place of the function, such as the type it was asked for, was taken too, and each body was handed to its
+    coroutine. A coroutine ``decoder()`` returned is closed unrun, so Python warns of nothing. A model class in place
+    of the function, the type it was asked for, or one parametrized, was taken too, and each body was handed to its
     constructor, which takes fields, not bytes.
     """
     with pytest.raises(TypeError) as raised:
@@ -419,22 +443,38 @@ def test_a_decoder_that_builds_no_synchronous_function_is_refused_where_it_is_bu
             _builds_an_async_function,
             f"returns {_ENCODES} (got the coroutine function _runs_later): {_MEMBERS_SYNCHRONOUS}",
         ),
-        (_builds_a_class, f"returns {_ENCODES} (got the class _Row)"),
+        (
+            _builds_a_class,
+            f"returns {_ENCODES} (got the class _Row, a model class, which takes its fields): {_NOT_THE_TYPE}",
+        ),
     ],
-    ids=["async", "no-return", "async-function", "a-class"],
+    ids=["async", "no-return", "async-function", "a-model"],
 )
 def test_an_encoder_that_builds_no_synchronous_function_is_refused_where_it_is_built(
     build: Callable[[Codec], object], built_for: str, encoder: object, says: str
 ) -> None:
     """Refuse, naming the codec's ``encoder``, one that is async, forgot its ``return``, or returns an ``async def``.
 
-    A reader that reads an empty body as an empty array builds one too, to encode it. A class in place of the
+    A reader that reads an empty body as an empty array builds one too, to encode it. A model class in place of the
     function is refused where the writer is built too, as a decoder's is, where it failed only at the first write.
     """
     with pytest.raises(TypeError) as raised:
         build(_breaking("_Broken", encoder=encoder))
     assert str(raised.value) == f"_Broken.encoder({built_for}) {says}"
     gc.collect()
+
+
+@pytest.mark.parametrize(("type_", "read"), [(bytes, b"42"), (int, 42), (float, 42.0)], ids=["bytes", "int", "float"])
+def test_a_class_that_takes_the_bytes_is_a_function_of_them(type_: type, read: object) -> None:
+    """Take a class that takes a body's bytes, ``bytes``, ``int`` or ``float``, as a decoder's or an encoder's function.
+
+    A refusal of every class a member returned refused these too, though each read every body: ``int(b"42")`` is ``42``.
+    """
+    codec = _breaking("_Plain", decoder=_builds_its_type, encoder=_builds_its_type)
+
+    assert decode_with(codec, b"42", type_) == read
+    assert reader_for(codec, type_)(response(b"42")) == read
+    assert writer_for(codec, bytes)(b"42").content == b"42"
 
 
 def _describes_nothing(self: object, error: Exception, /) -> None:

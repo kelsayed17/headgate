@@ -174,8 +174,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 - `DropMidResponse` on a HEAD, or with a 204 or a 304, raised `httpx2.ReadError` (`TransportError` from a call) when
   its body was read, where on the network such a response is complete once its head arrives, so a drop after it fails
-  nothing. It now answers as the network does: the body reads to its end, and the send's `FaultCall` records no
-  `error`.
+  nothing; and so did one whose body reaches the `Content-Length` its head declares, `Content-Length: 0` included,
+  which its framing says is complete. Each now answers as the network does: the body reads to its end, and the send's
+  `FaultCall` records no `error`. A body short of its declared length is still cut by the drop.
 - A `Respond` whose `headers=` is an `httpx2.Headers` holding a value outside ASCII as bytes,
   `httpx2.Headers([(b"X-Name", "é".encode())])`, passed its checks, since such bytes go out as given, then failed with
   `UnicodeEncodeError` when `FakeTransport` or `FaultyTransport` served it. Both now send each line as the bytes it was
@@ -193,13 +194,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
   alone.
 - A plain `refuse=` that returns a coroutine, what an `async def` it calls returns, was refused at the call, but its
   coroutine was left open, so Python still warned that it was never awaited. It is now closed unrun.
-- A codec whose `decoder()` returns a class or a type in place of a function, such as the type it was asked for, was
-  taken, and every body was handed to its constructor, which takes fields, not bytes: a call failed as the server's
-  unreadable body, or read the bytes into a field. It now raises `TypeError` where the reader is built, naming the
-  member:
-  `Codec.decoder(Order) returns a function of the body's bytes (got the class Order)`; an `encoder()` that does the
-  same is refused where the writer is built, where it failed at the first write. A codec of raw bytes returns
-  `lambda content: content`, not `bytes`.
+- A codec whose `decoder()` returns a model class in place of a function, the type it was asked for
+  (`decoder(Order)` returning `Order`), was taken, and every body was handed to its constructor, which takes fields,
+  not bytes: a call failed as the server's unreadable body, or read the bytes into a field. It now raises `TypeError`
+  where the reader is built, naming the member and what to write: `Codec.decoder(Order) returns a function of the
+  body's bytes (got the class Order, a model class, which takes its fields): return the function the library builds
+  for the type, not the type itself`, and so does a parametrized one, `Page[Item]`. An `encoder()` that does the same
+  is refused where the writer is built, where it failed at the first write. A class that takes the bytes, such as
+  `bytes`, `int` or `float` (`int(b"42")` is `42`), is a function of them, and is taken as before.
 - `check_codec` given a codec whose `media_type` is not a `str` failed with `re`'s own `TypeError: expected string or
   bytes-like object`. It now raises the `TypeError` a writer raises, naming `Codec.media_type`.
 - `writer_for` took a codec's `media_type` that is not `type/subtype`, such as `"json"`, though `check_codec` fails

@@ -20,7 +20,7 @@ from typing import Annotated, Final, ForwardRef, Literal, Protocol, cast, get_ar
 
 from typing_extensions import TypeForm
 
-from headgate._core import check_kind, is_type, named, type_text
+from headgate._core import check_kind, is_model_class, named, type_text
 from headgate._failures import NESTED_TOO_DEEPLY, reader_misuse, shorten
 from headgate._request_body import EncodedBody, Writer, check_content_type
 from headgate._responses import Reader, _body_reader, async_kind
@@ -58,8 +58,8 @@ class Codec(Protocol):
     Each member is synchronous, as is each function ``decoder`` and ``encoder`` build: a reader and a writer call them
     and never await. A member that breaks this protocol raises ``TypeError`` naming it, never ``ResponseParseError`` or
     an option the caller did not write: a ``decoder`` or an ``encoder`` that is async, returns no function (a forgotten
-    ``return``, or a class or a type in its place, such as the type it was asked for) or returns an async one, where
-    the reader or the writer is built; a ``media_type`` that is empty, is not ``type/subtype`` or no header can carry,
+    ``return``, or a model class in its place, such as the type it was asked for) or returns an async one, where the
+    reader or the writer is built; a ``media_type`` that is empty, is not ``type/subtype`` or no header can carry,
     where the writer is built; an encoder's function that writes anything but ``bytes``, when the writer is called; and
     a ``describe`` that raises or returns anything but a ``str``, at the first error it describes, which a call raises
     as it is.
@@ -158,14 +158,21 @@ def _built(called: str, made: object, wanted: str) -> None:
     """Refuse *made*, what a codec's member returned when *called*, unless it is a synchronous function: *wanted*.
 
     :raises TypeError: naming the member as it was called, ``Codec.decoder(list[Order])``, for a coroutine (an
-        ``async def`` member), anything that cannot be called (``None``, from a forgotten ``return``), a class or a
-        type, such as the type the member was asked for, whose constructor takes fields, not bytes, and an async
-        function, which no reader or writer awaits: each failed every body as the server's, or reached the wire as
-        a coroutine.
+        ``async def`` member), anything that cannot be called (``None``, from a forgotten ``return``), a model class,
+        such as the type the member was asked for, or one parametrized (``Page[Item]``), which takes its fields, not
+        bytes, saying what to return instead, and an async function, which no reader or writer awaits: each failed
+        every body as the server's, or reached the wire as a coroutine. A class that takes the bytes (``bytes``,
+        ``int``) is a function of them, and is taken.
     """
     _refuse_coroutine(called, made)
-    if not callable(made) or is_type(made):
+    if not callable(made):
         msg = f"{called} returns {wanted} (got {named(made)})"
+        raise TypeError(msg)
+    if is_model_class(get_origin(made) or made):
+        msg = (
+            f"{called} returns {wanted} (got {named(made)}, a model class, which takes its fields): return the "
+            "function the library builds for the type, not the type itself"
+        )
         raise TypeError(msg)
     if (got := async_kind(made)) is not None:
         msg = f"{called} returns {wanted} (got {got}): {_SYNCHRONOUS}"

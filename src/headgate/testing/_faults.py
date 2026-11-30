@@ -224,9 +224,10 @@ class DropMidResponse:
     connection lost while a response arrives, so a stream is handed that body, then fails. With ``timeout=True`` the
     server stops sending instead: a read past the body waits out the request's read timeout, then raises
     ``httpx2.ReadTimeout``, and without a read timeout waits until it is cancelled, as ``Slow(math.inf)`` does. A
-    response that has no body (one to a HEAD, a 204 or a 304) is complete once its head arrives, so the drop after it
-    fails nothing, as on the network. ``DropMidResponse()`` drops the connection once the head of an empty 200 has
-    arrived.
+    response its framing says is complete before the drop is answered whole, as on the network, so the drop after it
+    fails nothing: one with no body (to a HEAD, a 204 or a 304), and one whose body reaches the ``Content-Length`` its
+    head declares, ``Content-Length: 0`` included. ``DropMidResponse()`` drops the connection once the head of an
+    empty 200 has arrived.
     """
 
     respond: Respond = field(default_factory=Respond)
@@ -472,8 +473,6 @@ class FaultyTransport(httpx2.AsyncBaseTransport):
                 return _respond(then, request, call)
             case DropMidResponse(respond=respond, timeout=timeout):
                 await _write(request, call)
-                if request.method == "HEAD" or respond.status_code in _NO_BODY:
-                    return _respond(respond, request, call)  # whole at its head: the drop after it cuts nothing
                 cut = functools.partial(self._wait, math.inf, request) if timeout else functools.partial(_lost, request)
                 return _respond(respond, request, call, cut=cut)
             case _:
@@ -549,12 +548,28 @@ def _json_body(value: object) -> bytes:
     return encoded_json(value, subject="json=", takes=_JSON_TAKES, instead=_JSON_INSTEAD, compact=False)
 
 
+def _complete(request: httpx2.Request, status: int, headers: list[tuple[bytes, bytes]], content: bytes) -> bool:
+    """Return whether the response to *request* is complete, as its framing says, once *content* has arrived.
+
+    One to a HEAD, or with a 204 or a 304, has no body, whatever its head says (RFC 9110), and one whose head declares
+    one ``Content-Length`` has all of its body once that many bytes arrived.
+    """
+    if request.method == "HEAD" or status in _NO_BODY:
+        return True
+    declared = [value.strip() for name, value in headers if name.lower() == b"content-length"]
+    return declared == [str(len(content)).encode()]
+
+
 def _respond(
     step: Respond, request: httpx2.Request, call: _Send, *, cut: Callable[[], Awaitable[None]] | None = None
 ) -> httpx2.Response:
-    """Return the response *step* describes, whose body records its close in *call*, and is cut short by *cut*."""
+    """Return the response *step* describes, whose body records its close in *call*, and is cut short by *cut*.
+
+    A response complete as its framing says is never cut: the drop after it loses nothing, as on the network.
+    """
     headers, content = response_parts(step)
-    body = _TrackedBody(content, call, cut=cut)
+    whole = cut is None or _complete(request, step.status_code, headers, content)
+    body = _TrackedBody(content, call, cut=None if whole else cut)
     response = httpx2.Response(step.status_code, headers=headers, stream=body, request=request)
     call.response = response
     return response
