@@ -44,8 +44,11 @@ A `ClientError` the client raises names its `base_url`'s host as its `source`, `
 Every option object is a frozen dataclass that takes its fields by keyword and validates when it is built, so a bad
 value fails where it is written, and freezes the collections it is given. Change one with `dataclasses.replace`. Two
 take positions too: a `Rate` its requests and its period, `Rate(10, 1.0)` (or `Rate.per_second(10)`), and a `Route`
-its fragment, first, `Route("/exports", deadline=300.0)`. A `Route` is a plain value, not a dataclass, so build a new
-one to change it.
+its fragment, first, `Route("/exports", deadline=300.0)`. A `Route` is a plain value, not a dataclass: change one with
+`copy.replace(route, fragment=..., deadline=...)`, which checks the copy as a new route is checked. Each copies,
+deep-copies and pickles; a shared `RateBudget`, `RetryBudget` or `BreakerRegistry` one holds stays shared, and refuses
+pickling. `Timeouts.DEFAULT` is fixed: assigning it, which would change every client the process builds after, raises
+`AttributeError`; set a client's own with `CallPolicy(timeout=Timeouts(...))`.
 
 - **`base_url`**: the API root. A relative path in a call is joined onto it (a trailing `/` is added if missing), and
   its origin is the one credentials are sent to. It is an `http` or `https` URL with a host and nothing after its path:
@@ -105,7 +108,11 @@ budget), and `None` turns it off: `retry=None` sends once, `deadline=None` sets 
 of the route's own, and `cache=None` keeps the paths out of the cache. A route's `timeout=` sets the phases it names,
 under a view's and a call's own, and may be no longer than the deadline its paths run under. The first route whose fragment a
 call's path holds is the call's route, whole; two routes never combine. A call's own options, and its view's, win
-over its route's. An unknown option, or a value of the wrong kind (`retry=False`), raises `TypeError`.
+over its route's. An unknown option, or a value of the wrong kind (`retry=False`), raises `TypeError`. A fragment is
+path segments alone: one holding a `?` or a `#` (`Route("search?kind=full")`) matches no call's path, and raises
+`ValueError` (a `?` escaped inside a segment is `%3F`). So does a route no call could take, since one before it
+matches every path it does: a repeat, or `Route("/exports/big")` after `Route("/exports")`; put the longer fragment
+first.
 
 ## HttpOptions
 
@@ -297,10 +304,11 @@ leaves it out (see [partitions](caching.md#partitions)). An auth subclasses [`he
 A middleware reads its call through `headgate.call_view(request)`, a `headgate.events.CallView` taken when asked: its
 `call`, the call's `CallInfo` (method, URL, absolute URL and `template`, the same record events carry), its `attempt` (1 on the first send,
 2 on the first retry or hedge) and the seconds `remaining` before its deadline, or `None` without one. It returns
-`None` for a request no client call built. A request a `CachedTokenAuth`'s `mint` yields goes through the middleware
-too, as every request the client sends does, and its view is the hop's own: its `call` names the hop's method and URL,
-and `remaining` is `None`, though the hop's timeouts are still cut to what the call's deadline leaves. No observer sees
-an event for a hop: its time is part of the call's.
+`None` for a request no client call built. An auth flow's [own request](auth.md#requests-of-the-flows-own), a request a
+`CachedTokenAuth`'s `mint` yields included, goes through the middleware too, as every request the client sends does,
+and its view is that request's own: its `call` names the request's method and URL, with no template, its `attempt`
+counts the request's sends, and `remaining` is `None`, though the request's timeouts are still cut to what the call's
+deadline leaves. No observer sees an event for it: its time is part of the call's.
 
 <!-- docs-test: run -->
 ```python

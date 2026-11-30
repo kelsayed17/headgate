@@ -473,7 +473,7 @@ class _ReAuthenticates(Auth):
         request.headers["Authorization"] = "Bearer old"
         response = yield request
         if response.status_code == httpx2.codes.UNAUTHORIZED:
-            yield httpx2.Request("POST", _EXCHANGE_URL)
+            yield self.own_request(httpx2.Request("POST", _EXCHANGE_URL))
             request.headers["Authorization"] = "Bearer new"
             yield request
 
@@ -498,9 +498,16 @@ class _Rebuilds(Auth):
 
 
 def _over(network: FaultyTransport, auth: Auth, policy: CallPolicy | None = None) -> Client:
-    """Return a client with *auth* over *network*, re-sending once without waiting unless *policy* says otherwise."""
+    """Return a client with *auth* over *network*, re-sending once without waiting unless *policy* says otherwise.
+
+    It trusts the token host, so an exchange of a flow's own goes to it.
+    """
+    trusting = SecurityOptions(trusted_origins=frozenset({"https://login.example.test"}))
     return Client(
-        base_url=_BASE, auth=auth, policy=policy or CallPolicy(retry=_ONCE_MORE), http=HttpOptions(transport=network)
+        base_url=_BASE,
+        auth=auth,
+        policy=policy or CallPolicy(retry=_ONCE_MORE),
+        http=HttpOptions(transport=network, security=trusting),
     )
 
 
@@ -529,7 +536,7 @@ async def test_a_re_mint_after_the_post_may_have_been_processed_is_not_retryable
     assert (error.retryable, error.sent) == (False, True)
 
 
-async def test_an_exchange_after_a_303_took_the_post_is_not_retryable() -> None:
+async def test_an_own_request_after_a_303_took_the_post_is_not_retryable() -> None:
     """Judge an auth's own exchange that failed after a 303 took the POST by the call: not retryable.
 
     The flow answers the 303's GET's 401 with an exchange of its own, which goes out as it was yielded.

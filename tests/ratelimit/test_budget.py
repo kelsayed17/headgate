@@ -959,10 +959,18 @@ async def test_recovery_never_lifts_the_rate_past_the_configured_one() -> None:
 
 
 def test_a_budget_shows_its_state() -> None:
-    """Name the rate, the rate pacing runs at now, what is in flight and the pause left."""
-    budget = built_on(Timing(clock=TestClock()), lambda: RateBudget(Rate.per_second(10)))
+    """Show what the constructor took, then the state now under the names it is read by.
+
+    It showed ``effective=``, which no keyword or attribute is named, and left out ``max_in_flight`` and ``adaptive``.
+    """
+    budget = built_on(Timing(clock=TestClock()), lambda: RateBudget(Rate.per_second(10), max_in_flight=3))
+    unadaptive = built_on(Timing(clock=TestClock()), lambda: RateBudget(Rate.per_second(10), adaptive=None))
 
     assert repr(budget) == (
-        "RateBudget(Rate(requests=10, period=1.0), effective=Rate(requests=10.0, period=1.0), in_flight=0, "
-        "pause_remaining=0)"
+        "RateBudget(Rate(requests=10, period=1.0), max_in_flight=3, adaptive=Adaptive(decrease=0.5, increase=0.1, "
+        "min_rate=0.1), effective_rate=Rate(requests=10.0, period=1.0), in_flight=0, pause_remaining=0)"
     )
+    assert repr(unadaptive).startswith("RateBudget(Rate(requests=10, period=1.0), max_in_flight=None, adaptive=None, ")
+    for name in ("max_in_flight", "adaptive", "effective_rate", "in_flight", "pause_remaining"):
+        assert f"{name}=" in repr(budget)
+        assert hasattr(budget, name)

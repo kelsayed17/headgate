@@ -11,17 +11,21 @@ else is observed on the requests a scripted network receives.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import copy
 import dataclasses
 import importlib.metadata
 import math
+import pickle
 import re
 import ssl
 import sys
 import time
 import uuid
+from collections.abc import MutableMapping
 from dataclasses import replace
 from textwrap import dedent
-from types import MappingProxyType, MethodType
+from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast, override
 
 import httpx2
@@ -48,9 +52,9 @@ from headgate.testing import budget_for
 from tests.support.wire import Script
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterator
+    from collections.abc import Callable, Coroutine, Iterator, Mapping
     from pathlib import Path
-    from types import CoroutineType
+    from types import CoroutineType, MappingProxyType
 
 
 _RATE = Rate.per_second(1000)
@@ -239,7 +243,10 @@ def test_default_transport_settings_cannot_ride_a_custom_transport(build: Callab
 
 
 def test_options_freeze_and_normalize_what_they_are_given() -> None:
-    """Copy headers into a read-only mapping, normalize origins and request-id names, and make sequences tuples."""
+    """Copy headers into a read-only mapping, normalize origins and request-id names, and make sequences tuples.
+
+    An edit to the headers read raises ``TypeError``: a read that was a new ``dict`` took one, and dropped it unsaid.
+    """
     headers = {"X-A": "1"}
     routes = [Route("/r", rate=_RATE), Route("/reports")]
     origins = frozenset({"HTTPS://CDN.example.test:443/", "http://files.example.test:8080"})
@@ -249,11 +256,54 @@ def test_options_freeze_and_normalize_what_they_are_given() -> None:
     policy = CallPolicy(routes=tuple(routes))
     headers["X-A"] = "changed"
 
-    assert isinstance(options.headers, MappingProxyType)
-    assert options.headers == {"X-A": "1"}
+    with pytest.raises(TypeError, match="does not support item assignment"):
+        cast("dict[str, str]", options.headers)["X-A"] = "edited"
+    assert not isinstance(options.headers, MutableMapping)
+    assert (options.headers, len(options.headers), options.headers["X-A"]) == ({"X-A": "1"}, 1, "1")
+    assert options.headers is options.headers
     assert options.security.trusted_origins == {"https://cdn.example.test", "http://files.example.test:8080"}
     assert options.request_id_headers == ("x-trace-id",)
     assert policy.routes == tuple(routes)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"X-Tenant": "7", "Accept-Language": "en"}, httpx2.Headers({"X-Tenant": "7"})],
+    ids=["none", "mapping", "httpx2-headers"],
+)
+def test_http_options_copy_deep_copy_and_pickle_with_their_headers(headers: Mapping[str, str]) -> None:
+    """Copy, deep-copy, pickle and turn into a dict the options, whatever headers they hold, none at all included.
+
+    They held the headers as a ``mappingproxy``, which neither pickles nor deep-copies, so ``HttpOptions()`` failed all
+    three, and ``copy.deepcopy`` of any settings holding it. ``copy.deepcopy`` replays what ``pickle.loads`` would.
+    """
+    options = HttpOptions(headers=headers)
+    copied = copy.deepcopy(options)
+
+    assert (copied, copy.copy(options)) == (options, options)
+    assert copied.headers == dict(headers)
+    assert not isinstance(copied.headers, MutableMapping)
+    assert b"HttpOptions" in pickle.dumps(options)
+    assert dataclasses.asdict(options)["headers"] == dict(headers)
+    assert dataclasses.replace(options, max_redirects=2).headers == dict(headers)
+    assert repr(options.headers) == repr(dict(headers))
+
+
+def test_http_options_headers_merge_and_copy_into_a_dict() -> None:
+    """Merge the options' headers with ``|`` on either side, and copy them, into a new ``dict``, as 0.16.0's did.
+
+    They were a ``mappingproxy``, whose ``|`` and ``copy()`` a read-only mapping of the options' own lost, so
+    ``HttpOptions(headers=base.headers | {...})`` raised ``TypeError``.
+    """
+    base = HttpOptions(headers={"X-Client-Id": "abc"})
+    headers = cast("MappingProxyType[str, str]", base.headers)  # 0.16.0's type, whose | and copy() it keeps
+    merged = headers | {"X-Extra": "1"}
+    assert (merged, type(merged)) == ({"X-Client-Id": "abc", "X-Extra": "1"}, dict)
+    assert {"X-Client-Id": "x", "X-Extra": "1"} | headers == {"X-Client-Id": "abc", "X-Extra": "1"}
+    copied = headers.copy()
+    copied["X-Extra"] = "1"
+    assert (type(copied), base.headers) == (dict, {"X-Client-Id": "abc"})
+    assert HttpOptions(headers=headers | {"X-Extra": "1"}).headers == merged
 
 
 # --- What reaches httpx2 ---
@@ -446,6 +496,28 @@ async def test_the_default_idempotency_keys_are_random_uuids() -> None:
 
     keys = [uuid.UUID(request.headers["idempotency-key"]) for request in script.sent]
     assert keys[0] != keys[1]
+
+
+def test_a_factory_is_called_for_a_call_alone() -> None:
+    """Call the factory for each POST or PATCH a client sends, never where the keys are built or copied.
+
+    It was called once where ``IdempotencyKeys`` was built, and again at each ``dataclasses.replace``: a counting
+    factory lost its first key, and one that reads request scope (a ``ContextVar``) failed at import with its own
+    ``LookupError``. What it returns is checked at the call, naming ``factory=``.
+    """
+    made: list[str] = []
+
+    def key() -> str:
+        made.append(f"k{len(made)}")
+        return made[-1]
+
+    keys = IdempotencyKeys(factory=key)
+    dataclasses.replace(keys, header="X-Request-Key")
+    copy.replace(keys, header="X-Request-Key")
+    IdempotencyKeys(factory=contextvars.ContextVar[str]("inbound_request_key").get)
+
+    assert made == []
+    assert repr(IdempotencyKeys().factory) == "<str(uuid.uuid4())>"
 
 
 # --- Routes ---
@@ -712,6 +784,35 @@ def test_a_timeout_is_checked_against_the_deadline_of_its_policy() -> None:
     with pytest.raises(ValueError, match=r"^read timeout 120s is longer than the 60s deadline"):
         CallPolicy(timeout=Timeouts(read=120.0), deadline=60.0)
     assert CallPolicy(timeout=Timeouts(read=120.0), deadline=None).timeout == Timeouts(read=120.0)
+
+
+def test_the_default_timeouts_are_fixed() -> None:
+    """Refuse a new ``Timeouts.DEFAULT``, or its deletion: every client the process builds after it would send it."""
+    before = Timeouts.DEFAULT
+    message = r"^Timeouts\.DEFAULT is fixed: .* set a client's own with CallPolicy\(timeout=Timeouts\(\.\.\.\)\)"
+
+    with pytest.raises(AttributeError, match=message):
+        cast("Any", Timeouts).DEFAULT = Timeouts(connect=1.0, read=2.0, write=3.0, pool=4.0)
+    with pytest.raises(AttributeError, match=message):
+        del cast("Any", Timeouts).DEFAULT
+
+    assert Timeouts.DEFAULT is before
+    assert before == Timeouts(connect=10.0, read=30.0, write=10.0, pool=15.0)
+
+
+async def test_the_type_checker_refuses_a_new_default_timeouts(tmp_path: Path) -> None:
+    """Report an assignment to ``Timeouts.DEFAULT``, a final class attribute, as the type error it is."""
+    code, out = await _type_errors(
+        tmp_path,
+        """
+        from headgate import Timeouts
+
+        Timeouts.DEFAULT = Timeouts(read=1.0)
+        """,
+    )
+
+    assert code != 0, out
+    assert "invalid-assignment" in out, out
 
 
 @pytest.mark.parametrize("name", ["timeout", "observers", "middleware"])

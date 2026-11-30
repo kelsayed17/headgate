@@ -33,7 +33,7 @@ from tests.security._servers import CERTS, serving
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
     from tests.security._servers import Answer, Seen
 
@@ -45,6 +45,8 @@ _PRIVATE: Final = "127.0.0.2"
 _V6: Final = "::1"
 #: A timeout that ends at once a request curl sends to the wrong endpoint (TLS to a plain server, which waits).
 _SHORT: Final = httpx2.Timeout(2.0)
+#: No curl options: what the transport takes when given none.
+_NO_OPTIONS: Final[Mapping[CurlOpt, object]] = types.MappingProxyType({})
 
 
 def _strict_transport(_seen: Seen) -> Answer:
@@ -85,7 +87,7 @@ class _Resolver:
         return self.answer
 
 
-def _pinned(guard: AddressGuard, curl_options: dict[CurlOpt, Any] | None = None) -> AsyncCurlTransport:
+def _pinned(guard: AddressGuard, curl_options: Mapping[CurlOpt, object] = _NO_OPTIONS) -> AsyncCurlTransport:
     """Return a curl transport bound to *guard*, as a guarded client's construction binds it."""
     transport = AsyncCurlTransport(impersonate="chrome", curl_options=curl_options)
     binding = guard_binding(transport)

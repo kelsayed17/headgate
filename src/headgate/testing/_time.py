@@ -14,7 +14,7 @@ import math
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
-from typing import Final, Self, cast, final
+from typing import Final, NoReturn, Self, cast, final, override
 
 from headgate._core import (
     RandomSource,
@@ -23,6 +23,7 @@ from headgate._core import (
     check_number,
     current_timing,
     option_text,
+    refuse_pickle,
     sealed,
     system_random,
     timing_override,
@@ -51,6 +52,9 @@ class TestClock:
     Once the event loop has turned a few times with no sleep beginning or ending, so that every task not sleeping has
     reached its next wait, the clock moves to the earliest wake. Two calls backing off 30 seconds together both retry
     at 30, not one at 30 and the other at 60.
+
+    A clock is one test's live time, shared as a budget is: a copy or a deep copy of it, or of what holds it (its
+    :attr:`timing`), is the clock itself, and pickling it raises ``TypeError``.
     """
 
     # Not a test class, whatever pytest's name-based collection thinks of "Test...".
@@ -204,6 +208,20 @@ class TestClock:
         """Build everything constructed inside the block on this clock; yield it."""
         with timing_override(self.timing):
             yield self
+
+    def __copy__(self) -> Self:
+        """Return this clock itself: a copy of a test's time is that time, so its holders share it."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Self:
+        """Return this clock itself, as :meth:`__copy__` does, so a deep copy of its timing keeps driving it."""
+        del memo
+        return self
+
+    @override
+    def __reduce__(self) -> NoReturn:
+        """Refuse to be pickled: a clock is live state the clients built on it share, raising ``TypeError``."""
+        refuse_pickle(self)
 
 
 def _check_step(option: str, seconds: float) -> None:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import pickle
 import traceback
 from collections.abc import MutableMapping
 from typing import Any, Final, NoReturn, Protocol, cast
@@ -431,6 +432,48 @@ def test_an_expects_repr_reads_as_it_is_built() -> None:
         "Expect(Reader(nothing), headers={'If-Match': '***', 'X-Api-Key': '***'}, accept=None)"
         ".on(404, Reader(nothing)).on(409, Reader(as_text))"
     )
+
+
+#: Credentials under names no list of secret names foresees, each its own value, and a header that carries none.
+_UNFORESEEN: Final = {
+    "Authentication": "Bearer s3cret-1",
+    "DPoP": "eyJhbGciOi.s3cret-2",
+    "CB-ACCESS-SIGN": "s3cret-3",
+    "X-Passphrase": "s3cret-4",
+    "X-Credential": "s3cret-5",
+    "X-Bearer": "s3cret-6",
+    "X-Ticket": "s3cret-7",
+    "If-None-Match": '"v1"',
+}
+
+
+def test_an_expects_repr_shows_no_header_value() -> None:
+    """Show every header's value as ``'***'``, whatever its name: a credential travels under names no list foresees.
+
+    A repr that hid only the names a secret query parameter's words make up showed ``Authentication: Bearer ...``,
+    ``DPoP``, ``CB-ACCESS-SIGN`` and ``X-Passphrase`` in clear.
+    """
+    shown = repr(Expect(nothing, headers=_UNFORESEEN))
+
+    assert shown == f"Expect(Reader(nothing), headers={dict.fromkeys(_UNFORESEEN, '***')!r}, accept=None)"
+
+
+def test_an_expect_copies_deep_copies_and_pickles_with_its_headers_and_answers() -> None:
+    """Copy, deep-copy and pickle an ``Expect``, its headers and answers held: a ``mappingproxy`` of them did neither.
+
+    ``copy.deepcopy`` replays the reduce protocol as ``pickle.loads`` would; a reader is its own copy.
+    """
+    expect = Expect(as_json, headers={"Accept-Language": "en"}, accept="application/json").on(404, nothing)
+    copied = copy.deepcopy(expect)
+
+    assert (copied, copy.copy(expect)) == (expect, expect)
+    assert (dict(copied.answers), dict(copied.headers), copied.ok) == (
+        {404: nothing},
+        {"Accept-Language": "en"},
+        as_json,
+    )
+    assert b"Expect" in pickle.dumps(expect)
+    assert not isinstance(copied.headers, MutableMapping)
 
 
 def test_an_expect_is_not_a_reader() -> None:

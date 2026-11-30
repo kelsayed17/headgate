@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 import httpx2
 import pytest
 
-from headgate import Client, Expect, HttpOptions, IdempotencyKeys, StaticHeaderAuth, nothing
+from headgate import Client, Expect, HttpOptions, IdempotencyKeys, Json, StaticHeaderAuth, nothing
 from headgate.testing import FakeTransport
 
 if TYPE_CHECKING:
@@ -88,12 +88,36 @@ async def test_a_line_break_in_an_idempotency_key_or_an_event_id_is_refused_nami
         client.events("x", last_event_id="e1\nX-Injected: yes")
 
 
-@pytest.mark.parametrize("method", ["BREW", "get", "Post"])
+@pytest.mark.parametrize("method", ["BREW", "OPTIONS", "gte", "po\u017ft", "po\ufb05"])
 def test_stream_refuses_a_method_it_does_not_send(method: str) -> None:
-    """Refuse a method that is not one of the seven a client sends, in upper case, before anything is sent."""
+    """Refuse a method that is not one of the seven a client sends, in any case, before anything is sent.
+
+    Only ASCII letters change case: ``str.upper()`` makes ``POST`` of a ``post`` spelt with U+017F (a long s) or
+    U+FB05 (a ligature of it and t), each of which went out as a POST.
+    """
     client = _client()
     with pytest.raises(ValueError, match=rf"^method= takes one of 'GET', 'POST', .*'QUERY' \(got '{method}'\)$"):
         client.stream("x", method=cast("Any", method))
+
+
+@pytest.mark.parametrize(("method", "sent"), [("get", "GET"), ("Post", "POST")])
+async def test_stream_takes_a_method_in_any_case_as_a_retry_policy_does(method: str, sent: str) -> None:
+    """Send a method given in lower or mixed case upper-cased, as ``RetryPolicy`` and ``HttpCache`` hold theirs."""
+    fake = FakeTransport().reply(sent, "/x", 200)
+    client = Client(base_url=_BASE, http=HttpOptions(transport=fake))
+
+    async with client.stream("x", method=cast("Any", method)) as stream:
+        assert stream.status_code == httpx2.codes.OK
+
+    assert [request.method for request in fake.calls] == [sent]
+
+
+@pytest.mark.parametrize("method", ["get", "Head"])
+def test_stream_refuses_a_body_for_a_get_or_head_in_any_case(method: str) -> None:
+    """Refuse a body on a GET or HEAD stream however its method is spelled, as for one in upper case."""
+    client = _client()
+    with pytest.raises(TypeError, match=rf"^stream\(\) takes no body= for a {method.upper()}: a {method.upper()} has"):
+        client.stream("x", method=cast("Any", method), body=Json({"a": 1}))
 
 
 @pytest.mark.parametrize("method", [5, None, b"GET"], ids=["int", "none", "bytes"])

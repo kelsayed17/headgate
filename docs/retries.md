@@ -26,7 +26,7 @@ policy = CallPolicy(
 | `RetryPolicy` field | Default | Meaning |
 | --- | --- | --- |
 | `attempts` | `3` | sends per request, the first included (`1` never retries); hedges count |
-| `methods` | `GET HEAD OPTIONS PUT DELETE QUERY` | the methods treated as idempotent |
+| `methods` | `GET HEAD PUT DELETE QUERY` | the methods treated as idempotent |
 | `statuses` | `408 425 429 500 502 503 504` | the statuses that are retryable failures |
 | `backoff` | `Backoff(factor=0.5, max_wait=5.0)` | the wait when the response names none |
 | `max_retry_after` | `30.0` | the longest `Retry-After` that is waited |
@@ -38,7 +38,13 @@ policy = CallPolicy(
 `retry=None` sends once, on the policy, a route, a view or a call: it is `RetryPolicy(attempts=1)`.
 `headgate.retry.RETRY_STATUSES` is the default `statuses`, to extend rather than restate:
 `RetryPolicy(statuses=RETRY_STATUSES | {520})`. `methods` and `statuses` are frozensets: a bare `str`
-(`methods="GET"`, which would name the methods `G`, `E` and `T`) or a number raises `TypeError`.
+(`methods="GET"`, which would name the methods `G`, `E` and `T`) or a number raises `TypeError`. Each method is one a
+client sends (`headgate.Method`: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` and `QUERY`), in any case of ASCII
+letters, and held upper-cased; any other (`"GTE"`, `"OPTIONS"`) would never match, and raises `ValueError`. RFC 9110
+calls `OPTIONS` idempotent too, but no verb sends it, so the default leaves it out. Each status is a failure to re-send
+after, a 4xx or a 5xx, or `202`, which an API that polls answers while its job runs and asks to be sent again. Any
+other 2xx, a 1xx or a 3xx answers the call, so re-sending it would send every call it answers again, and raises
+`ValueError`: `statuses={200}` sent each successful GET three times.
 
 ## What is re-sent
 
@@ -68,8 +74,9 @@ call raises `TransportError` rather than sending it empty. Give `Raw` a factory 
 [streaming](streaming.md#request-bodies)). A redirect that turns the call into a GET (a 303, say) sends that GET with no
 body, so it is re-sent, and a 307 answering it followed, as for any GET.
 
-The retry policy applies to each request the client sends: a followed redirect's hop, and a token-mint hop of a
-[`CachedTokenAuth`](auth.md#cachedtokenauth), each run their own sequence of attempts. Each hop is re-sent by its own
+The retry policy applies to each request the client sends: a followed redirect's hop, and an auth flow's
+[own request](auth.md#requests-of-the-flows-own), a [`CachedTokenAuth`](auth.md#cachedtokenauth)'s mint hop included,
+each run their own sequence of attempts. Each hop is re-sent by its own
 method and body, so the GET a 303 makes of a POST is re-sent as a GET; the error the call raises still judges the
 POST (see [below](#what-retryable-means)).
 
@@ -124,8 +131,8 @@ Clients on different event loops and threads can share one: its window is plain 
 Each attempt's connect, read, write and pool timeouts are cut to the time left before the call's
 [deadline](deadlines.md). No retry or hedge, and no wait before one, starts with less than `min_attempt_time` left: the
 call raises its last failure with the note `deadline exhausted` instead of sleeping past the deadline. A request's first
-attempt has no failure to raise instead, so it is sent with whatever time is left, a redirect's or a token mint's hop
-included; the deadline still ends it.
+attempt has no failure to raise instead, so it is sent with whatever time is left, a redirect's hop or an auth flow's
+own request (a token mint's hop) included; the deadline still ends it.
 
 The retry layer checks the origin's [circuit breaker](breaker.md) before every retry and after every wait, and stops
 with the note `circuit opened` once it refuses. A whole retry sequence counts once toward the breaker.
@@ -202,8 +209,8 @@ token request answered 429 or 503 was re-sent only if it carried an idempotency 
 [auth](auth.md#cachedtokenauth)). Whether a call that is not retryable may still have been processed is
 [`sent`](errors.md#what-every-error-carries). Like any error a call raises, a token mint's is retryable only while
 sending the call again is safe as it stands: once a send of a POST may have been processed (a 503 under the policy's
-key, say), the failure of its re-mint is not. A mint's hop is never the call's request, so what it sent leaves the call
-as it was: a GET whose token request lost its connection after writing it is retryable.
+key, say), the failure of its re-mint is not. An auth's own request, a mint's hop included, is never the call's, so
+what it sent leaves the call as it was: a GET whose token request lost its connection after writing it is retryable.
 
 ## Attempt history
 

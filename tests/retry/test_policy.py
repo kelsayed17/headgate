@@ -6,12 +6,12 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, get_args
 
 import pytest
 
 import headgate.retry
-from headgate import RetryPolicy
+from headgate import Method, RetryPolicy
 from headgate.retry import IDEMPOTENT_METHODS, RETRY_STATUSES, Backoff, Hedge, RetryShare
 from headgate.retry._policy import backoff_delay, wait_after
 from headgate.timing import Timing
@@ -63,11 +63,34 @@ def test_the_methods_are_upper_cased_and_the_collections_frozen() -> None:
     assert isinstance(policy.statuses, frozenset)
 
 
+@pytest.mark.parametrize("method", ["GTE", "gte", "OPTIONS", "TRACE", "FETCH", "", "po\u017ft", "po\ufb05"])
+def test_a_method_no_client_sends_is_refused(method: str) -> None:
+    """Refuse a method no client sends, which no request would match: ``{"GTE"}`` was kept, and no GET was retried.
+
+    Only ASCII letters change case, as for ``stream(method=)``: ``str.upper()`` makes ``POST`` of a ``post`` spelt
+    with U+017F, a long s.
+    """
+    message = (
+        r"^methods= takes the methods a client sends: DELETE, GET, HEAD, PATCH, POST, PUT and QUERY "
+        rf"\(got '{method}'\), which no request it sends would match$"
+    )
+    with pytest.raises(ValueError, match=message):
+        RetryPolicy(methods=frozenset({"GET", method}))
+
+
+def test_a_policy_takes_every_method_a_client_sends() -> None:
+    """Take each method the ``Method`` type names, the ones a verb or ``stream(method=)`` sends, and no other."""
+    methods = frozenset(get_args(Method.__value__))
+
+    assert RetryPolicy(methods=methods).methods == methods
+    assert methods > IDEMPOTENT_METHODS
+
+
 def test_the_defaults_are_the_documented_ones() -> None:
     """Retry the idempotent methods on 408, 425, 429 and the transient 5xx, under a ratio budget."""
     policy = RetryPolicy()
 
-    assert policy.methods == IDEMPOTENT_METHODS == frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "QUERY"})
+    assert policy.methods == IDEMPOTENT_METHODS == frozenset({"GET", "HEAD", "PUT", "DELETE", "QUERY"})
     assert policy.statuses == RETRY_STATUSES == frozenset({408, 425, 429, 500, 502, 503, 504})
     assert policy.budget == RetryShare(ratio=0.2, min_per_second=10, window=10.0)
     assert policy.hedge is None

@@ -137,8 +137,34 @@ def test_retry_statuses_are_http_statuses(statuses: frozenset[int], error: type[
 
 
 def test_a_retry_policy_may_retry_a_202() -> None:
-    """Accept a 2xx, which a polling API answers while a job runs."""
+    """Accept a 202, which a polling API answers while a job runs and asks to be sent again: GitHub's statistics."""
     assert _ACCEPTED in RetryPolicy(statuses=frozenset({_ACCEPTED})).statuses
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (200, r"a 2xx but 202 \(got 200\): it is the answer, so every call it answers would be sent again"),
+        (204, r"a 2xx but 202 \(got 204\): it is the answer"),
+        (206, r"a 2xx but 202 \(got 206\): it is the answer"),
+        (301, r"a 3xx \(got 301\): it is the answer, a redirect or not modified, which the same request gets again"),
+        (304, r"a 3xx \(got 304\): it is the answer"),
+        (308, r"a 3xx \(got 308\): it is the answer"),
+    ],
+)
+def test_a_retry_policy_refuses_a_status_that_answers(status: int, message: str) -> None:
+    """Refuse a success other than 202, and a redirect, which no re-send could mean: they answer the call.
+
+    ``RetryPolicy(statuses={200})`` sent every successful GET three times.
+    """
+    with pytest.raises(ValueError, match=rf"^statuses= may not name {message}"):
+        RetryPolicy(statuses=frozenset({status, 503}))
+
+
+def test_a_retry_policy_names_every_status_it_refuses() -> None:
+    """Name each refused status of the first kind found, in order, so one message lists what to drop."""
+    with pytest.raises(ValueError, match=r"^statuses= may not name a 2xx but 202 \(got 200, 201\)"):
+        RetryPolicy(statuses=frozenset({201, 200, 302, 503}))
 
 
 def test_cache_statuses_are_ints() -> None:

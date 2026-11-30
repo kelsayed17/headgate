@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import copy
 import functools
+import pickle
 import re
 from typing import TYPE_CHECKING, Any, cast
 
@@ -17,7 +19,19 @@ import headgate
 import headgate.errors
 import headgate.msgspec
 import headgate.pydantic
-from headgate import Client, Expect, HttpOptions, Reader, as_bytes, as_events, as_text, body_reader, nothing, reader_for
+from headgate import (
+    Client,
+    Expect,
+    HttpOptions,
+    Reader,
+    as_bytes,
+    as_events,
+    as_json,
+    as_text,
+    body_reader,
+    nothing,
+    reader_for,
+)
 from headgate.cache import conditional
 from headgate.errors import ResponseParseError
 from headgate.msgspec import CODEC
@@ -66,6 +80,57 @@ def test_a_readers_repr_names_its_function() -> None:
     assert repr(Reader(orders)) == "Reader(orders)"
     assert repr(Reader(orders, name="rows")) == "Reader(rows)"
     assert repr(Reader(functools.partial(orders, page=1))) == "Reader(orders)"
+
+
+def _decode_status(content: bytes, /) -> int:
+    """Read a body of digits: a decoder ``pickle`` names by its module."""
+    return int(content)
+
+
+@pytest.mark.parametrize(
+    "made",
+    [
+        lambda: Reader(_plain),
+        lambda: Reader(functools.partial(_plain), name="status"),
+        lambda: Reader(lambda resp: resp.status_code),
+        lambda: as_json,
+        lambda: body_reader(_decode_status),
+    ],
+    ids=["function", "partial", "lambda", "as-json", "body-reader"],
+)
+def test_a_reader_is_its_own_copy(made: Callable[[], Reader[object]]) -> None:
+    """Copy and deep-copy a reader as itself: it holds a function, which it never changes.
+
+    ``copy.copy(reader) != reader`` held of every reader, so a deep copy of an ``Expect`` or a pager was not equal to
+    it.
+    """
+    read = made()
+
+    assert copy.copy(read) is read
+    assert copy.deepcopy(read) is read
+    assert copy.deepcopy({"ok": read}) == {"ok": read}
+
+
+def test_two_readers_of_one_function_under_one_name_are_equal() -> None:
+    """Compare and hash readers by their function and their name, so one rebuilt from a pickle equals its original."""
+    assert Reader(_plain) == Reader(_plain)
+    assert hash(Reader(_plain)) == hash(Reader(_plain))
+    assert Reader(_plain) != Reader(_plain, name="status")
+    assert Reader(_plain) != Reader(lambda resp: resp.status_code, name="_plain")
+    assert Reader(_plain) != _plain
+
+
+@pytest.mark.parametrize(
+    "read",
+    [as_json, as_bytes, as_text, as_events, nothing, body_reader(_decode_status), Reader(_plain)],
+    ids=["as-json", "as-bytes", "as-text", "as-events", "nothing", "body-reader", "reader"],
+)
+def test_a_reader_of_functions_pickle_names_pickles(read: Reader[object]) -> None:
+    """Pickle every reader headgate ships, and one of a module's functions: ``as_json`` held a local function.
+
+    A reader's state is its function and its name, so the reader ``pickle`` rebuilds equals the original.
+    """
+    assert b"Reader" in pickle.dumps(read)
 
 
 def test_a_reader_of_a_callable_without_a_name_is_named_by_its_type() -> None:

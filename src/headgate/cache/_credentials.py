@@ -56,26 +56,41 @@ import threading
 import weakref
 from collections.abc import Buffer
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final, NoReturn, override
 
 import httpx2
 
-from headgate._auth import CachedTokenAuth, Stamped, refuse_names, refuse_undeclared, stamped_names
+from headgate._auth import (
+    AUTH_SENDING,
+    CallAnswerError,
+    Stamped,
+    _prepare_hop,
+    _read_hop,
+    flow_name,
+    mark_minting,
+    mark_raised_by_the_flow,
+    refuse_names,
+    refuse_undeclared,
+    ships_its_flow,
+    stamped_names,
+)
 from headgate._core import (
     EXPLICIT_HEADERS,
     UNDECLARABLE,
+    CallContext,
     CredentialCarrier,
     CredentialStamper,
     ExplicitHeaders,
     named,
+    origin_text,
 )
 from headgate._url import is_secret_param, query_pairs, with_query_pairs, without_query_names
 from headgate.cache._policy import Partition
 from headgate.security._addresses import deciders, forbidden_reason
-from headgate.security._credentials import CHAIN_ORIGIN
+from headgate.security._credentials import AUTH_HOP, BODY_STAMPED, Sender
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable
+    from collections.abc import AsyncGenerator, Callable, Iterable
 
     from headgate._auth import Auth
     from headgate.cache._policy import HttpCache
@@ -117,18 +132,25 @@ _NOTHING_SET: Final = CallerCredentials(frozenset(), frozenset())
 
 
 class _CallerMarking(httpx2.Auth):
-    """Mark each request with the :class:`CallerCredentials` it carries, then run the auth's flow, held to its names.
+    """Mark each request with the :class:`CallerCredentials` it carries, then run the auth's flow, held to its rules.
 
-    Every request the flow sends is held to what the auth declares, as a ``sign``'s and an ``attach``'s is: the guard
-    takes only declared names off a hop to an untrusted origin, so an undeclared one (a typo) would follow a redirect or
-    a next page anywhere. A request the flow built (in the call's place, or of its own: a token exchange) may carry the
-    call's names, and frames itself. The flow answers only for what it set while it held the request: what the send
-    changed on one it sends again (a middleware's header, the guard's ``Host`` for another origin) is not its own. The
-    headers the guard withholds from every untrusted origin, whatever an auth declares (:data:`ALWAYS_SECRET_HEADERS`),
-    need no declaration: httpx2's ``DigestAuth`` sends back the cookies a 401 sets. The names are the ones the guard
-    read when the client was built. A ``CachedTokenAuth``'s mint hop (marked with the
-    :data:`~headgate.security._credentials.CHAIN_ORIGIN`) is not held to them: the guard keeps whatever it carries (a
-    client secret, in a header or the body) to the origin its flow addressed, and refuses a redirect off it.
+    Each request the flow yields is the call's when it carries the call's context (the request the flow was handed, one
+    built with ``extensions=request.extensions``, a redirect's hop httpx2 built from one), the auth's own when the flow
+    marked it (``Auth.own_request``) or a ``CachedTokenAuth`` marked it as its mint's hop, whichever flow yields it,
+    and refused with ``TypeError`` before it is sent otherwise (see :class:`_Flow`).
+
+    A request of the call's is held to what the auth declares, as a ``sign``'s and an ``attach``'s is: the guard
+    takes only declared names off a hop to an untrusted origin, so an undeclared one (a typo) would follow a redirect
+    or a next page anywhere. One the flow built in the call's place may carry the call's names, and frames itself. The
+    flow answers only for what it set while it held the request: what the send changed on one it sends again (a
+    middleware's header, the guard's ``Host`` for another origin) is not its own. The headers the guard withholds from
+    every untrusted origin, whatever an auth declares (:data:`ALWAYS_SECRET_HEADERS`), need no declaration: httpx2's
+    ``DigestAuth`` sends back the cookies a 401 sets. The names are the ones the guard read when the client was built.
+    A body the flow wrote on a request of the call's is marked, as an ``attach``'s is
+    (:data:`~headgate.security._credentials.BODY_STAMPED`), so it goes to a trusted origin only. An own request is
+    held to none of the declarations: the guard trusts it at the origin it is addressed to, for what the flow put on
+    it, so it may carry none of the call's credentials there unless the client trusts that origin with them
+    (:meth:`_refuse_copied`).
 
     Once a redirect that changed the call's method (a POST a 303 made a GET) carried the call's request to an answer,
     of any status, the server answered the call, and the call goes on as that redirected request: the flow yielding
@@ -136,16 +158,25 @@ class _CallerMarking(httpx2.Auth):
     place a new copy of the last request of the call's the server answered, as it was sent, carrying the credential the
     auth declares as the yielded request carries it, but for a declared query parameter that request's URL already
     holds, which keeps the server's value (a presigned URL's own). The POST is never sent again, and nothing the flow
-    holds is edited. Whatever else the flow yields goes as it is.
+    holds is edited. Whatever else the flow yields goes as it is, and no own request counts as an answer of the call's.
     """
 
-    def __init__(self, auth: Auth, *, headers: frozenset[str], params: frozenset[str]) -> None:
-        """Run *auth*, marking which of *headers* (lower case) and *params* each request carries before it does."""
+    def __init__(
+        self,
+        auth: Auth,
+        *,
+        headers: frozenset[str],
+        params: frozenset[str],
+        trusts_origin: Callable[[httpx2.Origin], bool],
+    ) -> None:
+        """Run *auth*, marking which of *headers* (lower case) and *params* each request carries before it does.
+
+        *trusts_origin* tells an origin the client trusts with the call's credentials, as the guard does.
+        """
         self._auth = auth
         self._headers = headers
         self._params = params
-        # Only a CachedTokenAuth's flow, which is final, marks its mint hops with a chain origin.
-        self._mints = isinstance(auth, CachedTokenAuth)
+        self._trusts_origin = trusts_origin
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
@@ -153,35 +184,44 @@ class _CallerMarking(httpx2.Auth):
             headers=frozenset(name for name in self._headers if name in request.headers),
             params=frozenset(name for name in self._params if name in request.url.params),
         )
-        hook = _flow_name(self._auth)
+        hook = flow_name(self._auth)
         # Each request the flow sent, by identity, as the flow last held it: the call's before the flow ran, and each
         # as it came back from its send. Each is kept alive here, so no other request takes its id.
         held = {id(request): (request, stamped_names(request))}
         # Every name the call's request carried, before a send changed it or after (a header the guard withheld).
         carried = (set(request.headers.keys()), set(request.url.params))
+        run = _Flow(self._auth, request, hook)
         flow = self._auth.async_auth_flow(request)
         try:
             # A copy of the last request of the call's the server answered, as it was sent, once a redirect that changed
             # the call's method took it there: what the call goes on as.
             answered: httpx2.Request | None = None
-            sent = await anext(flow)
+            sent = await run.step(flow, None)
             while True:
-                hop = self._mints and CHAIN_ORIGIN in sent.extensions
-                if not hop:
+                if (sender := run.own(sent)) is not None:
+                    wire = run.prepared(sent, sender)
+                    if sender is Sender.OWN:
+                        self._refuse_copied(hook, wire, request)
+                    with AUTH_SENDING.set(sender):
+                        response = yield wire
+                    response = await run.read(sender, response)
+                else:
+                    run.check_the_calls(sent)
                     self._refuse_undeclared(hook, sent, held, carried)
-                wire = sent
-                if answered is not None and self._is_the_calls_own(sent, request, caller):
-                    wire = self._in_place_of(sent, answered)
-                response = yield wire
-                # A mint's hop built with the call's extensions is no request of the call's.
-                if not hop and (wire is not sent or self._is_the_calls_own(wire, request, caller)):
-                    answered = _redirected_from(wire, response, request) or answered
+                    wire = sent
+                    if answered is not None and self._is_the_calls_own(sent, request, caller):
+                        wire = self._in_place_of(sent, answered)
+                    run.sends_the_calls()
+                    response = yield wire
+                    if wire is not sent or self._is_the_calls_own(wire, request, caller):
+                        answered = _redirected_from(wire, response, request) or answered
                 held[id(sent)] = (sent, stamped_names(sent))
                 if sent is request:
                     carried[0].update(request.headers.keys())
                     carried[1].update(request.url.params)
-                sent = await flow.asend(response)
+                sent = await run.step(flow, response)
         except StopAsyncIteration:
+            run.ended()
             return
         finally:
             await flow.aclose()
@@ -235,6 +275,250 @@ class _CallerMarking(httpx2.Auth):
         params = frozenset(sent.url.params) - carried[1] - self._params
         refuse_names(self._auth, hook, headers | params)
 
+    def _refuse_copied(self, hook: str, sent: httpx2.Request, call: httpx2.Request) -> None:
+        """Refuse *sent*, an own request, carrying a credential of *call*'s, as a copy of the call's headers carries it.
+
+        The guard trusts an own request at the origin it is addressed to for what it carries, which may be a realm a
+        server named: a name the auth declares, or ``Authorization``, ``Proxy-Authorization`` or ``Cookie``, with the
+        call's value is the call's credential, and would go there with it. An origin the client trusts with the call's
+        credentials (``base_url``'s, ``trusted_origins``) may have it: a refresh endpoint may want the call's token. The
+        call's ``Cookie`` goes to the call's own origin alone, whatever else is trusted: the jar scopes a cookie to its
+        domain, and would never send the API's session to a partner the client trusts.
+
+        :raises TypeError: naming the flow, the credential and the origin, saying to build the request fresh, or to
+            trust the origin if the credential is meant for it.
+        """
+        headers = [
+            name
+            for name in sorted(self._headers | ALWAYS_SECRET_HEADERS)
+            if (values := sent.headers.get_list(name)) and values == call.headers.get_list(name)
+        ]
+        params = [
+            f"?{name}="
+            for name in sorted(self._params)
+            if set(sent.url.params.get_list(name)) & set(call.url.params.get_list(name))
+        ]
+        where = f"{type(self._auth).__name__}.{hook}"
+        if "cookie" in headers and sent.url.origin != call.url.origin:
+            msg = (
+                f"{where} yielded its own request carrying the call's cookie to {origin_text(sent.url.origin)}, "
+                "another origin than the call's: the jar scopes a cookie to its domain, so build the request's headers "
+                "fresh rather than copying the call's (headers=request.headers)"
+            )
+            raise TypeError(msg)
+        if (headers or params) and not self._trusts_origin(sent.url.origin):
+            msg = (
+                f"{where} yielded its own request carrying the call's "
+                f"{', '.join(headers + params)} to {origin_text(sent.url.origin)}, which the client does not trust "
+                "with the call's credentials: an own request goes to the origin it is addressed to with what it "
+                "carries, so build its headers and query fresh rather than copying the call's "
+                "(headers=request.headers), or trust the origin (SecurityOptions(trusted_origins=)) if the credential "
+                "is meant for it"
+            )
+            raise TypeError(msg)
+
+
+#: What an auth flow's own code raises that would be taken for a send's failure: an ``OSError`` and an httpx2 error.
+_SEND_FAILURES: Final = (httpx2.HTTPError, OSError)
+
+
+class _Flow:
+    """One run of an auth's flow, as :class:`_CallerMarking` drives it: what tells each request it yields apart.
+
+    It holds the call's context and its body as the flow was handed them, the answer the flow was last sent, and the
+    answer to the flow's last request while that was one of its own. A flow headgate does not ship has its own code
+    marked as a mint's is (:data:`~headgate.security._credentials.AUTH_SENDING` and :data:`~headgate._auth.MINTING`),
+    never a request of the call's; a ``CachedTokenAuth``'s mint marks itself, and prepares and reads its hops itself,
+    whichever flow yields them.
+    """
+
+    __slots__ = (
+        "_answer",
+        "_body",
+        "_context",
+        "_own",
+        "_own_answer",
+        "_request",
+        "_source",
+        "_stream",
+        "_where",
+    )
+
+    def __init__(self, auth: Auth, request: httpx2.Request, hook: str) -> None:
+        """Run *auth*'s flow, named *hook*, for *request*, the call's."""
+        self._request = request
+        self._context = CallContext.find(request)
+        self._source = type(auth).__name__
+        self._where = f"{self._source}.{hook}"
+        self._stream = request.stream
+        self._body = _bytes_of(request.stream)
+        self._own = not ships_its_flow(auth)
+        self._answer: httpx2.Response | None = None
+        self._own_answer: httpx2.Response | None = None
+
+    async def step(
+        self, flow: AsyncGenerator[httpx2.Request, httpx2.Response], response: httpx2.Response | None
+    ) -> httpx2.Request:
+        """Send *response* into *flow* (``None`` to start it), and return the next request it yields.
+
+        What the own code of a flow headgate does not ship raises is its own (see :meth:`_raised`), but for an httpx2
+        error on a request the flow sent, which is that request's failure; a shipped flow's errors pass as they are.
+
+        :raises StopAsyncIteration: when the flow ends, or raised the status of the call's last answer, which it goes on
+            with as if the flow had ended on it.
+        """
+        self._answer = response
+        advance = anext(flow) if response is None else flow.asend(response)
+        if not self._own:
+            return await advance
+        mark_minting(self._context, minting=True)
+        try:
+            with AUTH_SENDING.set(Sender.FLOW):
+                return await advance
+        except httpx2.HTTPStatusError as exc:
+            self._raised(exc)
+        except _SEND_FAILURES as exc:
+            # A request the flow sent failed (the call's answer dropped as the flow read it): the client maps that.
+            if not self._on_the_calls(exc):
+                mark_raised_by_the_flow(exc)
+            raise
+
+    def _on_the_calls(self, exc: httpx2.HTTPError | OSError) -> bool:
+        """Return whether *exc* is an httpx2 error on a request of the call's, which the flow's code was reading.
+
+        It is the only request the flow sent whose failure its code can meet: httpx2 raises a send's failure outside
+        the flow, and hands it an own request's answer already read.
+        """
+        if not isinstance(exc, httpx2.HTTPError):
+            return False
+        try:
+            request = exc.request
+        except RuntimeError:  # httpx2 raises when the error was built without a request
+            return False
+        return self._context is not None and CallContext.find(request) is self._context
+
+    def _raised(self, exc: httpx2.HTTPStatusError) -> NoReturn:
+        """Raise what an ``HTTPStatusError`` the flow's code raised means: the failure of the request it names.
+
+        An own request's is raised as it is, for the client to map as that request's; the call's own last answer ends
+        the flow, and an earlier answer of the call's is carried out to the client
+        (:class:`~headgate._auth.CallAnswerError`), either way for the call to go on with as if the flow had ended on
+        it. One that names any other request is the flow's own.
+
+        :raises StopAsyncIteration: for the call's own last answer.
+        """
+        request = exc.request
+        if request.extensions.get(AUTH_HOP):
+            raise exc
+        if self._context is not None and CallContext.find(request) is self._context:
+            if exc.response is self._answer:
+                raise StopAsyncIteration
+            raise CallAnswerError(exc.response) from exc
+        mark_raised_by_the_flow(exc)
+        raise exc
+
+    @staticmethod
+    def own(sent: httpx2.Request) -> Sender | None:
+        """Return what sent *sent* of the auth's own: ``OWN`` for one the flow marked, ``MINT`` for a mint's hop.
+
+        A hop a ``CachedTokenAuth`` marked is its mint's whichever flow yields it: one of the caller's that drives the
+        auth's flow, as a wrapper adding a header does, included.
+        """
+        sender = sent.extensions.get(AUTH_HOP)
+        return sender if sender is Sender.OWN or sender is Sender.MINT else None
+
+    def prepared(self, sent: httpx2.Request, sender: Sender) -> httpx2.Request:
+        """Return *sent*, the auth's own, prepared as a mint's hop is (a mint's hop its mint prepared itself).
+
+        :raises TypeError: for the call's own request marked as the flow's own.
+        """
+        if sent is self._request:
+            msg = (
+                f"{self._where} marked the call's own request with own_request(): yield the call's request as it is, "
+                "and mark only a request the flow sends of its own"
+            )
+            raise TypeError(msg)
+        if sender is Sender.MINT:
+            return sent
+        return _prepare_hop(sent, self._request, self._source, Sender.OWN)
+
+    async def read(self, sender: Sender, response: httpx2.Response) -> httpx2.Response:
+        """Return the answer to the flow's own request read, up to 1 MiB; a mint's hop's its mint reads itself."""
+        if sender is Sender.MINT:
+            return response
+        self._own_answer = await _read_hop(response, self._source, Sender.OWN)
+        return self._own_answer
+
+    def check_the_calls(self, sent: httpx2.Request) -> None:
+        """Refuse *sent* unless it carries the call's context, and mark a body the flow wrote on it.
+
+        A body is the flow's when it differs from the call's as the flow was handed it: in memory, or, once the flow
+        read it, what the call's stream gave (:meth:`_original`). A stream the flow set of its own is the flow's.
+
+        :raises TypeError: for a request that is neither the call's nor marked as the flow's own, naming both fixes,
+            and for the call's own request with its extensions replaced or cleared.
+        """
+        if self._context is not None and CallContext.find(sent) is not self._context:
+            if sent is self._request:
+                msg = (
+                    f"{self._where} yielded the call's request without the call's extensions: add to "
+                    "request.extensions rather than replacing or clearing it"
+                )
+            else:
+                msg = (
+                    f"{self._where} yielded a request that is neither the call's nor marked as the flow's own: mark a "
+                    "request of the flow's own with self.own_request(request); a rebuild of the call's own request is "
+                    "built with extensions=request.extensions, or changes the call's request in place"
+                )
+            raise TypeError(msg)
+        if sent.stream is self._stream or BODY_STAMPED in sent.extensions:
+            return
+        sending, original = _bytes_of(sent.stream), self._original()
+        if sending is None or original is None or sending != original:
+            sent.extensions[BODY_STAMPED] = self._where
+
+    def _original(self) -> bytes | None:
+        """Return the call's body as the flow was handed it, in memory, or once the flow read it, what its stream gave.
+
+        ``None`` for a stream the flow has not read through the call's request (``aread()``): nothing tells its bytes.
+        """
+        if self._body is not None:
+            return self._body
+        try:
+            return self._request.content
+        except httpx2.RequestNotRead:
+            return None
+
+    def sends_the_calls(self) -> None:
+        """Record that a request of the call's goes out next: no own request is the flow's last, nor is it minting."""
+        self._own_answer = None
+        if self._own:
+            mark_minting(self._context, minting=False)
+
+    def ended(self) -> None:
+        """Settle the flow's end: it may not end on its own request, whose answer httpx2 would take for the call's.
+
+        :raises httpx2.HTTPStatusError: for that request's error, as ``raise_for_status()`` raises it, for the client
+            to map as that request's.
+        :raises TypeError: for that request's success, naming the flow.
+        """
+        if self._own:
+            mark_minting(self._context, minting=False)
+        answer = self._own_answer
+        if answer is None:
+            return
+        answer.raise_for_status()
+        msg = (
+            f"{self._where} ended on its own request, whose answer would be taken for the call's: yield the call's "
+            "request after it, or raise its error (response.raise_for_status())"
+        )
+        raise TypeError(msg)
+
+
+def _bytes_of(stream: httpx2.SyncByteStream | httpx2.AsyncByteStream) -> bytes | None:
+    """Return the body *stream* sends when it is held in memory, or ``None`` for a stream."""
+    return b"".join(stream) if isinstance(stream, httpx2.ByteStream) else None
+
 
 def _resource(url: httpx2.URL) -> httpx2.URL:
     """Return *url* without its query and fragment: the resource a request names."""
@@ -253,24 +537,19 @@ def _redirected_from(wire: httpx2.Request, response: httpx2.Response, request: h
     return httpx2.Request(hop.method, hop.url, headers=hop.headers.copy(), extensions=dict(hop.extensions))
 
 
-def _flow_name(auth: Auth) -> str:
-    """Return the name of the flow *auth* wrote: ``auth_flow`` when the ``async_auth_flow`` it runs is httpx2's own."""
-    owner = next(cls for cls in type(auth).__mro__ if "async_auth_flow" in vars(cls))
-    return "auth_flow" if owner is httpx2.Auth else "async_auth_flow"
-
-
-def mark_caller_credentials(auth: Auth | None) -> httpx2.Auth | None:
+def mark_caller_credentials(auth: Auth | None, *, trusts_origin: Callable[[httpx2.Origin], bool]) -> httpx2.Auth | None:
     """Return *auth*, marking on each request which of its declared credentials the call set itself.
 
     Every auth headgate ships leaves a header or parameter the call set alone, so a call's own ``Authorization`` is
     sent under a name the cache represents by the auth's identity. The mark (:data:`CALLER_CREDENTIALS`) tells the
     view to label by the call's value instead. Its flow runs before the request hooks and the transport stack, so it
-    is the only place that sees the request as the call built it.
+    is the only place that sees the request as the call built it. *trusts_origin* is the guard's: an own request may
+    carry the call's credentials only to an origin it trusts.
     """
     if auth is None:
         return None
     headers = frozenset(name.lower() for name in auth.credential_headers)
-    return _CallerMarking(auth, headers=headers, params=auth.credential_params)
+    return _CallerMarking(auth, headers=headers, params=auth.credential_params, trusts_origin=trusts_origin)
 
 
 class CredentialScope:

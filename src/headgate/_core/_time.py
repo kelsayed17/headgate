@@ -24,13 +24,14 @@ from dataclasses import dataclass, field
 
 # What functools.cache and functools.lru_cache build, a type functools does not export.
 from functools import _lru_cache_wrapper
-from typing import Final, Protocol, cast, final
+from typing import Final, Protocol, cast, final, override
 
 from headgate._core._kinds import callable_name, check_callable, check_kind, sealed
 
 __all__ = [
     "SYSTEM_TIMING",
     "Clock",
+    "Described",
     "RandomSource",
     "Sleep",
     "Timing",
@@ -78,14 +79,60 @@ class RandomSource(Protocol):
         ...
 
 
-async def asyncio_sleep(seconds: float, /) -> None:
+@final
+class Described[**P, R]:
+    """A default function a signature and a ``repr`` show by what it does, ``<asyncio.sleep>``, not by a private name.
+
+    It calls the function it wraps, ``__wrapped__``, which :func:`is_async` judges it by. Two that wrap one function
+    under one description are equal, so a value holding one equals its copy, and itself rebuilt from a pickle.
+    """
+
+    __slots__ = ("__wrapped__", "_description")
+
+    def __init__(self, function: Callable[P, R], description: str) -> None:
+        """Wrap *function*, shown as ``<description>``."""
+        self.__wrapped__ = function
+        self._description = description
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Return what the wrapped function returns."""
+        return self.__wrapped__(*args, **kwargs)
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Described):
+            return NotImplemented
+        return (self.__wrapped__, self._description) == (other.__wrapped__, other._description)
+
+    @override
+    def __hash__(self) -> int:
+        return hash((self.__wrapped__, self._description))
+
+    @override
+    def __repr__(self) -> str:
+        return f"<{self._description}>"
+
+
+async def _asyncio_sleep(seconds: float, /) -> None:
     """Sleep through ``asyncio.sleep``, looked up on every call so a process-wide patch of it still applies."""
     await asyncio.sleep(seconds)
 
 
+#: The default sleep: ``asyncio.sleep``, looked up on every call so a process-wide patch of it still applies.
+asyncio_sleep: Final = Described(_asyncio_sleep, "asyncio.sleep")
+
 #: The operating system's generator, not the ``random`` module's shared one: an application that seeds ``random`` (for
 #: reproducible tests, say) would otherwise give every process it runs the same jitter, which exists to spread them.
-system_random: RandomSource = random.SystemRandom().random
+_SYSTEM_RANDOM: Final = random.SystemRandom()
+
+
+def _system_draw() -> float:
+    """Return a draw in ``[0, 1)`` from the operating system's generator: a function, so a timing copies and pickles."""
+    return _SYSTEM_RANDOM.random()
+
+
+#: The default random source: the operating system's draw (see :data:`_SYSTEM_RANDOM`).
+system_random: Final = Described(_system_draw, "random.SystemRandom().random")
 
 
 #: How many layers of a callable :func:`layers_of` walks: a stack of decorators is a handful deep, and an object that
@@ -196,9 +243,11 @@ class Timing:
     * ``wall_clock``: Unix seconds, which a ``Retry-After`` date and a ``RateLimit`` epoch are read against.
     * ``random``: the draw a backoff's jitter is made from.
 
-    :raises TypeError: for a field that cannot be called, and a sleep that is not async, such as ``time.sleep``, which
+    :raises TypeError: for a field that cannot be called; a sleep that is not async, such as ``time.sleep``, which
         would block the event loop at the first wait and then fail, its result awaited, or that is behind a
-        ``functools.cache``, which hands a second wait of the same seconds the coroutine the first one awaited.
+        ``functools.cache``, which hands a second wait of the same seconds the coroutine the first one awaited; and a
+        clock, wall clock or random source that is async, or an object whose ``__call__`` is, which every layer reads
+        without awaiting.
     """
 
     clock: Clock = field(default=time.monotonic)
@@ -207,13 +256,23 @@ class Timing:
     random: RandomSource = field(default=system_random)
 
     def __post_init__(self) -> None:
-        """Refuse a clock, a sleep or a random source that cannot be called, and a sleep that is not async."""
-        check_callable("clock", self.clock, "a function returning monotonic seconds, such as time.monotonic")
+        """Refuse a field that cannot be called, a sleep that is not async, and a reading that is."""
         sleep_wanted = "an async function of seconds, such as asyncio.sleep"
         check_callable("sleep", self.sleep, sleep_wanted)
         check_async("sleep", self.sleep, sleep_wanted, harm="a sync sleep would block the event loop at every wait")
-        check_callable("wall_clock", self.wall_clock, "a function returning Unix seconds, such as time.time")
-        check_callable("random", self.random, "a function returning a draw in [0, 1), such as random.random")
+        for option, reading, wanted in (
+            ("clock", self.clock, "a function returning monotonic seconds, such as time.monotonic"),
+            ("wall_clock", self.wall_clock, "a function returning Unix seconds, such as time.time"),
+            ("random", self.random, "a function returning a draw in [0, 1), such as random.random"),
+        ):
+            check_callable(option, reading, wanted)
+            # Not unwrapped, as an observer's notify is not: a plain wrapper may run what it wraps another way.
+            if is_async(reading, unwrap=False):
+                msg = (
+                    f"{option}= takes {wanted} (got {callable_name(reading)}, which is async): it is read without "
+                    "awaiting, so write def"
+                )
+                raise TypeError(msg)
 
 
 #: Production timing: ``time.monotonic``, ``asyncio.sleep``, ``time.time`` and the operating system's random draw.

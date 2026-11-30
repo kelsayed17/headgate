@@ -368,7 +368,7 @@ async def test_a_mint_that_ends_with_no_minted_is_refused_by_what_it_yielded(ste
     """Refuse a step that is no request and no ``Minted``, by its type alone; it was an ``AttributeError`` (E3)."""
     sent: list[str] = []
     message = (
-        r"^_EndsWith\.mint yields each request the exchange needs, then Minted\(token, lifetime\) "
+        r"^_EndsWith\.mint yields each request the mint needs, then Minted\(token, lifetime\) "
         rf"\(got {got}\): wrap the token and the seconds it lives in Minted$"
     )
     with pytest.raises(TypeError, match=message) as raised:
@@ -760,6 +760,7 @@ async def test_a_mint_hops_network_failure_names_the_token_endpoint_not_the_api_
     """Report a ``mint`` hop that cannot connect as the token endpoint's failure, named for the auth class.
 
     httpx2 raises the hop's error outside the auth flow, so the client maps it, as a mint's failure, not the call's.
+    Its token endpoint is on the API's own origin, so its breaker counts the failure, as it would the call's send.
     """
 
     def handle(request: httpx2.Request) -> httpx2.Response:
@@ -773,4 +774,4 @@ async def test_a_mint_hops_network_failure_names_the_token_endpoint_not_the_api_
             await client.get("series", expect=as_bytes)
 
     assert str(raised.value) == f"[_FlowReadsJson] POST https://{_API_HOST}/token (token mint): connection refused"
-    assert failures(client, _API_HOST) == 0
+    assert failures(client, _API_HOST) == 1

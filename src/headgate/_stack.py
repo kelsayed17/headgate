@@ -51,7 +51,7 @@ from headgate._attempts import AttemptTransport
 from headgate._auth import Auth, SigningAuth, derives_from
 from headgate._core import sealed
 from headgate._middleware import MiddlewareTransport
-from headgate._options import httpx_timeout
+from headgate._options import declared_origins, httpx_timeout
 from headgate._redirects import drop_followed_redirect_body, refuse_unreplayable_redirect
 from headgate._user_agent import user_agent
 from headgate.cache._credentials import credential_scope, mark_caller_credentials
@@ -152,6 +152,9 @@ class Credentials:
             http=http,
             middleware=middleware,
             cookie_jar=jar if http.cookies else None,
+            own_request_origins=frozenset()
+            if auth is None
+            else declared_origins(type(auth).__name__, auth.own_request_origins),
         )
         return cls(auth, guard, jar, middleware)
 
@@ -169,7 +172,7 @@ def build_http_client(
     base_url = base_url if base_url.endswith("/") else base_url + "/"
     return httpx2.AsyncClient(
         transport=transport,
-        auth=mark_caller_credentials(credentials.auth),
+        auth=mark_caller_credentials(credentials.auth, trusts_origin=credentials.guard.trusts_origin),
         base_url=base_url,
         headers=_default_headers(http),
         cookies=credentials.cookie_jar,

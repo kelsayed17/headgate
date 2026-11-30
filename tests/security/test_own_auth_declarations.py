@@ -100,34 +100,29 @@ def _rebuilt(request: httpx2.Request, *, extensions: bool, add: str = "X-Api-Key
     return httpx2.Request(request.method, request.url, headers=headers, extensions=kept)
 
 
-def _exchange(_request: httpx2.Request) -> httpx2.Request:
-    """Return a token request of the flow's own, carrying a client secret in a header it does not declare."""
-    return httpx2.Request("POST", "https://api.example.test/oauth/token", headers={"X-Client-Secret": "secret"})
-
-
 def _with_a_parameter(request: httpx2.Request) -> httpx2.Request:
-    """Return a new request in *request*'s place with the query parameter ``api-key`` added."""
+    """Return a new request in *request*'s place, with its extensions, and the query parameter ``api-key`` added."""
     url = request.url.copy_add_param("api-key", "secret")
-    return httpx2.Request(request.method, url, headers=request.headers.copy())
+    return httpx2.Request(request.method, url, headers=request.headers.copy(), extensions=request.extensions)
 
 
 @pytest.mark.parametrize(
     ("build", "name"),
     [
-        (lambda request: _rebuilt(request, extensions=False), "x-api-key"),
         (lambda request: _rebuilt(request, extensions=True), "x-api-key"),
         (_with_a_parameter, "api-key"),
-        (_exchange, "x-client-secret"),
     ],
-    ids=["rebuilt", "rebuilt-with-extensions", "rebuilt-with-a-parameter", "token-exchange"],
+    ids=["rebuilt-with-extensions", "rebuilt-with-a-parameter"],
 )
 async def test_a_request_a_flow_builds_is_held_to_its_declarations(
     build: Callable[[httpx2.Request], httpx2.Request], name: str
 ) -> None:
-    """Refuse a name the flow did not declare on a request it built, as on the call's own, before anything is sent.
+    """Refuse a name the flow did not declare on a request it built in the call's place, before anything is sent.
 
-    Only the call's own request was checked, so a flow that sent a copy of it (or a request of its own) with an
-    undeclared header sent it on to whatever origin a redirect named.
+    Only the call's own request was checked, so a flow that sent a copy of it with an undeclared header sent it on to
+    whatever origin a redirect named. One built without the call's extensions is refused as no request of the call's,
+    and an own request is held to no declaration: it carries what the flow put on it alone
+    (``tests/auth/test_own_requests.py``).
     """
     fake = FakeTransport().reply("GET", "/v1/x", 200)
     built = Client(base_url=_BASE, auth=_SendsAnother(build), http=HttpOptions(transport=fake))
@@ -339,16 +334,19 @@ def _marked_as_a_mint_hop(request: httpx2.Request) -> httpx2.Request:
     return httpx2.Request(request.method, request.url, headers={"X-Api-Key": "secret"}, extensions=marked)
 
 
-async def test_a_flows_request_marked_as_a_mint_hop_is_still_held_to_its_declarations() -> None:
-    """Hold a plain flow's request to its declarations, though it carries the mark a mint hop is exempt by.
+async def test_a_flows_request_with_a_mint_hops_marker_is_no_own_request() -> None:
+    """Refuse a plain flow's request that carries a mint hop's chain marker it set itself: it is not its own.
 
-    Only a ``CachedTokenAuth``'s mint hops are exempt: the guard keeps them to the origin their mint addressed. A flow
-    that marked a request of its own skipped the check, and the guard then trusted the origin it named.
+    Only a request its auth prepared is exempt, a ``CachedTokenAuth``'s mint hop or one the flow marked with
+    ``own_request``: the guard keeps it to the origin it was addressed to. A flow that set the marker itself skipped the
+    check, and the guard then trusted the origin it named.
     """
     fake = FakeTransport().reply("GET", "/v1/x", 200)
     built = Client(base_url=_BASE, auth=_SendsAnother(_marked_as_a_mint_hop), http=HttpOptions(transport=fake))
 
-    with pytest.raises(TypeError, match=r"^_SendsAnother\.async_auth_flow set x-api-key, which it does not declare"):
+    with pytest.raises(
+        TypeError, match=r"^_SendsAnother\.async_auth_flow yielded a request that is neither the call's"
+    ):
         await built.get("x", expect=nothing)
     assert fake.calls == ()
 

@@ -396,8 +396,9 @@ class RateBudget:
     share it.
 
     Two clients given the same budget pace together. What it reports (its rate, its effective rate after adaptive
-    throttling, how many requests are in flight, how long a server pause has left) is read here; what spends from it is
-    the client's own.
+    throttling, how many requests are in flight, how long a server pause has left) is read here, and its ``repr`` shows
+    what it was built with and then that state, each under the name it is read by; what spends from it is the client's
+    own.
 
     :raises TypeError: for a *rate* that is not a :class:`~headgate.Rate`, a *max_in_flight* that is not an ``int``,
         and an *adaptive* that is neither an :class:`~headgate.ratelimit.Adaptive` nor ``None``.
@@ -467,8 +468,10 @@ class RateBudget:
 
     @override
     def __repr__(self) -> str:
+        """Return what the constructor took, then the state now, each under the name it is read by."""
         return (
-            f"RateBudget({self.rate!r}, effective={self.effective_rate!r}, in_flight={self.in_flight}, "
+            f"RateBudget({self.rate!r}, max_in_flight={self.max_in_flight!r}, adaptive={self.adaptive!r}, "
+            f"effective_rate={self.effective_rate!r}, in_flight={self.in_flight}, "
             f"pause_remaining={self.pause_remaining:g})"
         )
 

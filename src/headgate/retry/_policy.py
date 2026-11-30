@@ -72,8 +72,9 @@ __all__ = [
 ]
 
 #: The idempotent methods the client sends, re-sent after any retryable failure: the ones RFC 9110 defines as
-#: idempotent, and QUERY, which its specification defines as safe and idempotent.
-IDEMPOTENT_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "QUERY"})
+#: idempotent, and QUERY, which its specification defines as safe and idempotent. OPTIONS, which RFC 9110 defines so
+#: too, is not among them: no verb and no ``stream(method=)`` sends it.
+IDEMPOTENT_METHODS: Final = frozenset({"GET", "HEAD", "PUT", "DELETE", "QUERY"})
 
 #: The statuses re-sent by default: request timeout, too early (RFC 8470), rate limited, and the transient 5xx.
 RETRY_STATUSES: Final = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -101,11 +102,29 @@ UNRETRYABLE_ERRORS: tuple[type[Exception], ...] = (
     httpx2.TooManyRedirects,
 )
 
-#: The lowest final status: httpx2 handles a 1xx itself and never hands one back as a response.
-_FIRST_FINAL_STATUS: Final = 200
+#: The success a polling API answers while its job runs, asking for the same request again later.
+_NOT_DONE: Final = 202
+
+#: The statuses a policy may not name, by class, each with why no re-send could mean it, in the order they are looked
+#: for: a 1xx, which httpx2 handles itself, and a 2xx but 202 or a 3xx, which answer the call.
+_UNMEANT: Final = (
+    (range(100, 200), "a 1xx", "httpx2 never answers with one, so it would never match"),
+    (
+        range(200, 300),
+        "a 2xx but 202",
+        (
+            "it is the answer, so every call it answers would be sent again; 202, which says the work is not done "
+            "yet, is the one success a call may be sent again after"
+        ),
+    ),
+    (range(300, 400), "a 3xx", "it is the answer, a redirect or not modified, which the same request gets again"),
+)
 
 #: The methods a hedge may never be configured for: RFC 9110 does not define them as idempotent.
 _UNHEDGEABLE_METHODS: Final = frozenset({"POST", "PATCH"})
+
+#: Every method a client sends, the ones ``headgate.Method`` names: the idempotent ones, and POST and PATCH.
+_SENT_METHODS: Final = IDEMPOTENT_METHODS | _UNHEDGEABLE_METHODS
 
 #: The largest exponent the backoff raises 2 to. ``2.0 ** 1024`` overflows a float, so a budget of more than 1023
 #: retries would otherwise raise ``OverflowError`` instead of waiting; the clamp leaves every smaller exponent exact.
@@ -259,9 +278,10 @@ class RetryPolicy:
     * ``attempts``: sends per call, the first included (1 never retries); hedges count as sends.
     * ``methods``: the methods treated as idempotent, re-sent after any retryable failure. Any other method (POST,
       PATCH) is re-sent only when the request carries an idempotency key, when nothing of it was written, or when the
-      failure proves the server did not process it (425, an HTTP/2 ``REFUSED_STREAM``). Held as a ``frozenset``,
-      upper-cased.
-    * ``statuses``: the response statuses that are retryable, held as a ``frozenset``.
+      failure proves the server did not process it (425, an HTTP/2 ``REFUSED_STREAM``). Each is one a client sends
+      (:data:`~headgate.Method`), in any case; held as a ``frozenset``, upper-cased.
+    * ``statuses``: the response statuses that are retryable, held as a ``frozenset``: 4xx and 5xx, and 202, which a
+      polling API answers while its job runs. Any other 2xx, a 1xx or a 3xx raises ``ValueError``: it answers the call.
     * ``backoff``: the wait between attempts when the response sets no ``Retry-After``.
     * ``max_retry_after``: the longest ``Retry-After`` (or ``retry-after-ms``) that is waited, exactly. A longer one
       stops the call, and the error it raises carries the delay as ``retry_after``.
@@ -303,12 +323,8 @@ class RetryPolicy:
         check_kind("hedge", self.hedge, (Hedge, type(None)), "a Hedge, or None for no hedging")
         check_names("methods", self.methods, "a collection of methods, such as ('GET', 'PUT')")
         check_statuses("statuses", self.statuses, "a collection of statuses, such as (429, 503)")
-        if informational := sorted(status for status in self.statuses if status < _FIRST_FINAL_STATUS):
-            msg = (
-                f"statuses= may not name a 1xx (got {', '.join(map(str, informational))}): httpx2 never answers with "
-                "one, so it would never match"
-            )
-            raise ValueError(msg)
+        _refuse_unmeant(self.statuses)
+        _refuse_unsent(self.methods)
         methods = frozenset(method.upper() for method in self.methods)
         object.__setattr__(self, "methods", methods)
         object.__setattr__(self, "statuses", frozenset(self.statuses))
@@ -325,6 +341,40 @@ class RetryPolicy:
             "set attempts, methods, statuses, backoff, max_retry_after, budget, respect_should_retry, hedge and "
             "min_attempt_time instead",
         )
+
+
+def _refuse_unmeant(statuses: Collection[int]) -> None:
+    """Refuse a status no re-send could mean (:data:`_UNMEANT`): a 1xx, a 2xx but 202, or a 3xx among *statuses*.
+
+    :raises ValueError: naming those of the first such class found, in order, and why.
+    """
+    for kind, named, why in _UNMEANT:
+        if found := sorted(status for status in statuses if status in kind and status != _NOT_DONE):
+            msg = f"statuses= may not name {named} (got {', '.join(map(str, found))}): {why}"
+            raise ValueError(msg)
+
+
+def _refuse_unsent(methods: Collection[str]) -> None:
+    """Refuse a method among *methods*, in any case, that no client sends (:data:`_SENT_METHODS`), so none matches.
+
+    Case is ASCII's alone: ``str.upper()`` makes ``POST`` of a ``post`` spelt with U+017F, a long s, which no client
+    sends.
+
+    :raises ValueError: naming the method as given, and the methods a client sends.
+    """
+    unsent = next((method for method in sorted(methods) if not _sent(method)), None)
+    if unsent is not None:  # an empty name is one no client sends too
+        names = sorted(_SENT_METHODS)
+        msg = (
+            f"methods= takes the methods a client sends: {', '.join(names[:-1])} and {names[-1]} (got {unsent!r}), "
+            "which no request it sends would match"
+        )
+        raise ValueError(msg)
+
+
+def _sent(method: str) -> bool:
+    """Return whether *method*, in ASCII and any case, is one a client sends (:data:`_SENT_METHODS`)."""
+    return method.isascii() and method.upper() in _SENT_METHODS
 
 
 def backoff_delay(backoff: Backoff, retry: int, draw: float) -> float:

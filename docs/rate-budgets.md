@@ -40,10 +40,13 @@ and reads epochs against its wall clock:
   **closed**, not until the head arrives, since the server is still busy with a body that streams. Every path that
   drops a response closes it, and a response that arrives already read gives its slot back at once, so a slot cannot
   leak.
-- **What spends.** Every attempt spends its own turn, retries and hedges included, as do redirect hops and the hops a
-  `CachedTokenAuth`'s `mint` yields. A cache hit spends nothing: the cache sits above the budget.
+- **What spends.** Every attempt spends its own turn, retries and hedges included, as do redirect hops and an auth
+  flow's own requests, the hops a `CachedTokenAuth`'s `mint` yields included. A cache hit spends nothing: the cache sits
+  above the budget.
 
-`budget.effective_rate`, `budget.in_flight` and `budget.pause_remaining` read the budget's state now.
+`budget.effective_rate`, `budget.in_flight` and `budget.pause_remaining` read the budget's state now. Its `repr` shows
+what it was built with, then that state, each under the name it is read by: `RateBudget(Rate(requests=10,
+period=1.0), max_in_flight=8, adaptive=Adaptive(...), effective_rate=..., in_flight=0, pause_remaining=0)`.
 
 ## Per-path lanes
 
@@ -75,7 +78,8 @@ Every response is read for what it says about the quota, in this order of preced
    zero, paired by position, so `Remaining: 0, 4000` with `Reset: 1, 3600` pauses for 1 s.
 
 Only responses from the client's own origin, `base_url`'s, are read. A request to another origin (a redirect target,
-a next page another origin serves, a token host's mint hop, or an absolute URL the call named) still spends a turn and
+a next page another origin serves, an auth's own request to a token host, a mint's hop included, or an absolute URL the call
+named) still spends a turn and
 is paced, but what its response says cannot pause or throttle a budget that every client on the first origin may
 share. The call itself still waits out its own `Retry-After` in the [retry layer](retries.md#retry-after).
 

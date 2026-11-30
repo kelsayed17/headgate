@@ -41,7 +41,7 @@ ClientError                      also: an unparsable URL, a pagination loop
 │   └── RateLimitError           429, a quota refusal, or a server pause past the deadline
 ├── ResponseParseError           a 2xx body the reader could not read
 ├── ResponseTooLargeError        a body past max_response_bytes
-├── ForbiddenDestinationError    a hop the SSRF guard refused, or a token mint sent off its origin
+├── ForbiddenDestinationError    a hop the SSRF guard refused, or an auth's own request or body sent off its origins
 ├── PageLimitError               a paginated walk spent its page budget with pages left
 └── ClientConfigurationError     our own setup is wrong
 ```
@@ -65,7 +65,7 @@ names.
 | `attempts` | how many sends the call made, retries and followed redirects included |
 | `retryable` | whether sending the call again later could succeed and is safe as it stands: for a status or a network failure, the call's `RetryPolicy` verdict on the call, by its own method and an idempotency key only when you gave it, past its retries and redirects; for the refusals headgate makes before sending (an open breaker, a rate budget past the deadline) and for the call's deadline, `True` while no send of the call may have been processed (none reached the server, or a 401, a 307 or a 308 answered it); and whichever layer raised it (a token mint, a middleware), never `True` once a send of the call may have been processed, unless its method is idempotent or it carries a key you gave it (see [retries](retries.md#what-retryable-means)) |
 | `retry_after` | the seconds the upstream (or an open breaker, or a paused budget) asked to wait, or `None` |
-| `sent` | whether any byte of the call can have reached the network, by any send, retry or followed redirect: `False` only when none can have, so the call is safe to send again whatever its method; `True` when some may have, so a write may have been processed; `None` on an error no client call raised. A token mint's own requests never count |
+| `sent` | whether any byte of the call can have reached the network, by any send, retry or followed redirect: `False` only when none can have, so the call is safe to send again whatever its method; `True` when some may have, so a write may have been processed; `None` on an error no client call raised. No request an auth sends of its own counts, a token mint's hop included |
 | notes | one line per attempt, and the reason the retries stopped (see [retries](retries.md#attempt-history)) |
 
 An error your own code raises takes these attributes, the notes aside, as optional keywords:
@@ -123,4 +123,5 @@ have userinfo and secret query values redacted, exception messages and decoder d
 body snippets to 300, and a header value the HTTP library refused to encode is named by its header, never its value.
 A snippet is read in the body's `charset`, or as UTF-8 when it declares none or one that is no text encoding
 (`base64`, say). A decoding library's error is never chained to a `DecodeError`, since it may quote the body.
-A failed token mint is reported against the token endpoint, never the API URL that needed the token.
+A failed request of an auth's own, a token mint's included, is reported against that request, its URL with every query
+value redacted, never the API URL that needed the token.

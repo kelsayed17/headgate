@@ -43,10 +43,12 @@ import httpx2
 from headgate._auth import (
     MINTING,
     Auth,
+    CallAnswerError,
     check_timing,
-    failed_on_auth_hop,
     hold_timing,
+    hop_request,
     mint_hop_failure,
+    raised_by_the_flow,
     refuse_auth_headers,
     refuse_jar_cookie,
     was_checked,
@@ -329,8 +331,9 @@ class Client:
       quota refusal a reader found inside a 2xx;
     * ``UpstreamStatusError``: a 5xx that survived retries, a status the call did not declare, or a refusal carrying
       the status it arrived with (401/403 become ``AuthError``);
-    * ``ForbiddenDestinationError``: a hop the SSRF guard refused (``SecurityOptions(block_private_hosts=True)``), or
-      a token mint's hop redirected off its origin;
+    * ``ForbiddenDestinationError``: a hop the SSRF guard refused (``SecurityOptions(block_private_hosts=True)``), an
+      auth's own request (a token mint's hop) redirected off its origin, or a body an auth wrote sent off the trusted
+      ones;
     * ``ResponseParseError``: a 2xx body the reader could not read;
     * ``ResponseTooLargeError``: a body past the call's ``max_response_bytes``, else ``HttpOptions.max_response_bytes``.
 
@@ -641,9 +644,11 @@ class Client:
         check_overrides(options)
         methods = f"one of {', '.join(map(repr, _METHODS))}"
         check_kind("method", method, str, methods)
-        if method not in _METHODS:
+        # In any case, upper-cased, as a RetryPolicy holds its methods; in ASCII alone: str.upper() makes S of U+017F.
+        if not method.isascii() or method.upper() not in _METHODS:
             msg = f"method= takes {methods} (got {method!r})"
             raise ValueError(msg)
+        method = cast("Method", method.upper())
         if method in _NO_BODY_HINTS and options.get("body") is not None:
             msg = (
                 f"stream() takes no body= for a {method}: a {method} has no body, and the cache does not key one: use "
@@ -1182,7 +1187,9 @@ class Client:
             async with keep_deadline(prepared.context.clock, deadline) as timer:
                 prepared.context.put(_DEADLINE_TIMER, timer)
                 yield
-        except TimeoutError:
+        except TimeoutError as exc:
+            if raised_by_the_flow(exc):
+                raise
             context = prepared.context
             if context.progress.dispatched or context.attempt == 0:
                 site, unsent = self._site(prepared), ""
@@ -1206,8 +1213,8 @@ class Client:
         attempts, and it is raised here, so no call can declare either as an answer. A network failure or timeout,
         in the send or in a verb's body read inside the block, becomes ``TransportError`` /
         ``ClientTimeoutError``; an open breaker ``CircuitOpenError``; a rate budget the server paused past the
-        call's deadline ``RateLimitError``; and a hop the SSRF guard refused, or a token mint's hop redirected off its
-        origin, ``ForbiddenDestinationError``.
+        call's deadline ``RateLimitError``; and a hop the SSRF guard refused, or an auth's own request (a token mint's
+        hop) redirected off its origin, ``ForbiddenDestinationError``.
 
         The breaker is driven here rather than by a transport layer because this is the only scope that spans both the
         send and the body read. It is keyed on the origin the request is addressed to, so a followed redirect's hops
@@ -1245,6 +1252,9 @@ class Client:
             details["retryable"] = self._safe_to_send_again(context, prepared.request)
             raise RateLimitError(str(exc), status_code=None, **details) from None
         except ForbiddenDestinationError as exc:
+            if exc.source is not None:
+                # An auth's own request redirected off its origin: named for the auth and that request, as it fails.
+                raise
             # The SSRF guard refused a hop before it was sent; it names the destination, the site names the call.
             site = self._site(prepared)
             msg = f"{site.method} {site.url}: {exc}"
@@ -1273,9 +1283,8 @@ class Client:
           before the attempt reached the network (in a rate-budget wait, a middleware, a token mint) or while the auth
           mints, are nothing too, as is a response a middleware answered without sending the request.
         """
-        request = prepared.request
         try:
-            streamed = await self._http_client.send(request, stream=True, follow_redirects=prepared.follow_redirects)
+            streamed = await self._send(prepared)
             prepared.report.status_code = streamed.status_code
             try:
                 _charge_response(streamed, verdict, prepared.context)
@@ -1288,6 +1297,9 @@ class Client:
                 with contextlib.suppress(httpx2.HTTPError):
                     await streamed.aclose()
         except NETWORK_ERRORS as exc:
+            if raised_by_the_flow(exc):
+                # The auth flow's own code raised it: no send failed, and nothing judges it as one.
+                raise
             error = self._network_failure(prepared, verdict, exc)
             if isinstance(exc, httpx2.LocalProtocolError):
                 # Its message, and so its traceback, quotes the header value it refused, usually the credential.
@@ -1298,16 +1310,32 @@ class Client:
                 verdict.mark_failed()
             raise
 
+    async def _send(self, prepared: _Prepared) -> httpx2.Response:
+        """Send *prepared*'s request through httpx2, its auth flow and the stack, and return its streamed response.
+
+        An earlier answer of the call's that its auth flow raised a status error on is the call's answer, as if the
+        flow had ended on it (:class:`~headgate._auth.CallAnswerError`).
+        """
+        request = prepared.request
+        try:
+            return await self._http_client.send(request, stream=True, follow_redirects=prepared.follow_redirects)
+        except CallAnswerError as answered:
+            return answered.response
+
     def _network_failure(self, prepared: _Prepared, verdict: Verdict, exc: httpx2.HTTPError | OSError) -> ClientError:
         """Charge the network failure *exc* to the origin on *verdict*, and return the ``ClientError`` it becomes.
 
         It is retryable as the call stands (:meth:`_reported` holds every error to that), not by the retry layer's
         verdict on the last attempt it judged, which may be an earlier hop's: a request hook's failure on a redirect's
-        hop (the SSRF guard's lookup of its host) comes before any attempt of that hop, which wrote nothing. A mint's
-        hop is never the call's request, so what it sent leaves the call as it was.
+        hop (the SSRF guard's lookup of its host) comes before any attempt of that hop, which wrote nothing. An auth's
+        own request, a mint's hop included, is never the call's request, so what it sent leaves the call as it was; its
+        failure is charged to the call's origin as a send of the call's would be, when it was addressed there, and to
+        no breaker otherwise.
         """
-        if (mint_failure := mint_hop_failure(exc)) is not None:
-            return mint_failure
+        if (own_failure := mint_hop_failure(exc)) is not None:
+            if _charges_the_calls_origin(exc, prepared.request.url.origin):
+                verdict.mark_failed()
+            return own_failure
         # The attempt that failed is the call's last: a failure raised before it reached the network tested no origin.
         # shortcut: a request hook's failure on a later hop (the SSRF guard's lookup of a redirect target) reads the
         # hop before's progress, so it is charged; mark each hop's progress in the hooks if that matters.
@@ -1566,10 +1594,26 @@ def _charge_response(response: httpx2.Response, verdict: Verdict, context: CallC
 def _network_failure_charges_origin(exc: Exception) -> bool:
     """Return whether a network failure is the origin's, to charge its breaker with (see :meth:`Client._sent`).
 
-    Not when it is of our own side's making or a redirect loop (:data:`_LOCAL_FAILURES`), happened on a hop an auth
-    flow made to mint a credential, or was shared by the cache from another request's attempt.
+    Not when it is of our own side's making or a redirect loop (:data:`_LOCAL_FAILURES`), or was shared by the cache
+    from another request's attempt. An auth's own request's is judged by :func:`_charges_the_calls_origin`.
     """
-    return not (isinstance(exc, _LOCAL_FAILURES) or failed_on_auth_hop(exc) or host_untested(exc))
+    return not (isinstance(exc, _LOCAL_FAILURES) or host_untested(exc))
+
+
+def _charges_the_calls_origin(exc: httpx2.HTTPError | OSError, origin: httpx2.Origin) -> bool:
+    """Return whether an own request's failure *exc* is charged to *origin*'s breaker, the call's, as its send would be.
+
+    Only an own request addressed to that origin is: a 5xx it was answered with, raised as its failure, or a network
+    failure once it reached the network. One to another origin, a token host, says nothing of the call's.
+    """
+    request = hop_request(exc)
+    if request is None or request.url.origin != origin:
+        return False
+    if isinstance(exc, httpx2.HTTPStatusError):
+        return exc.response.status_code >= httpx2.codes.INTERNAL_SERVER_ERROR
+    # The own request's context, which the retry layer gave it, says whether its last attempt reached the network.
+    sent = CallContext.find(request)
+    return sent is not None and sent.progress.dispatched and _network_failure_charges_origin(exc)
 
 
 def _seconds(seconds: float) -> str:

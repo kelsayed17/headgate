@@ -10,6 +10,7 @@ with. ``Authorization``, ``Proxy-Authorization`` and (without a cookie jar) ``Co
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, ClassVar, LiteralString, override
 
 import httpx2
@@ -31,7 +32,7 @@ from headgate._core import CredentialStamper
 from headgate.errors import ForbiddenDestinationError
 from headgate.msgspec import reader
 from headgate.pagination import LinkHeader
-from headgate.security._credentials import CHAIN_ORIGIN, CredentialGuard
+from headgate.security._credentials import AUTH_HOP, CHAIN_ORIGIN, CredentialGuard, Sender
 from tests.security._web import BASE, Web
 from tests.support.responses import RESPONSE
 from tests.support.tokens import premint
@@ -322,14 +323,18 @@ async def test_a_mint_hop_carries_its_credential_to_the_origin_it_named(
 
 @pytest.mark.parametrize(
     "target",
-    ["https://evil.example/steal", "https://api.example/token", "https://login.example:8443/token"],
-    ids=["foreign", "base-origin", "other-port"],
+    ["https://evil.example/steal", "https://login.example:8443/token"],
+    ids=["foreign", "other-port"],
 )
 async def test_a_mint_hops_redirect_off_its_origin_is_refused(target: str) -> None:
-    """Refuse a mint hop's redirect to any other origin: its header and body credentials would go with it."""
+    """Refuse a mint hop's redirect to any origin but its own: its credentials would go with it.
+
+    One to a trusted origin is refused too (``tests/auth/test_own_requests.py``). The refusal is named for the auth.
+    """
     web = Web({"https://login.example/token": target})
     async with web.client(auth=_MintingAuth()) as client:
-        with pytest.raises(ForbiddenDestinationError, match=r"refused to follow a token mint's redirect"):
+        message = rf"^\[_MintingAuth\] GET {re.escape(target)} \(token mint\): refused to follow a redirect from "
+        with pytest.raises(ForbiddenDestinationError, match=message):
             await client.get("data", expect=RESPONSE)
 
     assert [str(request.url) for request in web.sent] == ["https://login.example/token"]
@@ -338,11 +343,12 @@ async def test_a_mint_hops_redirect_off_its_origin_is_refused(target: str) -> No
 class _ExchangingAuth(Auth):
     """An auth of one's own whose flow sends a client secret, in two headers and the form, to a token host first.
 
-    The host is the flow's to choose, and may be one the server named (a 401's ``Bearer realm``), never vetted.
+    The host is the flow's to choose, which its auth declares (``own_request_origins``), not the client's to trust.
     """
 
     credential_headers: ClassVar = frozenset({"authorization", "x-client-secret"})
     credential_params: ClassVar = frozenset[str]()
+    own_request_origins: ClassVar = frozenset({"https://login.example"})
 
     @override
     def credential_identity(self) -> bytes:
@@ -350,44 +356,41 @@ class _ExchangingAuth(Auth):
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        response = yield httpx2.Request(
-            "POST",
-            "https://login.example/token",
-            headers={"Authorization": "Basic Y2xpZW50OnNlY3JldA==", "X-Client-Secret": "s3cret"},
-            data={"client_secret": "s3cret"},
+        response = yield self.own_request(
+            httpx2.Request(
+                "POST",
+                "https://login.example/token",
+                headers={"Authorization": "Basic Y2xpZW50OnNlY3JldA==", "X-Client-Secret": "s3cret"},
+                data={"client_secret": "s3cret"},
+            )
         )
-        request.headers["Authorization"] = f"Bearer {(await response.aread()).decode()}"
+        request.headers["Authorization"] = f"Bearer {response.text}"
         yield request
 
 
-@pytest.mark.parametrize(
-    ("trusted", "carried"),
-    [(frozenset[str](), False), (frozenset({"https://login.example"}), True)],
-    ids=["untrusted", "trusted"],
-)
-async def test_an_auths_own_request_carries_its_credentials_only_to_a_trusted_origin(
-    trusted: frozenset[str], *, carried: bool
-) -> None:
-    """Withhold the credentials from an auth's own request to an origin you do not trust, as from any request.
+async def test_an_auths_own_request_carries_its_credentials_to_its_own_origin() -> None:
+    """Send an own request's credentials to the origin it is addressed to, which its auth declares and no one trusts.
 
-    The origin may be one the server named, such as a 401's ``Bearer realm``: trusting the request there would hand the
-    Basic credentials to whoever named it.
+    It is trusted there for what its flow put on it, as a mint's hop is at its token host: the call's own credentials
+    still go only to the trusted origins.
     """
     web = Web()
-    http = HttpOptions(security=SecurityOptions(trusted_origins=trusted))
-    async with web.client(auth=_ExchangingAuth(), http=http) as client:
+    async with web.client(auth=_ExchangingAuth()) as client:
         await client.get("data", expect=RESPONSE)
 
-    exchange, call = web.sent
-    assert [name in exchange.headers for name in ("Authorization", "X-Client-Secret")] == [carried] * 2
-    assert CHAIN_ORIGIN not in exchange.extensions
+    own, call = web.sent
+    assert [own.headers.get(name) for name in ("Authorization", "X-Client-Secret")] == [
+        "Basic Y2xpZW50OnNlY3JldA==",
+        "s3cret",
+    ]
+    assert own.content == b"client_secret=s3cret"
     assert call.headers["Authorization"] == "Bearer ok"
 
 
 class _Rebuilds(Auth):
     """An auth of one's own whose flow sends a copy of the call's request it built, with its key added.
 
-    It builds the copy without the call's extensions, as the auth guide allowed.
+    It builds the copy with the call's extensions, so it is the call's request.
     """
 
     credential_headers: ClassVar = frozenset({"x-api-key"})
@@ -399,14 +402,15 @@ class _Rebuilds(Auth):
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        yield httpx2.Request(request.method, request.url, headers={**request.headers, "X-Api-Key": "k"})
+        headers = {**request.headers, "X-Api-Key": "k"}
+        yield httpx2.Request(request.method, request.url, headers=headers, extensions=request.extensions)
 
 
 async def test_a_flows_rebuild_of_the_calls_request_is_sent_as_any_request() -> None:
-    """Send a request a flow built in the call's place as any request is: credentials only to trusted origins.
+    """Send a request a flow built in the call's place as the call's: credentials only to trusted origins.
 
-    Neither trusted at the origin it names, which carried the key and the client-wide header to another origin's URL,
-    nor held to it, which refused a redirect to a CDN.
+    Neither trusted at the origin it names, which would carry the key and the client-wide header to another origin's
+    URL, nor held to it, which would refuse a redirect to a CDN.
     """
     web = Web({f"{BASE}/download": "https://cdn.example/blob"})
     http = HttpOptions(headers={"X-Tenant": "acme"})
@@ -427,17 +431,29 @@ async def test_a_flows_rebuild_of_the_calls_request_is_sent_as_any_request() -> 
     ]
 
 
-@pytest.mark.parametrize("marker", [None, 1, "https://other.example"], ids=["absent", "not-text", "other-origin"])
-def test_a_chain_marker_trusts_only_its_own_origin(marker: object) -> None:
-    """Trust a request off the trusted origins only when its chain marker names exactly its origin."""
+@pytest.mark.parametrize(
+    "extensions",
+    [
+        {},
+        {CHAIN_ORIGIN: 1},
+        {CHAIN_ORIGIN: "https://other.example", AUTH_HOP: Sender.MINT},
+        {CHAIN_ORIGIN: "https://login.example"},
+        {CHAIN_ORIGIN: "https://login.example", AUTH_HOP: True},
+    ],
+    ids=["absent", "not-text", "other-origin", "set-by-hand", "marked-by-hand"],
+)
+def test_a_chain_marker_trusts_only_an_auths_own_request_at_its_own_origin(extensions: dict[str, object]) -> None:
+    """Trust a request off the trusted origins only as an auth's own whose chain marker names exactly its origin.
+
+    A mint's hop and a request a flow marked are both; one that carries a marker it set itself gets no trust from it.
+    """
     guard = CredentialGuard(auth=None, base_url=httpx2.URL(BASE), http=HttpOptions(), cookie_jar=None)
-    extensions = {} if marker is None else {CHAIN_ORIGIN: marker}
     request = httpx2.Request("GET", "https://login.example/x", extensions=extensions)
 
     assert not guard.trusts(request)
-    assert guard.trusts(
-        httpx2.Request("GET", "https://login.example/x", extensions={CHAIN_ORIGIN: "https://login.example"})
-    )
+    for sender in (Sender.MINT, Sender.OWN):
+        own = {CHAIN_ORIGIN: "https://login.example", AUTH_HOP: sender}
+        assert guard.trusts(httpx2.Request("GET", "https://login.example/x", extensions=own))
 
 
 class _Signer:

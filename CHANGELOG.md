@@ -1,10 +1,259 @@
 # Changelog
 
-All notable changes to headgate are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor release may
-change the public API; such changes are listed under **Changed** and **Removed** with what to write instead.
+All notable changes to headgate are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor release may change the public API; such
+changes are listed under **Changed** and **Removed** with what to write instead.
 
 ## [Unreleased]
+
+### Security
+
+- A one-time code under the name of the channel or the factor it came by was shown in clear: an error message, an
+  event and httpx2's `HTTP Request:` log line showed `verify?sms_otp=123456` as it was sent. `email_otp`, `sms_otp`,
+  `totp_code`, `mfa_token` and `2fa_code`, and the names APIs give one, AWS STS's MFA `TokenCode`, Firebase's
+  `oobCode`, Auth0's `oob_code`, `binding_code` and `recovery_code`, Steam's `twofactorcode`, Devise's `otp_attempt`
+  and HTML's `one-time-code`, with `two_factor_code`, `backup_code`, `sms_code` and `email_code`, are now redacted as
+  `otp=***` is, whatever their case or separator. In a message, a name that starts with a digit is compared whole too,
+  where `2fa_code=` was compared from its first letter, as `fa_code`. Each name is listed, never matched in part, so
+  `footprint` and `spotprice` keep their values.
+- An auth flow's request of its own, one it built and yielded beside the call's (a token exchange, a login), was sent as
+  any request: a 307 or 308 that answered it re-sent its body, a client secret in a form, to the origin the redirect
+  named; headers the flow copied from the call, the call's own credential among them, reached the origin it was
+  addressed to, a realm a server named included; a body the flow wrote on the call's request (a credential in a JSON-RPC
+  body) followed a redirect or a next page anywhere; its query, a key under a name no secret-name list holds, was shown
+  in clear in httpx2's log line and in its errors, as a `CachedTokenAuth` mint's hop's was; and a `CassetteFilter`
+  recorded it, its secret and its token, and what a vendor library sent from inside the flow. A flow now marks its own
+  requests with `Auth.own_request`: such a request goes only to `base_url`'s origin, a trusted one, or one its auth
+  declares in `Auth.own_request_origins`, so a realm a server names elsewhere is refused before anything is sent there;
+  at the origin it goes to it is trusted for what the flow put on it alone, as a mint's hop is, so what it carries with
+  the call's values is withheld there unless that origin is trusted; one carrying a credential of the call's is refused
+  unless that origin is trusted with the call's credentials, and one carrying the call's `Cookie` at any origin but the
+  call's own; a redirect off that origin is refused; its URL is shown with every query value redacted, a mint's hop's
+  too; and it never reaches a cassette. A body the flow writes goes only to trusted origins, and what the flow's own
+  code sends through a client of its own is left out of a recording. A request built with the call's extensions is the
+  call's, so one of the flow's own so built is marked too. A cassette recorded before holds these: re-record it, and
+  rotate the secrets it holds.
+
+### Added
+
+- `DropMidResponse(..., timeout=True)`, a body that stops arriving: `FaultyTransport` answers with the `Respond`'s
+  status, headers and body, then sends nothing more, so a read past that body waits out the request's read timeout and
+  raises `httpx2.ReadTimeout` (`ClientTimeoutError` from a call), which the send's `FaultCall` records as its `error`;
+  without a read timeout it waits until it is cancelled, as `Slow(math.inf)` does. It is given by keyword, as
+  `ConnectFail(timeout=True)` is the connect that times out.
+- `Auth.own_request(request)`, which marks a request an auth flow sends of its own (a token exchange, a login) and
+  returns it: `token = yield self.own_request(httpx2.Request("POST", url, data=form))`. Under a headgate client such a
+  request gets what a `CachedTokenAuth` mint's hop gets: it is trusted at the origin it is addressed to, which the
+  client need not trust, for what the flow put on it alone, and a redirect off that origin is refused; it takes the
+  call's timeouts, cut to what the call's deadline leaves, and the call's `User-Agent`, unless it sets its own, and its
+  `Host` is its own URL's; its sends are its own, retried under the client's retry policy, never the call's `retry=`,
+  and none of them a send of the call's; its answer arrives read, up to 1 MiB; it is never looked up in the cache nor
+  stored; and its failure is its own, the `ClientError` a mint's would be, named for the auth and the request
+  (`[RegistryAuth] own request failed for GET https://auth.registry.example/token?service=***`), never the call's,
+  its URL shown with every query value redacted, as httpx2's log line shows it. A middleware sees each of its attempts
+  as a call of its own (`call_view(request).call` is the request's), and no observer sees an event for it.
+  `own_request()` raises `TypeError` for anything but an `httpx2.Request`, for a `Content-Length` or a
+  `Transfer-Encoding` that does not frame the request's own body (one copied from the call's headers), and in a
+  `CachedTokenAuth`'s `mint`, whose every request is its own already; and `ValueError` for a relative URL, since an own
+  request is sent as it is, not joined onto `base_url`. Under a bare `httpx2.AsyncClient` nothing reads the mark.
+- `Auth.own_request_origins`, the origins an auth's own requests may go to besides `base_url`'s and the trusted ones:
+  a `frozenset` of origins, written as `SecurityOptions(trusted_origins=)` takes them
+  (`"https://auth.registry.example"`), as a class attribute or a property, `frozenset()` unless an auth says otherwise.
+  It is read and checked where the client is built: anything but a `frozenset` of `str` raises `TypeError`, and an
+  entry that is no http(s) origin `ValueError`, each naming the auth's attribute. A `CachedTokenAuth` mint's hops need
+  none.
+
+### Changed
+
+- `Timeouts.DEFAULT` could be reassigned for the whole process: after `Timeouts.DEFAULT = Timeouts(connect=1.0,
+  read=2.0, write=3.0, pool=4.0)`, every client built later sent those, a hidden global, and ty accepted the
+  assignment. The attribute is now `ClassVar[Final[Timeouts]]`, so ty reports `invalid-assignment`, and assigning or
+  deleting it raises `AttributeError` saying so. Set a client's own with `CallPolicy(timeout=Timeouts(read=...))`, and
+  a call's with `timeout=`.
+- `RetryPolicy(statuses=)` took any status from 200 to 599, so `RetryPolicy(statuses={200})` sent every successful GET
+  three times, and a 3xx named there was re-sent, though the same request gets the same answer. A 2xx other than 202
+  and a 3xx now raise `ValueError` where the policy is built, as a 1xx did, naming each and why: `statuses= may not
+  name a 2xx but 202 (got 200): it is the answer, ...`. Name the 4xx and 5xx failures to re-send after, and `202`,
+  which a polling API answers while its job runs (GitHub's statistics), as before. To read a success that says the
+  work is not done, declare it: `Expect(reader(Done)).on(202, reader(Pending))`.
+- `RetryPolicy(methods=)` kept a method no client sends, so `RetryPolicy(methods={"GTE"})` built a policy that retried
+  no GET. A method that is not one `headgate.Method` names (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`,
+  `QUERY`), in any case, now raises `ValueError` naming it and those seven; lower case is upper-cased, as before, but
+  a letter outside ASCII is not, so a `post` spelt with a long s (U+017F), which `str.upper()` made `POST`, is refused
+  too: write the method in ASCII.
+  `OPTIONS`, which RFC 9110 calls idempotent but no verb or `stream(method=)` sends, left `IDEMPOTENT_METHODS` and the
+  default `RetryPolicy().methods`, which are now `{"GET", "HEAD", "PUT", "DELETE", "QUERY"}`, and
+  `RetryPolicy(methods={"OPTIONS", ...})` raises `ValueError`: drop `"OPTIONS"`.
+- `Route("search?kind=full")` was taken and matched no call, since a call's path is matched without its query. A
+  fragment holding a `?` or a `#` now raises `ValueError`, as `FakeTransport.reply` does, saying what to write:
+  `Route(fragment) takes path segments, such as '/exports' (got 'search?kind=full'): a route matches a call's path,
+  never its query or fragment, so write 'search'`. A `?` escaped inside a segment is `%3F`, which is taken.
+- `CallPolicy(routes=)` kept a route no call could take: a repeat (`[Route("x"), Route("x")]`), or `Route("/a/b")` after
+  `Route("/a")`, which matches every path it does, so a call always took the earlier one. Such a route now raises
+  `ValueError` naming both by place and fragment: `routes[1], Route('/a/b'), never applies: routes[0], Route('/a'),
+  matches every path it does, ...; put Route('/a/b') first`. Put the longer fragment first, and give a path one
+  `Route` with all its options.
+- `Timing(clock=, wall_clock=, random=)` took an `async def`, or an object whose `__call__` is one, and the first call
+  failed far from it with `unsupported operand type(s) for +: 'coroutine' and 'float'`. Each now raises `TypeError`
+  where the `Timing` is built, as a sleep that is not async does: write `def clock()`. A plain wrapper of an async
+  function is taken, as an observer's `notify` is.
+- `stream(method=)` refused `"get"` and `"Post"`, which `RetryPolicy(methods=)`, `HttpCache(methods=)` and
+  `FakeTransport.reply` take upper-cased. It now takes a method in any case of ASCII letters, upper-cased before
+  anything reads it, so a `body=` on `stream(method="get")` is refused as on a GET; an unknown method, one with a
+  letter outside ASCII included (a `post` spelt with a long s, U+017F, which `str.upper()` makes `POST`), still raises
+  `ValueError`. ty still takes only the `Method` type's upper-case spelling.
+- `AsyncCurlTransport(curl_options=)` was typed `Mapping[CurlOpt, Any] | None = None`, the one `Any` in the surface and
+  the one mapping whose default was `None` rather than empty. It is now `Mapping[CurlOpt, object]`, empty by default,
+  and `curl_options=None` raises `TypeError`, as `HttpOptions(headers=None)` does: leave it out for none.
+- A signature showed private functions no import reaches as the defaults: `Timing(sleep=<function asyncio_sleep at
+  0x…>)`, which looked like `asyncio.sleep`, `random=<bound method SystemRandom.random of <random.SystemRandom object
+  at 0x…>>` (`TestClock(random=)`'s too), and `IdempotencyKeys(factory=<function _uuid4_text at 0x…>)`. Each now shows
+  what it does: `sleep=<asyncio.sleep>` (still looked up at each wait, so a patch of `asyncio.sleep` applies),
+  `random=<random.SystemRandom().random>` and `factory=<str(uuid.uuid4())>`, in `inspect.signature`, `help()` and the
+  API snapshot.
+- `RateBudget`'s `repr` showed `effective=`, which no keyword or attribute is named, and left out what it was built
+  with: `RateBudget(Rate(requests=5, period=1.0), effective=..., in_flight=0, pause_remaining=0)`. It now shows the
+  constructor's arguments, then the state under the names it is read by: `RateBudget(Rate(requests=5, period=1.0),
+  max_in_flight=3, adaptive=Adaptive(...), effective_rate=Rate(...), in_flight=0, pause_remaining=0)`.
+- An auth flow that yielded a request that was neither the call's nor its own, one it built beside the call or in
+  the call's place without `request.extensions`, or a copy of `response.request` without its, had it sent as one no
+  call had made, since the layers below read the call from those extensions: two views with different `X-Tenant-Key`
+  headers shared one cache entry, so one tenant was served the other's response, and a POST rebuilt so, which the
+  server then took, was reported `retryable`. The client now refuses such a request with `TypeError` before it is sent,
+  naming the flow and both fixes: mark a request of the flow's own with `self.own_request(request)`, and build one in
+  the call's place with `extensions=request.extensions`, or change the call's request in place. The call's request with
+  its extensions replaced or cleared is refused too, saying to add to them. A request built with the call's extensions
+  is the call's, sent, counted and recorded as the call's, one of the flow's own so built included: mark it.
+- A body an auth flow wrote on a request of the call's (a rebuild whose body differs from the call's, or one that
+  streams a body of its own) went wherever the request went, a 307's or a 308's hop and a next page on another origin
+  included, since the credential guard takes a credential out of the headers and the query, never out of a body. It
+  now goes only to `base_url`'s origin and `SecurityOptions(trusted_origins=)`: a hop elsewhere that would carry it is
+  refused before it is sent, as `ForbiddenDestinationError`, as a body an `attach` writes is. A body is judged by its
+  bytes: a rebuild that keeps the call's body as it was, and the caller's own upload the flow only read (a body-hash
+  signature's `await request.aread()`, or `requires_request_body = True`), is not held so, and follows the API's 307
+  to a storage origin. Trust the origin if the credential in the body is meant for it.
+- A request of a flow's own needs no declaration of its names, which ends 0.13.3's rule for it, but its origin needs
+  one: it goes only to `base_url`'s origin, a trusted one, or one its auth declares in `Auth.own_request_origins`, and
+  one addressed to any other is refused before anything is sent, as `ForbiddenDestinationError` naming the auth, the
+  request and the attribute, since a server may have named that origin (a 401's realm, a next page's URL) and the
+  request carries the auth's credential. Declare the token host or realm your flow's own requests go to, rather than
+  trusting it: a trusted origin gets the call's credentials too (a next page the API names there would carry the
+  call's bearer). A `CachedTokenAuth` mint's hops need no declaration, since a mint addresses its token endpoint from
+  its own configuration. The call's requests stay held to the auth's declarations. At the origin it goes to, an own
+  request is trusted for what the flow put on it alone: whatever it carries with the call's values (a copy of the
+  client's, the view's or the call's own headers, or a header the flow set to the value the client sets everywhere) is
+  withheld there unless that origin is trusted, as a middleware's credentials are; of a mint's hop only the call's
+  credentials it copied are (its `Authorization`, the bearer a 401 refused on a re-mint, its `Cookie`, a name the auth
+  declares), so a header a mint sets to the client's value (a provider's `X-Client-Id`) reaches its token host, as in
+  0.16.0. One that carries a credential of the call's (a name the auth declares, or `Authorization`,
+  `Proxy-Authorization` or `Cookie`, with the call's value, as `headers=request.headers` copies it) raises `TypeError`
+  where it is yielded, naming the flow, the credential and the origin, unless that origin is trusted with the call's
+  credentials; the call's `Cookie` is refused at any origin but the call's own, a trusted one included, which the jar
+  would never send it to. Build its headers fresh.
+- A redirect of a flow's own request off the origin it was addressed to, which was followed anywhere, is refused before
+  it is sent, as a `CachedTokenAuth` mint's hop's is, a trusted origin's included, as `ForbiddenDestinationError` named
+  for the auth and the redirected request (`[RegistryAuth] POST https://cdn.example/token (own request): refused to
+  follow a redirect from https://login.example: ...`); a mint's hop's refusal is named so too, where it was named for
+  the call. Under `follow_redirects=True`, the default, httpx2 follows a redirect before the flow sees it: a flow that
+  means to follow one has the call made with `follow_redirects=False`, which hands it the 3xx, and yields the
+  redirected request itself, marked with `own_request`, to an origin it may go to.
+- A flow that ended on a request of its own, giving up on a failed token exchange (`if token.status_code != 200:
+  return`) or sending a revoke after the call, had that request's answer taken for the call's: the token host's 401
+  became the call's `AuthError`, and its 200 the call's success. A flow that ends on its own request now raises that
+  request's error, what `raise_for_status()` on its answer raises, mapped as that request's failure; catch that
+  error. One that ends on its own request's success raises `TypeError` naming the flow: yield the call's request after
+  it, and send a revoke outside the flow, through a client of its own.
+- What an auth flow's own code raised was taken for the call's network failure: an `OSError` it raised (a key file it
+  could not read), or an httpx2 error on a request it did not send (a vendor library's `ConnectError`), became a
+  `TransportError`, charged to the API origin's breaker once the call had gone out, and a `TimeoutError` became the
+  call's deadline. Each is now raised as it is, so no breaker and no `retryable` verdict sees it. An httpx2 error on a
+  request the flow sent is that request's failure, as before: a body that drops while the flow reads the call's answer
+  (`await response.aread()`, or `requires_response_body = True`), or the `ProtocolError` httpx2's `DigestAuth` raises
+  for a malformed challenge, is the call's `TransportError`, judged by the call and counted by its origin's breaker.
+  An `httpx2.HTTPStatusError` is the failure of the request it names: the flow's own request's, or the call's own
+  answer, which the call goes on with as if the flow had ended on it, so its `expect=` reads the status, where it was a
+  `TransportError`. Code that caught `TransportError` for an `OSError` its flow raised catches the `OSError`. What a
+  flow's own code sends through a client of its own (a vendor library's request) is now left out of a recording, as a
+  mint's vendor request is, so a replay without `replaying=True` sends it on to the network, where it was replayed from
+  the cassette: build the replay's filter with `replaying=True`, which fails it.
+- An auth flow's request of its own was charged to the API origin's breaker by when it failed, not by where it went:
+  one that failed after the call's own send (a 401's realm) was charged to the API origin whichever host failed, one
+  that failed before it to none, and a `CachedTokenAuth` mint's hop to none wherever it went, so an API whose own token
+  endpoint was down never opened its breaker. The failure of a flow's own request, a mint's hop's included, is now
+  charged as a send of the call's would be when it went to the call's own origin (a network failure once it reached
+  the network, a 5xx raised as its error), and to no breaker when it went to any other. The call's deadline passing
+  while the flow's own code runs or its own request is in flight is charged to none, as during a mint.
+- The answer to an auth flow's request of its own reached the flow as httpx2 hands a flow one, unread, so the flow
+  read it whole with `await response.aread()`, whatever its size. The answer to a flow's own request now arrives
+  read, up to 1 MiB, as a mint's hop's does, so `.json()` needs no `aread()`; a larger one fails as
+  `ResponseTooLargeError` naming that request.
+- A `CassetteFilter` recorded an auth flow's request of its own as it was sent. It now refuses one, recording or
+  replaying, with an `AssertionError` before vcrpy sends it on, as does the filter given as middleware, naming the
+  recipe: record and replay the API's calls under an auth that sends none, such as a `BearerAuth` holding a token
+  obtained beforehand, and test the flow's own request itself against a `FakeTransport`. The guide's pytest-recording
+  recipe builds the filter with `replaying=True` whenever vcrpy replays the test's cassette: under `--record-mode=none`,
+  its default, and under `once` when the cassette exists. A filter built without it leaves an unseeded mint, or what a
+  vendor library sends from inside a flow, out as a recording does, and vcrpy sends it on to the network with its
+  secret, as 0.16.0's recipe let it under either.
+
+### Fixed
+
+- `DropMidResponse` on a HEAD, or with a 204 or a 304, raised `httpx2.ReadError` (`TransportError` from a call) when
+  its body was read, where on the network such a response is complete once its head arrives, so a drop after it fails
+  nothing; and so did one whose body reaches the `Content-Length` its head declares, `Content-Length: 0` included,
+  which its framing says is complete. Each now answers as the network does: the body reads to its end, and the send's
+  `FaultCall` records no `error`. A body short of its declared length is still cut by the drop.
+- A `Respond` whose `headers=` is an `httpx2.Headers` holding a value outside ASCII as bytes,
+  `httpx2.Headers([(b"X-Name", "é".encode())])`, passed its checks, since such bytes go out as given, then failed with
+  `UnicodeEncodeError` when `FakeTransport` or `FaultyTransport` served it. Both now send each line as the bytes it was
+  given, as a server sends them, and the response reads them as httpx2 reads a server's.
+- A walk whose body `copy.deepcopy` cannot copy, one holding a lock or a `mappingproxy`, failed at the page that
+  copies it for `put=` with deepcopy's own `TypeError: cannot pickle '_thread.lock' object`, which named neither
+  `put=` nor `payload=`. It now raises `TypeError` naming both, the body's type and why the walk copies it: `put= is
+  handed a deep copy of the body it builds on, so it can change it without changing payload= or an earlier page's
+  body`, with deepcopy's error chained.
+- A type's name given to `decode_with`, `reader_for` or `writer_for` with a flavor's `CODEC`,
+  `decode_with(headgate.msgspec.CODEC, b"1", "int")`, was told to write `reader(int)`, a call it never made. The
+  refusal now names the call that was made: `write the type itself, decode_with(..., int), not its name`, and
+  `reader_for(..., X)` and `writer_for(..., X)` for those; a flavor's `reader`, `writer` and `decode` still say
+  `reader(X)`, `writer(X)` and `decode(..., X)`, and a codec's `decoder` or `encoder` called as it is names the type
+  alone.
+- A plain `refuse=` that returns a coroutine, what an `async def` it calls returns, was refused at the call, but its
+  coroutine was left open, so Python still warned that it was never awaited. It is now closed unrun.
+- A codec whose `decoder()` returns a model class in place of a function, the type it was asked for
+  (`decoder(Order)` returning `Order`), was taken, and every body was handed to its constructor, which takes fields,
+  not bytes: a call failed as the server's unreadable body, or read the bytes into a field. It now raises `TypeError`
+  where the reader is built, naming the member and what to write: `Codec.decoder(Order) returns a function of the
+  body's bytes (got the class Order, a model class, which takes its fields): return the function the library builds
+  for the type, not the type itself`, and so does a parametrized one, `Page[Item]`. An `encoder()` that does the same
+  is refused where the writer is built, where it failed at the first write. A class that takes the bytes, such as
+  `bytes`, `int` or `float` (`int(b"42")` is `42`), is a function of them, and is taken as before.
+- `check_codec` given a codec whose `media_type` is not a `str` failed with `re`'s own `TypeError: expected string or
+  bytes-like object`. It now raises the `TypeError` a writer raises, naming `Codec.media_type`.
+- `writer_for` took a codec's `media_type` that is not `type/subtype`, such as `"json"`, though `check_codec` fails
+  it, and every call sent it as its `Content-Type`. It now raises `ValueError` where the writer is built, naming
+  `Codec.media_type`; parameters may follow, as in `"application/json; charset=utf-8"`.
+- `copy.deepcopy`, `pickle` and `dataclasses.asdict` of `HttpOptions()`, and of any settings holding one, raised
+  `cannot pickle 'mappingproxy' object`, and so did `copy.deepcopy` and `pickle` of an `Expect`. Each now copies,
+  deep-copies and pickles to an equal value, as the other option objects do. `HttpOptions.headers` is a read-only
+  mapping of headgate's own where it was a `mappingproxy`, so an edit to it still raises `TypeError`, and it merges with
+  `|` on either side and copies with `copy()` into a new `dict`, as the `mappingproxy` did, so
+  `HttpOptions(headers=base.headers | {...})` builds options from options; an `Expect` holds its headers and answers as
+  tuples, and reads each as a new read-only mapping, as before.
+- `copy.deepcopy` and `pickle` of `Timing()` raised `NotImplementedError: System entropy source does not have state`,
+  from its default random draw. The draw is now a function `pickle` names, so a timing copies, deep-copies and pickles.
+  A `TestClock` is shared as a budget is: `copy.copy` and `copy.deepcopy` of it, and of its `timing`, give the clock
+  itself, where a copy was another clock over the same sleepers, and pickling it raises `TypeError` saying so.
+- `copy.copy(reader) != reader` held of every reader, so a deep copy of an `Expect` or a pager was not equal to it, and
+  `as_json`, a local function's reader, could not be pickled. A copy or a deep copy of a reader is now the reader
+  itself; two readers of one function under one name are equal; and every reader headgate ships pickles, as does a
+  `body_reader` or a `Reader` of a function `pickle` names.
+- `copy.replace(Route("/x"), fragment="/y")` raised `TypeError`, since a route is no dataclass. A `Route` now takes
+  `copy.replace(route, fragment=..., deadline=...)`, building a route of the changes that is checked as a new one is.
+- A `CachedTokenAuth` mint's GET hop was looked up in the client's cache, so an entry a call had stored for its URL
+  answered the mint in the token endpoint's place. It, and every request a flow sends of its own, is now sent past
+  the cache: never looked up nor stored.
 
 ## [0.16.0] - 2026-11-29
 
@@ -1028,14 +1277,15 @@ origin the client does not trust, or a guarded client reach a host its SSRF guar
   `Client(rate=)` is removed, so write `Client(base_url=..., policy=CallPolicy(rate=Rate.per_second(10)))` for
   `Client(base_url=..., rate=Rate.per_second(10))`. A rate of the wrong kind raises `TypeError` from `CallPolicy`, and
   `policy_disabled()` still builds a client's budget unpaced.
-- `Expect` declares its answers one way, with `.on()`, which widens the result type with each: `answers` is no longer
-  a constructor argument, and stays readable. Write `Expect(reader(Order)).on(404, nothing)` for
-  `Expect(reader(Order), {404: nothing})`. `Expect` is no longer a dataclass, so no copy drops the answers `.on()` declared:
-  `copy.replace(expect, accept=...)` and `copy.copy(expect)` keep them, and `dataclasses.replace(expect, ...)`, which
-  built one without them, raises `TypeError`; write `copy.replace` for `dataclasses.replace`. Its `ok`, `answers`,
-  `headers` and `accept` are read-only properties, and two equal `Expect` objects hash alike. Its `repr` reads as it
-  is built, `Expect(Reader(as_json), headers={}, accept=None).on(404, Reader(nothing))`, with the answers by status,
-  rather than spelling an `answers=` the constructor refuses.
+- `Expect` declares its answers one way, with `.on()`, which widens the result type with each: `answers` is no longer a
+  constructor argument, and stays readable. Write `Expect(reader(Order)).on(404, nothing)` for
+  `Expect(reader(Order), {404: nothing})`. `Expect` is no longer a dataclass, so no copy drops the answers `.on()`
+  declared: `copy.replace(expect, accept=...)` and `copy.copy(expect)` keep them, and
+  `dataclasses.replace(expect, ...)`, which built one without them, raises `TypeError`; write `copy.replace` for
+  `dataclasses.replace`. Its `ok`, `answers`, `headers` and `accept` are read-only properties, and two equal `Expect`
+  objects hash alike. Its `repr` reads as it is built,
+  `Expect(Reader(as_json), headers={}, accept=None).on(404, Reader(nothing))`, with the answers by status, rather than
+  spelling an `answers=` the constructor refuses.
 - `head()` requires `expect=`, as every verb does: write `head(url, expect=nothing)` for `head(url)`.
 - A middleware reads its call with `headgate.call_view(request)`, which returns a `CallView`: write `call_view` for
   `call_info`. Its `call` is the call's `CallInfo`, as every event's `call` is. `CallInfo.route`, the t-string
@@ -1142,15 +1392,15 @@ origin the client does not trust, or a guarded client reach a host its SSRF guar
   the shared object inside the same block as its clients: `with clock.install(): shared = RateBudget(rate);
   client = Client(..., policy=CallPolicy(rate=shared))`. Under `policy_disabled()` a client ignores a shared budget,
   and is not refused.
-- A call's options are checked for their kind before anything is sent, each a `TypeError` naming the option:
-  `params=` must be a mapping with `str` keys (a list of pairs, httpx's habit, raised an `AttributeError`);
-  `headers=`, on a call, a view (`with_options`, which now raises where the view is made), `HttpOptions` and an
-  `Expect`, must map names to `str` values (pairs raised an `AttributeError`, `{"X-N": 1}` httpx2's own error at the
-  call, and a `bytes` value, `{"X-N": b"1"}`, was accepted and sent); `idempotency_key=` must be a `str` (an `int` raised an `AttributeError`, and `None` is refused: leave the
-  option out for no key); `events(last_event_id=)` must be a `str` or `None`; and `stream(method=)` must be one of
-  `"GET"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`, `"HEAD"` and `"QUERY"`, where any other value, a lower-case
-  `"get"` included, was sent as given (a `str` that is none of them raises `ValueError`). Write `params={"a": 1}`,
-  `headers={"X-N": "1"}`, `idempotency_key=str(key)` and `method="GET"`.
+- A call's options are checked for their kind before anything is sent, each a `TypeError` naming the option: `params=`
+  must be a mapping with `str` keys (a list of pairs, httpx's habit, raised an `AttributeError`); `headers=`, on a call,
+  a view (`with_options`, which now raises where the view is made), `HttpOptions` and an `Expect`, must map names to
+  `str` values (pairs raised an `AttributeError`, `{"X-N": 1}` httpx2's own error at the call, and a `bytes` value,
+  `{"X-N": b"1"}`, was accepted and sent); `idempotency_key=` must be a `str` (an `int` raised an `AttributeError`, and
+  `None` is refused: leave the option out for no key); `events(last_event_id=)` must be a `str` or `None`; and
+  `stream(method=)` must be one of `"GET"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`, `"HEAD"` and `"QUERY"`, where any
+  other value, a lower-case `"get"` included, was sent as given (a `str` that is none of them raises `ValueError`).
+  Write `params={"a": 1}`, `headers={"X-N": "1"}`, `idempotency_key=str(key)` and `method="GET"`.
 - Every number a client is configured with is an `int` or a `float`, checked where it is given, a `TypeError` naming
   the field: a `bool`, which a type checker takes for an `int`, a `str`, a `Decimal` and a `Fraction` are refused, and
   a `float` where a count goes. This covers `Timeouts`' four phases, `Rate`, `RateBudget(max_in_flight=)`,
@@ -2848,8 +3098,8 @@ layer. Code written against the 0.1.0 source needs the migrations below; there a
   only when nothing of it was written, the server proved it unprocessed, or it carries an idempotency key.
 - **Retried statuses** are 408, 425, 429, 500, 502, 503 and 504; 501 and other 5xx are no longer retried, and local
   errors (an unencodable header, an unsupported scheme, an invalid URL) are never retried.
-- **`Retry-After`** is waited exactly up to `RetryPolicy.max_retry_after` (30 s) instead of being clamped to 5 s; a longer
-  one raises at once with `retry_after` set.
+- **`Retry-After`** is waited exactly up to `RetryPolicy.max_retry_after` (30 s) instead of being clamped to 5 s; a
+  longer one raises at once with `retry_after` set.
 - **Retry budget.** Retries are capped per client at 20% of first attempts plus 10 a second.
 - **A 60-second deadline** now bounds every call by default, retries and waits included; pass `deadline=None` (per call,
   per route or in the policy) for none.

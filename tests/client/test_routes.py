@@ -10,6 +10,8 @@ redirect's later hops keep the call's route.
 
 from __future__ import annotations
 
+import copy
+import re
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx2
@@ -198,6 +200,93 @@ def test_a_route_reads_as_it_was_written() -> None:
     """Show the fragment and only the options the route set."""
     assert repr(Route("/exports", deadline=300.0)) == "Route('/exports', deadline=300.0)"
     assert repr(Route("/a")) == "Route('/a')"
+
+
+def test_a_route_copies_with_changes_checked_as_a_new_routes() -> None:
+    """Build a changed copy with ``copy.replace``, its fragment or an option, checked as a route built anew is.
+
+    ``copy.replace(route, fragment=...)`` raised ``TypeError``: a route is no dataclass.
+    """
+    route = Route("/exports", deadline=300.0)
+
+    assert copy.replace(route, fragment="/reports") == Route("/reports", deadline=300.0)
+    assert copy.replace(route, deadline=60.0, rate=None) == Route("/exports", deadline=60.0, rate=None)
+    assert route == Route("/exports", deadline=300.0)
+    with pytest.raises(ValueError, match=r"^deadline must be > 0 and finite, or None \(got 0\.0\)$"):
+        copy.replace(route, deadline=0.0)
+    with pytest.raises(ValueError, match=r"^fragment must name at least one path segment \(got '/'\)$"):
+        copy.replace(route, fragment="/")
+    with pytest.raises(TypeError, match=r"^Route\(\) got an unexpected keyword argument 'rates'$"):
+        copy.replace(route, rates=1)
+
+
+@pytest.mark.parametrize(
+    ("fragment", "message"),
+    [
+        ("search?kind=full", "never its query or fragment, so write 'search'"),
+        ("/exports#csv", "never its query or fragment, so write '/exports'"),
+        ("/a/b?", "never its query or fragment, so write '/a/b'"),
+        ("?kind=full", "never its query or fragment"),
+    ],
+    ids=["query", "fragment", "empty-query", "query-alone"],
+)
+def test_a_route_refuses_a_query_or_a_fragment(fragment: str, message: str) -> None:
+    """Refuse a ``?`` or a ``#`` in a fragment, as ``FakeTransport.reply`` does: a call's path holds neither.
+
+    ``Route("search?kind=full")`` was taken, and matched no call.
+    """
+    refusal = (
+        f"Route(fragment) takes path segments, such as '/exports' (got {fragment!r}): a route matches a call's "
+        f"path, {message}"
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(refusal)}$"):
+        Route(fragment)
+
+
+def test_a_route_takes_a_question_mark_escaped_in_a_segment() -> None:
+    """Take ``%3F``, a ``?`` a t-string escaped inside a segment, which a call's path does hold."""
+    assert Route("search%3Fall").fragment == "search%3Fall"
+
+
+@pytest.mark.parametrize(
+    ("routes", "message"),
+    [
+        (
+            (Route("x"), Route("x")),
+            (
+                "routes[1], Route('x'), never applies: routes[0], Route('x'), matches the same paths, and a call takes "
+                "the first route that matches its path; give each path one Route, with all its options"
+            ),
+        ),
+        (
+            (Route("/x/", deadline=5.0), Route("/x", retry=None)),
+            "routes[1], Route('/x'), never applies: routes[0], Route('/x/'), matches the same paths",
+        ),
+        (
+            (Route("/a"), Route("/b"), Route("/a/b", rate=Rate.per_minute(1))),
+            (
+                "routes[2], Route('/a/b'), never applies: routes[0], Route('/a'), matches every path it does, and a "
+                "call takes the first route that matches its path; put Route('/a/b') first"
+            ),
+        ),
+        (
+            (Route("exports"), Route("v2/exports/big")),
+            "routes[1], Route('v2/exports/big'), never applies: routes[0], Route('exports'), matches every path",
+        ),
+    ],
+    ids=["twice", "same-segments", "longer-after", "inside-after"],
+)
+def test_a_route_an_earlier_one_shadows_is_refused(routes: tuple[Route, ...], message: str) -> None:
+    """Refuse a route no call can take, since one before it matches every path it does: it was kept, never applied."""
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}"):
+        CallPolicy(routes=routes)
+
+
+def test_routes_that_each_apply_somewhere_are_taken() -> None:
+    """Take a longer fragment before a shorter one, and fragments none of which holds another's segments."""
+    routes = (Route("/a/b"), Route("/a"), Route("/b/c"), Route("/c/d"))
+
+    assert CallPolicy(routes=routes).routes == routes
 
 
 @pytest.mark.parametrize(

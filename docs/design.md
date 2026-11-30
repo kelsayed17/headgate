@@ -31,7 +31,7 @@ src/headgate/
   _stack.py          the transport stack, assembled in one place
   _options.py        CallPolicy, HttpOptions, Timeouts, IdempotencyKeys, Route
   _responses.py      Reader, Expect and the built-in readers
-  _failures.py       the ClientError a failed exchange becomes
+  _failures.py       the ClientError a failed call becomes
   _auth.py           Auth, StaticHeaderAuth, BearerAuth, QueryParamAuth, SigningAuth, CachedTokenAuth, Minted
   _codec.py          the Codec protocol, and the readers and writers built on one
   _body.py, _request_body.py, _redirects.py, _middleware.py, _attempts.py, _deprecation.py, _view.py, _url.py,
@@ -69,7 +69,7 @@ Client.get(url, expect=..., **options)
   _deadline          asyncio.timeout(time left) around everything below
   _exchange          the origin's breaker: admission, then track() around the send and the body read
     httpx2.AsyncClient.send
-      auth flow                  once per call (a SigningAuth only marks the request); a mint's hops use this stack
+      auth flow                  once per call (a SigningAuth only marks the request); its own requests use this stack
       request hooks              every hop: the credential guard; the SSRF check over a custom transport
       RetryTransport             attempts, classification, backoff, Retry-After, budget, hedging
         AttemptTransport         AttemptFinished per send (only with observers)
@@ -84,7 +84,7 @@ Client.get(url, expect=..., **options)
                                           HttpOptions.transport
       response hooks             every hop: refuse an https downgrade; refuse to re-send a one-shot body; drop a
                                  followed redirect's body
-  _sent              a surviving 429/5xx raised; the breaker charged with what the exchange showed
+  _sent              a surviving 429/5xx raised; the breaker charged with what the call showed
   read_capped        the body, up to max_response_bytes, decompressed bytes counted
   _dispatch          response_check, then the declared answers, then the status ladder
 ```

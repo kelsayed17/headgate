@@ -37,7 +37,7 @@
   '''
   module headgate.curl
   __all__ = ['AsyncCurlTransport']
-  class AsyncCurlTransport(AsyncBaseTransport)(*, impersonate: 'BrowserTypeLiteral', default_headers: 'bool' = False, curl_options: 'Mapping[CurlOpt, Any] | None' = None, max_connections: 'int' = 10) -> 'None'
+  class AsyncCurlTransport(AsyncBaseTransport)(*, impersonate: 'BrowserTypeLiteral', default_headers: 'bool' = False, curl_options: 'Mapping[CurlOpt, object]' = mappingproxy({}), max_connections: 'int' = 10) -> 'None'
       def aclose(self) -> 'None'
       def handle_async_request(self, request: 'httpx2.Request') -> 'httpx2.Response'
   '''
@@ -316,7 +316,7 @@
   '''
   module headgate.retry
   __all__ = ['IDEMPOTENT_METHODS', 'RETRY_STATUSES', 'Backoff', 'Hedge', 'RetryBudget', 'RetryShare']
-  IDEMPOTENT_METHODS = frozenset({'DELETE', 'GET', 'HEAD', 'OPTIONS', 'PUT', 'QUERY'})
+  IDEMPOTENT_METHODS = frozenset({'DELETE', 'GET', 'HEAD', 'PUT', 'QUERY'})
   RETRY_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
   class Backoff(object)(*, factor: 'float' = 0.5, max_wait: 'float' = 5.0) -> 'None'
       field factor: float = 0.5
@@ -396,8 +396,9 @@
       field timeout: bool = False
   class DropMidBody(object)(after_bytes: 'int') -> 'None'
       field after_bytes: int
-  class DropMidResponse(object)(respond: 'Respond' = <factory>) -> 'None'
+  class DropMidResponse(object)(respond: 'Respond' = <factory>, *, timeout: 'bool' = False) -> 'None'
       field respond: Respond = <factory>
+      field timeout: bool = False
   class FakeNetwork(Generic)()
       property clients
       def resolve(self, host: 'str', *addresses: 'str') -> 'Self'
@@ -437,7 +438,7 @@
       field seconds: float
       field then: Respond = <factory>
   type Step = ConnectFail | PoolFull | Respond | DropMidBody | DropMidResponse | Slow | RefusedStream
-  class TestClock(object)(start: 'float' = 0.0, *, epoch: 'float' = 1800000000.0, random: 'RandomSource' = <bound method SystemRandom.random of <random.SystemRandom object at 0x…>>) -> 'None'
+  class TestClock(object)(start: 'float' = 0.0, *, epoch: 'float' = 1800000000.0, random: 'RandomSource' = <random.SystemRandom().random>) -> 'None'
       def __call__(self) -> 'float'
       def advance(self, seconds: 'float') -> 'None'
       property epoch
@@ -467,11 +468,11 @@
       def __call__(self) -> 'float'
   class Sleep(Protocol)(*args, **kwargs)
       def __call__(self, seconds: 'float', /) -> 'Awaitable[None]'
-  class Timing(object)(*, clock: 'Clock' = <built-in function monotonic>, sleep: 'Sleep' = <function asyncio_sleep at 0x…>, wall_clock: 'Clock' = <built-in function time>, random: 'RandomSource' = <bound method SystemRandom.random of <random.SystemRandom object at 0x…>>) -> 'None'
+  class Timing(object)(*, clock: 'Clock' = <built-in function monotonic>, sleep: 'Sleep' = <asyncio.sleep>, wall_clock: 'Clock' = <built-in function time>, random: 'RandomSource' = <random.SystemRandom().random>) -> 'None'
       field clock: Clock = <built-in function monotonic>
-      field sleep: Sleep = <function asyncio_sleep at 0x…>
+      field sleep: Sleep = <asyncio.sleep>
       field wall_clock: Clock = <built-in function time>
-      field random: RandomSource = <bound method SystemRandom.random of <random.SystemRandom object at 0x…>>
+      field random: RandomSource = <random.SystemRandom().random>
   def current_timing() -> 'Timing'
   def timing_override(timing: 'Timing') -> 'Generator[None]'
   '''
@@ -484,6 +485,8 @@
       property credential_headers
       def credential_identity(self) -> 'bytes'
       property credential_params
+      def own_request(self, request: 'httpx2.Request', /) -> 'httpx2.Request'
+      property own_request_origins
   class AuthError(UpstreamStatusError)(message: 'str', *, status_code: 'int | None', code: 'str | None' = None, body: 'str | None' = None, problem: 'Problem | None' = None, **details: 'Unpack[ErrorDetails]') -> 'None'
   class BearerAuth(StaticHeaderAuth)(token: 'str') -> 'None'
   type Body = EncodedBody | Json | Form | Multipart | Raw
@@ -522,7 +525,7 @@
       field idempotency: IdempotencyKeys | None = None
       field routes: Sequence[Route] = ()
   CallUrl = typing.LiteralString | string.templatelib.Template | httpx2.URL
-  class Client(object)(*, base_url: 'str', auth: 'Auth | None' = None, policy: 'CallPolicy' = CallPolicy(rate=None, retry=RetryPolicy(attempts=3, methods=frozenset({'DELETE', 'GET', 'HEAD', 'OPTIONS', 'PUT', 'QUERY'}), statuses=frozenset({408, 425, 429, 500, 502, 503, 504}), backoff=Backoff(factor=0.5, max_wait=5.0), max_retry_after=30.0, budget=RetryShare(ratio=0.2, min_per_second=10.0, window=10.0), respect_should_retry=True, hedge=None, min_attempt_time=0.05), timeout=Timeouts(connect=None, read=None, write=None, pool=None), deadline=60.0, breaker=BreakerPolicy(failure_threshold=5, recovery_timeout=60.0), cache=None, idempotency=None, routes=()), http: 'HttpOptions' = HttpOptions(transport=None, headers={}, follow_redirects=True, max_redirects=5, max_response_bytes=33554432, response_check=None, security=SecurityOptions(trusted_origins=frozenset(), block_private_hosts=False, resolver=None, check=<function forbidden_reason at 0x…>), ssl_context=None, limits=Limits(max_connections=10, max_keepalive_connections=5, keepalive_expiry=5.0), proxy=None, user_agent=None, cookies=False, request_id_headers=('x-request-id', 'request-id', 'x-amzn-requestid', 'x-ms-request-id', 'cf-ray')), observers: 'Sequence[Observer]' = (), middleware: 'Sequence[Middleware]' = ()) -> 'None'
+  class Client(object)(*, base_url: 'str', auth: 'Auth | None' = None, policy: 'CallPolicy' = CallPolicy(rate=None, retry=RetryPolicy(attempts=3, methods=frozenset({'DELETE', 'GET', 'HEAD', 'PUT', 'QUERY'}), statuses=frozenset({408, 425, 429, 500, 502, 503, 504}), backoff=Backoff(factor=0.5, max_wait=5.0), max_retry_after=30.0, budget=RetryShare(ratio=0.2, min_per_second=10.0, window=10.0), respect_should_retry=True, hedge=None, min_attempt_time=0.05), timeout=Timeouts(connect=None, read=None, write=None, pool=None), deadline=60.0, breaker=BreakerPolicy(failure_threshold=5, recovery_timeout=60.0), cache=None, idempotency=None, routes=()), http: 'HttpOptions' = HttpOptions(transport=None, headers={}, follow_redirects=True, max_redirects=5, max_response_bytes=33554432, response_check=None, security=SecurityOptions(trusted_origins=frozenset(), block_private_hosts=False, resolver=None, check=<function forbidden_reason at 0x…>), ssl_context=None, limits=Limits(max_connections=10, max_keepalive_connections=5, keepalive_expiry=5.0), proxy=None, user_agent=None, cookies=False, request_id_headers=('x-request-id', 'request-id', 'x-amzn-requestid', 'x-ms-request-id', 'cf-ray')), observers: 'Sequence[Observer]' = (), middleware: 'Sequence[Middleware]' = ()) -> 'None'
       def aclose(self) -> 'None'
       def delete(self, url: 'CallUrl', *, expect: 'Reader[T] | Expect[T]', **options: 'Unpack[RequestOptions]') -> 'T'
       def events(self, url: 'CallUrl', *, last_event_id: 'str | None' = None, **options: 'Unpack[EventOptions]') -> 'contextlib.AbstractAsyncContextManager[Stream]'
@@ -584,9 +587,9 @@
       field user_agent: str | None = None
       field cookies: bool = False
       field request_id_headers: Sequence[str] = ('x-request-id', 'request-id', 'x-amzn-requestid', 'x-ms-request-id', 'cf-ray')
-  class IdempotencyKeys(object)(*, header: 'str' = 'Idempotency-Key', factory: 'Callable[[], str]' = <function _uuid4_text at 0x…>) -> 'None'
+  class IdempotencyKeys(object)(*, header: 'str' = 'Idempotency-Key', factory: 'Callable[[], str]' = <str(uuid.uuid4())>) -> 'None'
       field header: str = 'Idempotency-Key'
-      field factory: Callable[[], str] = <function _uuid4_text at 0x…>
+      field factory: Callable[[], str] = <str(uuid.uuid4())>
   class Json(object)(value: 'object') -> 'None'
       property value
   type Method = Literal['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'QUERY']
@@ -642,9 +645,9 @@
       key max_response_bytes: int (optional)
       key body: Body | None (optional)
   type ResponseCheck = Callable[[httpx2.Response], RefusedError | None]
-  class RetryPolicy(object)(*, attempts: 'int' = 3, methods: 'Collection[str]' = frozenset({'DELETE', 'GET', 'HEAD', 'OPTIONS', 'PUT', 'QUERY'}), statuses: 'Collection[int]' = frozenset({408, 425, 429, 500, 502, 503, 504}), backoff: 'Backoff' = <factory>, max_retry_after: 'float' = 30.0, budget: 'RetryShare | RetryBudget | None' = <factory>, respect_should_retry: 'bool' = True, hedge: 'Hedge | None' = None, min_attempt_time: 'float' = 0.05) -> 'None'
+  class RetryPolicy(object)(*, attempts: 'int' = 3, methods: 'Collection[str]' = frozenset({'DELETE', 'GET', 'HEAD', 'PUT', 'QUERY'}), statuses: 'Collection[int]' = frozenset({408, 425, 429, 500, 502, 503, 504}), backoff: 'Backoff' = <factory>, max_retry_after: 'float' = 30.0, budget: 'RetryShare | RetryBudget | None' = <factory>, respect_should_retry: 'bool' = True, hedge: 'Hedge | None' = None, min_attempt_time: 'float' = 0.05) -> 'None'
       field attempts: int = 3
-      field methods: Collection[str] = frozenset({'DELETE', 'GET', 'HEAD', 'OPTIONS', 'PUT', 'QUERY'})
+      field methods: Collection[str] = frozenset({'DELETE', 'GET', 'HEAD', 'PUT', 'QUERY'})
       field statuses: Collection[int] = frozenset({408, 425, 429, 500, 502, 503, 504})
       field backoff: Backoff = <factory>
       field max_retry_after: float = 30.0
@@ -684,7 +687,7 @@
       field read: float | None = None
       field write: float | None = None
       field pool: float | None = None
-      attribute DEFAULT: ClassVar[Timeouts] = Timeouts(connect=10.0, read=30.0, write=10.0, pool=15.0)
+      attribute DEFAULT: ClassVar[Final[Timeouts]] = Timeouts(connect=10.0, read=30.0, write=10.0, pool=15.0)
       def over(self, base: 'Timeouts') -> 'Timeouts'
   class TransportError(ClientError)(message: 'str', **details: 'Unpack[ErrorDetails]') -> 'None'
   type UploadContent = IO[bytes] | bytes | str

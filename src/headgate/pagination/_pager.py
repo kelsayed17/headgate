@@ -405,9 +405,20 @@ def _put[B, V](put: Callable[[B, V], B], body: B, value: V) -> B:
     Each iteration of the walk starts from the caller's ``payload=``, so *put* may change the copy it is handed, at its
     top or in what it nests, and return it: neither the caller's body nor an earlier page's is changed under it.
 
-    :raises TypeError: for an ``async def`` *put*, as :func:`_synchronous` does.
+    :raises TypeError: for an ``async def`` *put*, as :func:`_synchronous` does; and for a *body* ``copy.deepcopy``
+        cannot copy (one holding a lock, or a ``mappingproxy``), naming ``put=``, ``payload=`` and the body's type,
+        with deepcopy's own error chained, which names neither.
     """
-    return _synchronous("put=", put(copy.deepcopy(body), value))
+    try:
+        copied = copy.deepcopy(body)
+    except TypeError as exc:
+        msg = (
+            "put= is handed a deep copy of the body it builds on, so it can change it without changing payload= or an "
+            f"earlier page's body, and copy.deepcopy cannot copy this one, a {named(body)}: pass a payload=, and "
+            "return from put=, a body it can copy"
+        )
+        raise TypeError(msg) from exc
+    return _synchronous("put=", put(copied, value))
 
 
 @dataclass(frozen=True, slots=True)

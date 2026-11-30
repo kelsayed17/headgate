@@ -31,7 +31,8 @@ itself, for the functions below.
 Each also refuses, with `TypeError` where the reader or writer is built, a type it cannot decode or encode:
 `headgate.msgspec.reader` of a pydantic model points to `headgate.pydantic.reader` (and a writer to its `writer`),
 either flavor names a plain class it has no way to build, and both refuse a type's name, a string such as
-`reader("Order")`, wherever the type expression holds one (`reader(list["Order"])`), saying to write the type itself;
+`reader("Order")`, wherever the type expression holds one (`reader(list["Order"])`), saying to write the type itself,
+in the call that was made: `reader(Order)`, or `reader_for(..., Order)` for a reader built on their `CODEC`;
 a `Literal`'s strings and an `Annotated`'s string metadata are values, and are taken. A writer given a value of a
 class its library cannot encode raises
 `TypeError` naming the writer and the class, in either flavor, with the library's error chained, as `to_builtins` names
@@ -73,10 +74,13 @@ Every member, and every function `decoder` and `encoder` build, is synchronous: 
 await. A member that breaks the protocol raises `TypeError` naming it as it was called, such as
 `MyCodec.decoder(list[Order])`, never `ResponseParseError` or an option you did not write:
 
-- a `decoder` or an `encoder` that is async, returns no function (a forgotten `return`) or returns an async one, where
-  the reader or the writer is built;
-- a `media_type` that is not a `str`, where the writer is built, or `ValueError` for one that is empty or holds a line
-  break, a NUL or a character outside ASCII;
+- a `decoder` or an `encoder` that is async, returns no function (a forgotten `return`, or a model class in its place,
+  such as the one it was asked for, which takes its fields, not bytes: return the function the library builds for the
+  type) or returns an async one, where the reader or the writer is built. A class that takes the bytes, such as
+  `bytes` or `int`, is a function of them, and is taken;
+- a `media_type` that is not a `str`, where the writer is built and in `check_codec`, or `ValueError` where the writer
+  is built for one that is empty, is not `type/subtype` (parameters may follow), or holds a line break, a NUL or a
+  character outside ASCII;
 - an encoder's function that writes anything but `bytes`, text included, when the writer is called;
 - a `describe` that raises, or returns anything but a `str`, at the first error it describes, which a call raises as it
   is. What it raised is chained, so the traceback shows where it failed, but not the codec's error it was describing,

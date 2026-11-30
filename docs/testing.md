@@ -137,7 +137,9 @@ the clock instead of waiting. `now` and `epoch` are read-only, so the clock move
 which refuse a step back, and `sleeps` is a new list each time it is read: clearing one leaves the record as it was, so
 note `len(clock.sleeps)` before the waits a test is about and read from there. Its wall clock reads `epoch`, in Unix
 seconds (by default 2027-01-15 08:00:00 UTC), plus the reading, so a `Retry-After` date agrees with it, and `random`
-is the backoff's jitter draw: pass `random=lambda: 1.0` for a full backoff a test can predict.
+is the backoff's jitter draw: pass `random=lambda: 1.0` for a full backoff a test can predict. A clock is the test's
+one time, shared as a budget is: `copy.copy` and `copy.deepcopy` of it, or of its `timing`, give the clock itself, and
+pickling it raises `TypeError`.
 
 Everything built inside `clock.install()` runs on it: a client's deadlines, events, retry
 backoff and retry budget, the token lifetimes of the `CachedTokenAuth` it is given, a `RateBudget` the block builds
@@ -154,7 +156,11 @@ the `Clock`, `Sleep` and `RandomSource` protocols, set for a block with `timing_
 `TypeError` where the `Timing` is built: `time.sleep`, which would block the event loop at the first backoff, and a
 plain `def` that returns `asyncio.sleep(seconds)`, though the `Sleep` protocol types it as one, since it takes any
 function that returns an awaitable. So does an async one behind `functools.cache`, which hands a second wait of the
-same seconds the coroutine the first one awaited.
+same seconds the coroutine the first one awaited. Its `clock`, `wall_clock` and `random` are read without awaiting,
+so an `async def` one, or an object whose `__call__` is one, raises `TypeError` there too, rather than failing the
+first call with `'coroutine' and 'float'`. `Timing()` shows its defaults by what they do, `sleep=<asyncio.sleep>`
+(looked up at each wait, so a patch of `asyncio.sleep` applies) and `random=<random.SystemRandom().random>`, and it
+copies, deep-copies and pickles.
 It is the one way in: no budget, registry, breaker or fake network takes a timing of its own, so
 build a shared one inside the block whose clock it should run on. A client given a shared `RateBudget`,
 `BreakerRegistry` or `RetryBudget` built on another timing raises `TypeError`, as it does for a `CachedTokenAuth` on
@@ -290,9 +296,9 @@ headers, whether it connected, `bytes_sent`, the response, whether that response
 | --- | --- |
 | `ConnectFail(timeout=False)` | raises `ConnectError` (`ConnectTimeout` with `timeout=True`); nothing sent |
 | `PoolFull()` | raises `PoolTimeout`; nothing sent |
-| `Respond(status_code=200, *, headers=..., json=..., content=..., retry_after=None)` | answers with `json`, encoded at each send and sent as `application/json` unless `headers` sets a `Content-Type` (`json=None` is JSON's `null`), or with `content` as given (both raises `ValueError`); `retry_after` adds `Retry-After` in plain digits (whole seconds as delta-seconds, a fraction as a decimal headgate also reads), and a negative or non-finite one, or one beside a `Retry-After` in `headers`, raises `ValueError`. Every field but `status_code` is given by keyword, and `headers` is held as the lines it was given, each repeated line kept, and read as a new `httpx2.Headers` of them each time, so an edit to it, or to what was given, changes nothing the step answers |
+| `Respond(status_code=200, *, headers=..., json=..., content=..., retry_after=None)` | answers with `json`, encoded at each send and sent as `application/json` unless `headers` sets a `Content-Type` (`json=None` is JSON's `null`), or with `content` as given (both raises `ValueError`); `retry_after` adds `Retry-After` in plain digits (whole seconds as delta-seconds, a fraction as a decimal headgate also reads), and a negative or non-finite one, or one beside a `Retry-After` in `headers`, raises `ValueError`. Every field but `status_code` is given by keyword, and `headers` is held as the lines it was given, each repeated line kept, and read as a new `httpx2.Headers` of them each time, so an edit to it, or to what was given, changes nothing the step answers; each line is sent as the bytes it was given, as a server sends them, a value outside ASCII given as bytes in an `httpx2.Headers` included |
 | `DropMidBody(after_bytes)` | writes that many request bytes, then loses the connection; `0` writes nothing, and any more counts the whole head as written, as httpx2's trace does |
-| `DropMidResponse(respond=Respond())` | writes the request, answers with `respond`'s status, headers and body, then loses the connection: a read past that body raises `ReadError`, which the call's `FaultCall` records as its error |
+| `DropMidResponse(respond=Respond(), *, timeout=False)` | writes the request, answers with `respond`'s status, headers and body, then loses the connection: a read past that body raises `ReadError`, which the call's `FaultCall` records as its error. With `timeout=True` the server stops sending instead: the read waits out the read timeout, then raises `ReadTimeout` (`ClientTimeoutError` from a call), and without one waits until cancelled, as `Slow(math.inf)` does. A response its framing says is complete before the drop is answered whole, as on the network, so the drop after it fails nothing: one with no body (to a HEAD, a 204 or a 304), and one whose body reaches the `Content-Length` its head declares, `Content-Length: 0` included |
 | `Slow(seconds, then=Respond())` | waits (honoring the read timeout), then takes `then`; `math.inf` never answers: past a read timeout it times out, and without one it waits until the call is cancelled, on a test clock and under `instant_waits()` too |
 | `RefusedStream()` | resets the HTTP/2 stream with `REFUSED_STREAM`, exactly as httpx2 raises it |
 
@@ -347,17 +353,33 @@ per attempt, below the whole stack. `CassetteFilter` keeps credentials out of th
 
 <!-- docs-test: run -->
 ```python
+from pathlib import Path
+
 import pytest
 
 from headgate.testing import CassetteFilter
 
-CASSETTES = CassetteFilter(auths=(partner_auth,), headers=("x-partner-signature",), params=("partner_sig",))
 
-
-@pytest.fixture(scope="module")
-def vcr_config() -> dict[str, object]:
-    return CASSETTES.vcr_config()
+@pytest.fixture
+def vcr_config(record_mode: str, vcr_cassette_dir: str, default_cassette_name: str) -> dict[str, object]:
+    # vcrpy replays the test's cassette under --record-mode=none, the default, and under once when it exists.
+    recorded = Path(vcr_cassette_dir, f"{default_cassette_name}.yaml").exists()
+    cassettes = CassetteFilter(
+        auths=(partner_auth,),
+        headers=("x-partner-signature",),
+        params=("partner_sig",),
+        replaying=record_mode == "none" or (record_mode == "once" and recorded),
+    )
+    return cassettes.vcr_config()
 ```
+
+`record_mode`, `vcr_cassette_dir` and `default_cassette_name` are pytest-recording's fixtures; the last names the
+test's cassette, which a `@pytest.mark.vcr` naming others, or a serializer other than YAML, changes. vcrpy replays a
+cassette under `--record-mode=none` and under `once` over one that exists, and the filter is then built with
+`replaying=True`, so a mint the auth was not seeded for, and what a vendor library sends from inside your flow, fails
+the test rather than reaching the network with its secret: a filter built without it leaves such a request out as a
+recording does, and vcrpy sends it on. A recording (`once` with no cassette yet, `new_episodes`, `all`, `rewrite`)
+builds it without, so the mint runs and is left out.
 
 It filters `Authorization`, `Proxy-Authorization`, `Cookie`, every header and parameter the `auths=` declare (each an
 auth or a middleware; anything that declares nothing raises `TypeError`), the headers named in `headers=` and the query
@@ -367,13 +389,29 @@ matched, and drops `Set-Cookie` from recorded responses. A `CachedTokenAuth`'s m
 whatever it sends (the hops it yields, and a request a vendor SDK's client sends from inside it), since a token
 response is a credential and the request carries the secret: the auth marks what it sends for as long as it mints. The
 configuration alone does all of it, so a client an SDK builds is tested as it is, with no middleware of the filter's;
-giving the filter to the client as `middleware=(CASSETTES,)` too, as earlier releases needed, still works.
+giving the filter to the client as middleware too, as earlier releases needed, still works.
 
-A request an auth of your own sends, its own token exchange included, is recorded as it is sent: its body and its
-answer, a client secret and a token in them, go into the cassette, and only the names filtered above are taken out. To
-keep a real secret out, record with the auth swapped for one that sends no exchange, such as a `BearerAuth` holding a
-token obtained beforehand, or write the exchange as a `CachedTokenAuth`, whose mint the filter leaves out and a replay
-seeds.
+A [request of its own](auth.md#requests-of-the-flows-own) an auth of yours sends is never recorded: the filter refuses it,
+recording or replaying, with an `AssertionError` before vcrpy sends it on, since its secret and its token may not go
+into a cassette, and no replay could then serve it. What a vendor library sends from inside your flow, through a
+client of its own, is left out as a mint's vendor request is: a replay's filter built with `replaying=True` fails
+it, where without that the replay sends it on to the network. A cassette holds the API's calls, so record and replay
+them under an auth that sends none:
+
+<!-- docs-test: run -->
+```python
+import os
+
+from headgate import BearerAuth
+from headgate.testing import CassetteFilter
+
+# Record with a token obtained beforehand, replay with any: the filter takes Authorization out of the cassette,
+# and vcrpy matches requests without it. A flow's own request, or a mint when replaying, fails the test.
+auth = BearerAuth(os.environ.get("REGISTRY_TOKEN", "test-token"))
+CASSETTES = CassetteFilter(auths=(auth,), replaying=True)
+```
+
+The flow's own request itself is tested against a [`FakeTransport`](#faketransport), which records nothing.
 
 A mint is not recorded, so it cannot be replayed: when replaying, seed the auth with a token
 (`auth.seed(Minted("test-token", 3600))`), and build the replay's filter with `replaying=True`, as

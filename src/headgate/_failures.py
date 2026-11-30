@@ -52,6 +52,7 @@ __all__ = [
     "SHAPE_ERRORS",
     "CallSite",
     "body_snippet",
+    "hop_status_error",
     "is_reader_misuse",
     "is_transient_status",
     "loggable_url",
@@ -236,13 +237,14 @@ def shorten(text: str, limit: int = MESSAGE_TEXT_LIMIT) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def loggable_url(url: str) -> str:
+def loggable_url(url: str, *, every_value: bool = False) -> str:
     """Return *url* as every message names it: credentials redacted (:func:`sanitize_url`), then shortened.
 
-    A control character is percent-encoded, so a URL httpx2 refused (one taken from a response, say) cannot start a
-    forged line in a log that records the message.
+    *every_value* redacts every query value, for a request an auth sends of its own, whose parameters need no
+    declaration. A control character is percent-encoded, so a URL httpx2 refused (one taken from a response, say)
+    cannot start a forged line in a log that records the message.
     """
-    return shorten(_CONTROL.sub(_percent_encoded, sanitize_url(url)), _URL_LIMIT)
+    return shorten(_CONTROL.sub(_percent_encoded, sanitize_url(url, every_value=every_value)), _URL_LIMIT)
 
 
 def _percent_encoded(match: re.Match[str]) -> str:
@@ -481,30 +483,42 @@ def mint_error(exc: Exception, *, source: str, reading: httpx2.Request | None = 
     if isinstance(exc, ClientError):
         return exc
     if isinstance(exc, httpx2.HTTPStatusError):
-        resp = exc.response
-        method, log_url = _request_line(exc)
-        kind = AuthError if resp.status_code in _AUTH_STATUSES else UpstreamStatusError
-        try:
-            body = body_snippet(resp)
-        except httpx2.ResponseNotRead:  # a mint that checked the status of a streamed response before reading it
-            body = None
-        should = _should_retry(resp, _MINT_JUDGE)
-        return kind(
-            f"token mint failed for {method} {log_url}",
-            status_code=resp.status_code,
-            body=body,
-            source=source,
-            method=method,
-            url=log_url,
-            retryable=resp.status_code in _MINT_JUDGE.statuses if should is None else should,
-            retry_after=retry_after_of(resp),
-        )
+        return hop_status_error(exc, source=source)
     if isinstance(exc, httpx2.HTTPError | OSError):
         method, log_url = _request_line(exc)
         return transport_error(exc, CallSite(source, method, f"{log_url} (token mint)"))
     if isinstance(exc, SHAPE_ERRORS + _MISREAD_RESPONSE_ERRORS) and not is_reader_misuse(exc):
         return _unreadable_token_response(exc, source, reading)
     return exc
+
+
+def hop_status_error(exc: httpx2.HTTPStatusError, *, source: str, what: str = "token mint") -> UpstreamStatusError:
+    """Return the status ladder's error for a ``raise_for_status()`` on a token endpoint's answer: a mint's, *what*.
+
+    ``AuthError`` for 401/403, ``UpstreamStatusError`` otherwise, named ``{what} failed for POST <url>`` and for
+    *source*, the auth class. Nothing of the call was sent, or the server refused it with the 401 the flow mints again
+    after, so it is retryable when the default retry policy would re-send the status: as the endpoint's
+    ``x-should-retry`` on it says, read as the policy reads it, else for one of its ``statuses``. Its ``retry_after`` is
+    a 429's or a 503's ``retry-after-ms`` or ``Retry-After``.
+    """
+    resp = exc.response
+    method, log_url = _request_line(exc)
+    kind = AuthError if resp.status_code in _AUTH_STATUSES else UpstreamStatusError
+    try:
+        body = body_snippet(resp)
+    except httpx2.ResponseNotRead:  # a mint that checked the status of a streamed response before reading it
+        body = None
+    should = _should_retry(resp, _MINT_JUDGE)
+    return kind(
+        f"{what} failed for {method} {log_url}",
+        status_code=resp.status_code,
+        body=body,
+        source=source,
+        method=method,
+        url=log_url,
+        retryable=resp.status_code in _MINT_JUDGE.statuses if should is None else should,
+        retry_after=retry_after_of(resp),
+    )
 
 
 def _unreadable_token_response(exc: Exception, source: str, reading: httpx2.Request | None) -> ResponseParseError:
@@ -515,17 +529,20 @@ def _unreadable_token_response(exc: Exception, source: str, reading: httpx2.Requ
         detail = f"missing key {detail}"
     if reading is None:
         return ResponseParseError(f"unreadable token response: {detail}", source=source)
-    method, log_url = reading.method, loggable_url(str(reading.url))
+    method, log_url = reading.method, loggable_url(str(reading.url), every_value=True)
     message = f"unreadable token response for {method} {log_url}: {detail}"
     return ResponseParseError(message, source=source, method=method, url=log_url)
 
 
 def _request_line(exc: httpx2.HTTPError | OSError) -> tuple[str, str]:
-    """Return the method and loggable URL of the request *exc* names, or placeholders when it names none."""
+    """Return the method and URL of the request an auth sent of its own *exc* names, every query value redacted.
+
+    Placeholders stand for a request when it names none.
+    """
     try:
         request = exc.request if isinstance(exc, httpx2.HTTPError) else None
     except RuntimeError:  # httpx2 raises when the error was built without a request
         request = None
     if request is None:
         return "token", "endpoint"
-    return request.method, loggable_url(str(request.url))
+    return request.method, loggable_url(str(request.url), every_value=True)

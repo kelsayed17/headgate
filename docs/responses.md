@@ -183,9 +183,9 @@ Refuse only codes every consumer of the endpoint would read as failure (credenti
 leave a code about the subject (an unknown instrument, a rejected order) in the value for the caller. A refusal raised
 inside a 200 bypasses the retry backoff and the breaker, because a 200 looks healthy to both, so retrying it is the
 caller's decision. A `refuse` that returns anything but a `RefusedError` or `None` raises `TypeError` naming `refuse=`,
-the caller's bug rather than a body of the wrong shape; an `async def` one raises it where the reader is built, since
-nothing awaits it; and `RefusedError(kind=)` raises `TypeError` where it is built for a class that is not an
-`UpstreamStatusError`.
+the caller's bug rather than a body of the wrong shape, and a coroutine it returns is closed unrun; an `async def` one
+raises it where the reader is built, since nothing awaits it; and `RefusedError(kind=)` raises `TypeError` where it is
+built for a class that is not an `UpstreamStatusError`.
 
 ## A check of the response
 

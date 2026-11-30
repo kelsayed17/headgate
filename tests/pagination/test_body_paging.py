@@ -13,7 +13,9 @@ import dataclasses
 import io
 import itertools
 import json
+import threading
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, assert_type, cast, override
 
 import httpx2
@@ -43,7 +45,7 @@ from headgate.retry import IDEMPOTENT_METHODS
 from headgate.testing import FakeTransport
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from hishel import AsyncSqliteStorage
 
@@ -326,6 +328,111 @@ async def test_a_put_that_changes_the_body_it_is_given_leaves_the_payload_as_wri
     assert query == written, "the caller's payload is as it was written"
     bodies = api.bodies(dict[str, object])
     assert bodies[0] == bodies[len(bodies) // 2] == written, "each iteration posts the payload as written first"
+
+
+@dataclass(frozen=True)
+class _Locked:
+    """A body holding a lock, which ``copy.deepcopy`` cannot copy."""
+
+    cursor: str | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock, compare=False)
+
+
+def _write_any(body: _Locked | Mapping[str, object]) -> EncodedBody:
+    """Write *body* as a JSON object, for a body that is not builtins: a ``_Locked``'s cursor, or a mapping's items."""
+    return EncodedBody(json.dumps({"cursor": body.cursor} if isinstance(body, _Locked) else dict(body)).encode())
+
+
+def _locked_at(body: _Locked, cursor: str) -> _Locked:
+    """Return *body* at *cursor*, the same lock in it."""
+    return replace(body, cursor=cursor)
+
+
+def _mapping_at(body: Mapping[str, object], cursor: str) -> dict[str, object]:
+    """Return a dict of *body* at *cursor*."""
+    return {**body, "cursor": cursor}
+
+
+def _proxy_at(body: Mapping[str, object], cursor: str) -> Mapping[str, object]:
+    """Return a read-only view of *body* at *cursor*, which ``copy.deepcopy`` cannot copy."""
+    return MappingProxyType({**body, "cursor": cursor})
+
+
+def _offset_at(body: Mapping[str, object], offset: int) -> dict[str, object]:
+    """Return a dict of *body* at *offset*."""
+    return {**body, "offset": offset}
+
+
+#: What the walk says of a body ``copy.deepcopy`` cannot copy, ``{}`` standing for the body's type.
+_UNCOPIED: Final = (
+    "put= is handed a deep copy of the body it builds on, so it can change it without changing payload= or an earlier "
+    "page's body, and copy.deepcopy cannot copy this one, a {}: pass a payload=, and return from put=, a body it can "
+    "copy"
+)
+
+
+@pytest.mark.parametrize(
+    ("pager", "answer", "payload", "named", "sent"),
+    [
+        pytest.param(
+            BodyCursor[Item, Page, Any](reader(Page), items=items_of, next=cursor_of, put=_locked_at, write=_write_any),
+            _by_body_cursor,
+            _Locked(),
+            "_Locked",
+            1,
+            id="payload-holding-a-lock",
+        ),
+        pytest.param(
+            BodyCursor[Item, Page, Any](
+                reader(Page), items=items_of, next=cursor_of, put=_mapping_at, write=_write_any
+            ),
+            _by_body_cursor,
+            MappingProxyType({"cursor": None}),
+            "mappingproxy",
+            1,
+            id="payload-a-mappingproxy",
+        ),
+        pytest.param(
+            BodyCursor[Item, Page, Any](reader(Page), items=items_of, next=cursor_of, put=_proxy_at, write=_write_any),
+            _by_body_cursor,
+            {"cursor": None},
+            "mappingproxy",
+            2,
+            id="put-returns-a-mappingproxy",
+        ),
+        pytest.param(
+            BodyOffset[Item, Page, Any](
+                reader(Page), items=items_of, page_size=2, offset=_offset_in, put=_offset_at, write=_write_any
+            ),
+            _by_body_offset(total=5),
+            MappingProxyType({"limit": 2, "offset": 0}),
+            "mappingproxy",
+            1,
+            id="offset-payload-a-mappingproxy",
+        ),
+    ],
+)
+async def test_a_body_the_walk_cannot_copy_is_refused_naming_put(
+    pager: Pager[Item, Page, Any],
+    answer: Callable[[httpx2.Request], httpx2.Response],
+    payload: object,
+    named: str,
+    sent: int,
+) -> None:
+    """Name ``put=``, ``payload=``, the body's type and why the walk copies it, chaining ``copy.deepcopy``'s error.
+
+    The walk failed at the page that copied the body with deepcopy's own ``TypeError: cannot pickle '_thread.lock'
+    object``, which named neither ``put=`` nor ``payload=``.
+    """
+    api = _Api(answer)
+
+    with pytest.raises(TypeError) as raised:
+        _ = [item async for item in api.client().paginate("search", payload=payload, pager=pager)]
+
+    assert str(raised.value) == _UNCOPIED.format(named)
+    assert isinstance(raised.value.__cause__, TypeError)
+    assert str(raised.value.__cause__).startswith("cannot pickle")
+    assert len(api.sent) == sent
 
 
 async def test_a_query_cursor_walk_can_post_a_body() -> None:

@@ -24,7 +24,18 @@ from typing import TYPE_CHECKING, ClassVar, override
 import httpx2
 import pytest
 
-from headgate import Auth, AuthError, CachedTokenAuth, Client, HttpOptions, Json, Minted, Raw, SigningAuth
+from headgate import (
+    Auth,
+    AuthError,
+    CachedTokenAuth,
+    Client,
+    HttpOptions,
+    Json,
+    Minted,
+    Raw,
+    SecurityOptions,
+    SigningAuth,
+)
 from headgate._responses import as_bytes, nothing
 from tests.support.tokens import premint
 
@@ -110,10 +121,12 @@ def _nothing_produced() -> None:
 
 
 def _client(auth: Auth, network: httpx2.AsyncBaseTransport) -> Client:
+    # The token host the flows here exchange with is trusted, so their exchanges go to it.
+    security = SecurityOptions(trusted_origins=frozenset({"https://login.example"}))
     return Client(
         base_url=_BASE,
         auth=auth,
-        http=HttpOptions(transport=network, max_response_bytes=_CAP),
+        http=HttpOptions(transport=network, max_response_bytes=_CAP, security=security),
     )
 
 
@@ -359,8 +372,8 @@ class _ExchangeThenTheGet(_OwnFlow):
         self, request: httpx2.Request, response: httpx2.Response
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         refused = response.request
-        token = yield httpx2.Request("POST", "https://login.example/token")
-        refused.headers["Authorization"] = f"Bearer {(await token.aread()).decode()}"
+        token = yield self.own_request(httpx2.Request("POST", "https://login.example/token"))
+        refused.headers["Authorization"] = f"Bearer {token.text}"
         yield refused
 
 
@@ -371,8 +384,8 @@ class _ExchangeThenTheCall(_OwnFlow):
     async def answer(
         self, request: httpx2.Request, response: httpx2.Response
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        token = yield httpx2.Request("POST", "https://login.example/token")
-        request.headers["Authorization"] = f"Bearer {(await token.aread()).decode()}"
+        token = yield self.own_request(httpx2.Request("POST", "https://login.example/token"))
+        request.headers["Authorization"] = f"Bearer {token.text}"
         yield request
 
 
@@ -429,13 +442,13 @@ class _BindsToThePost(_OwnFlow):
 
 
 class _RevokesAfter(_OwnAuth):
-    """Sends the call with a one-time bearer, then a request of its own revoking it, whatever the answer."""
+    """Sends the call with a one-time bearer, then an exchange of its own revoking it, whatever the answer."""
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         request.headers["Authorization"] = "Bearer fresh"
         yield request
-        yield httpx2.Request("POST", "https://login.example/revoke")
+        yield self.own_request(httpx2.Request("POST", "https://login.example/revoke"))
 
 
 def _orders(sent: list[tuple[str, str, str | None]], refusal: int) -> httpx2.MockTransport:
@@ -505,10 +518,14 @@ async def test_a_credential_bound_to_the_post_is_refused_on_the_get_it_goes_on_a
 
 
 async def test_a_flow_still_sends_what_it_yields_after_a_redirected_calls_success() -> None:
-    """Send a request a flow yields after its call succeeded through a 303, as any request it yields."""
+    """Send an exchange a flow yields after its call succeeded through a 303; refuse the flow that ends on it.
+
+    httpx2 takes a flow's last answer for the call's, so the revoke's answer would stand for the order's.
+    """
     sent: list[tuple[str, str, str | None]] = []
     async with _client(_RevokesAfter(), _orders(sent, httpx2.codes.UNAUTHORIZED)) as client:
-        await client.post("orders", body=_ORDER, expect=nothing)
+        with pytest.raises(TypeError, match=r"^_RevokesAfter\.async_auth_flow ended on its own request"):
+            await client.post("orders", body=_ORDER, expect=nothing)
 
     assert [(method, path) for method, path, _ in sent] == [
         ("POST", "/orders"),
