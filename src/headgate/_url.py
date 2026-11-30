@@ -89,15 +89,33 @@ SECRET_QUERY_PARAMS: Final = frozenset(
         "session",
         "sessionid",
         "crumb",
-        # one-time codes: a one-time password (otp, totp) under each name a second factor's check takes it
+        # one-time codes: a one-time password (otp, totp) under each name a second factor's check takes it, the channel
+        # or the factor it came by included, as AWS STS (TokenCode), Firebase (oobCode), Auth0 (oob_code, binding_code,
+        # recovery_code, mfa_token), Steam (twofactorcode), Devise (otp_attempt) and HTML (one-time-code) name it. Each
+        # name is listed, never matched in part: a name holding "otp" would catch footprint and spotprice.
         "otp",
         "otpcode",
         "otptoken",
         "totp",
+        "totpcode",
         "onetimepassword",
+        "onetimecode",
         "passcode",
         "mfacode",
+        "mfatoken",
+        "2facode",
+        "twofactorcode",
         "verificationcode",
+        "emailotp",
+        "emailcode",
+        "smsotp",
+        "smscode",
+        "tokencode",
+        "oobcode",
+        "bindingcode",
+        "recoverycode",
+        "backupcode",
+        "otpattempt",
         # what an OAuth grant sends the token endpoint as its credential: the JWT bearer grant's assertion, token
         # exchange's subject and actor tokens, the device grant's code and PKCE's verifier. Not "code", the
         # authorization code's name: far too common a name (a country, currency or error code) to redact everywhere.
@@ -162,10 +180,13 @@ def is_secret_param(name: str) -> bool:
 def redact_secrets(text: str) -> str:
     """Return *text* with every URL userinfo, and the value of every credential ``name=value`` pair, replaced.
 
-    A userinfo (``//user:pw@`` or ``//token@``) becomes ``//***@``; a pair whose name is a credential keeps its name.
+    A userinfo (``//user:pw@`` or ``//token@``) becomes ``//***@``; a pair whose name is a credential keeps its name. A
+    name is a credential's from its word's first ASCII letter on (``_token``), or as the whole word (``2fa_code``).
     """
     text = _USERINFO.sub(f"//{_REDACTED}@", text)
-    return _PAIR.sub(lambda m: f"{m[1]}{m[2]}={_REDACTED}" if is_secret_param(m[2]) else m[0], text)
+    return _PAIR.sub(
+        lambda m: f"{m[1]}{m[2]}={_REDACTED}" if is_secret_param(m[2]) or is_secret_param(m[1] + m[2]) else m[0], text
+    )
 
 
 #: Everything up to a URL's last ``@``, after its scheme and slashes when it has both (group 1, kept): the userinfo of a

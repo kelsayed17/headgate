@@ -239,7 +239,8 @@ ROW_PAGES = BodyOffset(reader(list[Row]), items=rows_of, page_size=5000, offset=
 that, so it may change that copy in place, at its top or in a dict it nests, and return it
 (`body["cursor"] = cursor; return body`), or return another body. The caller's body is never changed under it, so
 each iteration of the walk starts from it as written. A body `copy.deepcopy` cannot copy, such as one holding a lock,
-fails the walk at its second page with the `TypeError` it raises.
+fails the walk at the page that copies it with a `TypeError` naming `put=`, `payload=` and the body's type, with
+deepcopy's own error chained.
 `Cursor` and `Offset` page a POST as well, by query parameter, sending the same body with each page: give them the
 body's writer, as in `Cursor(reader(Page), ..., write=QUERY)`, and pass `payload=`, or leave the writer out
 for builtins sent as JSON. Without a writer, nothing tells the type checker the body's type, so a walk of POSTs of

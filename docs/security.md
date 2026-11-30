@@ -220,8 +220,11 @@ Nothing headgate raises or reports carries a credential in clear:
 
 - every URL in an error message or event has its userinfo and secret query values replaced with `***`. Secret names
   are the well-known ones (`api_key`, `token`, `access_token`, `otp`, `signature`, `X-Amz-Signature`, `session`, and
-  more, compared ignoring case, `_` and `-`) plus every query parameter a client's auth or middleware declares in
-  `credential_params` (a `QueryParamAuth`'s names among them), registered when the client is built;
+  more, compared ignoring case, `_` and `-`), one-time codes under the channel or the factor they come by among them
+  (`sms_otp`, `email_otp`, `totp_code`, `2fa_code`, `mfa_token`, AWS STS's `TokenCode`, Firebase's `oobCode`), plus
+  every query parameter a client's auth or middleware declares in `credential_params` (a `QueryParamAuth`'s names
+  among them), registered when the client is built. Each name is listed, never matched in part, so `footprint` keeps
+  its value;
 - a header value the HTTP library refuses to encode is reported by the header's name, never its value;
 - events carry no headers and no bodies; error messages carry a bounded snippet of an error response's body, which is
   the upstream's own text.

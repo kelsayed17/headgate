@@ -201,6 +201,7 @@ def reader[T](
     coercion. ``allow_empty_body`` and ``refuse`` are documented on :func:`~headgate.reader_for`.
     """
     check_kind("strict", strict, bool, "a bool")
+    refuse_type_name("msgspec", "decode", type_, call="reader({})")
     codec = CODEC if strict else _LAX
     return reader_for(codec, type_, allow_empty_body=allow_empty_body, refuse=refuse)
 
@@ -214,6 +215,7 @@ def writer[T](type_: TypeForm[T], *, drop_none: bool = False) -> Writer[T]:
     removes ``None``-valued fields recursively, as :func:`to_builtins` does.
     """
     check_kind("drop_none", drop_none, bool, "a bool")
+    refuse_type_name("msgspec", "encode", type_, call="writer({})")
     return writer_for(_DROPPING_NONE if drop_none else CODEC, type_)
 
 

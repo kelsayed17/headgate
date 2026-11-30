@@ -8,13 +8,13 @@ type expressions every serialization library reads (``dict[str, int]``, ``dict[s
 unknown-field promise, a record type of the codec's own kind.
 """
 
-import re
 import traceback
 from typing import Final
 
 from typing_extensions import TypeForm
 
-from headgate._codec import Codec, _encoder, check_is_codec, decode_with
+from headgate._codec import MEDIA_TYPE, Codec, _encoder, check_is_codec, decode_with
+from headgate._core import check_kind
 from headgate._failures import is_reader_misuse
 from headgate.errors import DecodeError
 
@@ -22,9 +22,6 @@ __all__ = ["check_codec"]
 
 #: A string no codec's message may repeat, whether a body holds it as a value or as a key: either might be a credential.
 _PLANTED: Final = "hg-secret-0b7f3a9c"
-
-#: A media type: a ``type/subtype`` pair of RFC 9110 tokens, with any parameters.
-_MEDIA_TYPE: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+/[!#$%&'*+\-.^_`|~0-9A-Za-z]+(\s*;.*)?")
 
 
 def _refused(codec: Codec, content: bytes, type_: TypeForm[object], what: str) -> DecodeError:
@@ -82,13 +79,15 @@ def check_codec(codec: Codec, *, record: TypeForm[object] | None = None) -> None
     Call it from a test of the codec: ``check_codec(MY_CODEC, record=Row)``.
 
     :raises TypeError: for a *codec* that is not a :class:`~headgate.Codec`, missing one of its members, and for a
-        member that breaks the protocol, naming it, as a reader or a writer of the codec raises it: a ``decoder`` or an
-        ``encoder`` that is async or returns no synchronous function, an encoder's function that writes anything but
-        ``bytes``, and a ``describe`` that raises or returns anything but a ``str``.
+        member that breaks the protocol, naming it, as a reader or a writer of the codec raises it: a ``media_type``
+        that is not a ``str``, a ``decoder`` or an ``encoder`` that is async or returns no synchronous function, an
+        encoder's function that writes anything but ``bytes``, and a ``describe`` that raises or returns anything but a
+        ``str``.
     """
     check_is_codec(codec)
     name = type(codec).__name__
-    if not _MEDIA_TYPE.fullmatch(codec.media_type):
+    check_kind(f"{name}.media_type", codec.media_type, str, "a media type, such as 'application/json'")
+    if not MEDIA_TYPE.fullmatch(codec.media_type):
         msg = f"{name}.media_type {codec.media_type!r} is not a media type, such as 'application/json'"
         raise AssertionError(msg)
 

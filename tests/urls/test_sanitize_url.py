@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Final
 
 import pytest
 
@@ -97,6 +98,69 @@ def test_a_one_time_code_is_redacted(name: str) -> None:
     assert sanitize_url(f"https://api.example.test/verify?user=1&{name}=123456") == (
         f"https://api.example.test/verify?user=1&{name}=***"
     )
+
+
+#: One-time codes under the name of the channel or the factor they come by, each as an API spells it.
+_ONE_TIME_COMPOUNDS: Final = pytest.mark.parametrize(
+    "name",
+    [
+        "email_otp",
+        "sms_otp",
+        "totp_code",
+        "mfa_token",
+        "2fa_code",
+        "2FA-Code",
+        "TokenCode",
+        "oobCode",
+        "oob_code",
+        "binding_code",
+        "recovery_code",
+        "backup_code",
+        "twofactorcode",
+        "two_factor_code",
+        "one-time-code",
+        "otp_attempt",
+        "sms_code",
+        "email_code",
+    ],
+)
+
+
+@_ONE_TIME_COMPOUNDS
+def test_a_one_time_code_named_for_its_channel_or_factor_is_redacted(name: str) -> None:
+    """Redact a one-time code under a compound name, the channel or the factor it came by: it showed as it was sent.
+
+    ``email_otp``, ``sms_otp``, ``totp_code``, ``mfa_token`` and ``2fa_code`` were shown in clear, as were AWS STS's MFA
+    ``TokenCode``, Firebase's ``oobCode`` and Auth0's ``oob_code``, ``binding_code`` and ``recovery_code``.
+    """
+    assert sanitize_url(f"https://api.example.test/verify?user=1&{name}=123456") == (
+        f"https://api.example.test/verify?user=1&{name}=***"
+    )
+
+
+@_ONE_TIME_COMPOUNDS
+def test_a_one_time_code_named_for_its_channel_or_factor_is_redacted_in_free_text(name: str) -> None:
+    """Redact the same names in a message and in a fragment, ``2fa_code`` among them, whose name starts with a digit.
+
+    A pair's name starts at its word's first ASCII letter, so ``2fa_code`` was compared as ``fa_code``, no secret.
+    """
+    assert redact_secrets(f"failed to reach 'https://api.example.test/verify?{name}=123456'") == (
+        f"failed to reach 'https://api.example.test/verify?{name}=***'"
+    )
+    assert sanitize_url(f"https://api.example.test/cb#{name}=123456") == f"https://api.example.test/cb#{name}=***"
+
+
+@pytest.mark.parametrize("name", ["footprint", "spotprice", "otp_rate", "otpStatus", "security_code", "phone_code"])
+def test_a_name_that_only_holds_a_one_time_codes_name_is_kept(name: str) -> None:
+    """Keep a name that holds ``otp`` or ``code`` but names no one-time code: names are listed, never matched in part.
+
+    A rule that redacted every name holding ``otp`` would catch ``footprint`` and ``spotprice``, and a security's code
+    or a country calling code is no credential.
+    """
+    url = f"https://api.example.test/quote?{name}=92"
+
+    assert sanitize_url(url) == url
+    assert redact_secrets(f"failed to reach '{url}'") == f"failed to reach '{url}'"
 
 
 def test_a_parameter_named_code_is_kept() -> None:

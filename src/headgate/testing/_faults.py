@@ -20,8 +20,9 @@ wrote, and the response it returned, if any, with whether that was closed.
 
 import asyncio
 import enum
+import functools
 import math
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import KW_ONLY, dataclass, field
 from decimal import Decimal
 from types import MemberDescriptorType
@@ -220,15 +221,22 @@ class DropMidResponse:
     """Write the whole request, answer with ``respond``'s status, headers and body, then lose the connection.
 
     The body is what arrived before the drop: a read past it raises ``httpx2.ReadError``, as httpx2 raises a
-    connection lost while a response arrives, so a stream is handed that body, then fails. ``DropMidResponse()`` drops
-    the connection once the head of an empty 200 has arrived.
+    connection lost while a response arrives, so a stream is handed that body, then fails. With ``timeout=True`` the
+    server stops sending instead: a read past the body waits out the request's read timeout, then raises
+    ``httpx2.ReadTimeout``, and without a read timeout waits until it is cancelled, as ``Slow(math.inf)`` does. A
+    response that has no body (one to a HEAD, a 204 or a 304) is complete once its head arrives, so the drop after it
+    fails nothing, as on the network. ``DropMidResponse()`` drops the connection once the head of an empty 200 has
+    arrived.
     """
 
     respond: Respond = field(default_factory=Respond)
+    _: KW_ONLY
+    timeout: bool = False
 
     def __post_init__(self) -> None:
-        """Refuse an answer to cut short that is not a :class:`Respond`."""
+        """Refuse an answer to cut short that is not a :class:`Respond`, and a ``timeout`` that is not a ``bool``."""
         check_kind("respond", self.respond, Respond, "a Respond")
+        check_kind("timeout", self.timeout, bool, "a bool")
 
 
 @final
@@ -330,24 +338,25 @@ class _Send:
 
 
 class _TrackedBody(httpx2.AsyncByteStream):
-    """A response body that records in its send when it is closed, and the read error of a connection lost after it."""
+    """A response body that records in its send when it is closed, and the read error that cut it short, if any."""
 
-    def __init__(self, content: bytes, call: _Send, *, lost: httpx2.Request | None = None) -> None:
-        """Serve *content*, recording the close in *call*; then lose the connection, when *lost* names its request."""
+    def __init__(self, content: bytes, call: _Send, *, cut: Callable[[], Awaitable[None]] | None = None) -> None:
+        """Serve *content*, recording the close in *call*; then await *cut*, which raises the read's error, if given."""
         self._content = content
         self._call = call
-        self._lost = lost
+        self._cut = cut
         call.response_closed = False
 
     @override
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if self._content:
             yield self._content
-        if self._lost is not None:
-            msg = "scheduled connection drop while reading"
-            error = httpx2.ReadError(msg, request=self._lost)
-            self._call.error = error
-            raise error
+        if self._cut is not None:
+            try:
+                await self._cut()
+            except Exception as exc:  # the read's error, which the send's log records
+                self._call.error = exc
+                raise
 
     @override
     async def aclose(self) -> None:
@@ -376,6 +385,16 @@ def _read_timeout(request: httpx2.Request) -> float | None:
     timeout = request.extensions.get("timeout")
     read = timeout.get("read") if isinstance(timeout, dict) else None
     return read if isinstance(read, float | int) else None
+
+
+async def _lost(request: httpx2.Request) -> None:
+    """Raise the read error of a connection lost while *request*'s response arrives."""
+    msg = "scheduled connection drop while reading"
+    raise httpx2.ReadError(msg, request=request)
+
+
+#: The statuses whose response has no body, whatever its head says (RFC 9110): it is complete once its head arrives.
+_NO_BODY: Final = frozenset({204, 304})
 
 
 @dataclass(slots=True)
@@ -449,22 +468,29 @@ class FaultyTransport(httpx2.AsyncBaseTransport):
                 raise _refused_stream(request)
             case Slow(seconds=seconds, then=then):
                 await _write(request, call)
-                read = _read_timeout(request)
-                if read is not None and seconds > read:
-                    await self._sleep(read)
-                    msg = "scheduled read timeout"
-                    raise httpx2.ReadTimeout(msg, request=request)
-                if math.isinf(seconds):
-                    # No sleep ends it: a test clock refuses an endless one, and an instant one returns at once.
-                    await asyncio.get_running_loop().create_future()
-                await self._sleep(seconds)
+                await self._wait(seconds, request)
                 return _respond(then, request, call)
-            case DropMidResponse(respond=respond):
+            case DropMidResponse(respond=respond, timeout=timeout):
                 await _write(request, call)
-                return _respond(respond, request, call, dropped=True)
+                if request.method == "HEAD" or respond.status_code in _NO_BODY:
+                    return _respond(respond, request, call)  # whole at its head: the drop after it cuts nothing
+                cut = functools.partial(self._wait, math.inf, request) if timeout else functools.partial(_lost, request)
+                return _respond(respond, request, call, cut=cut)
             case _:
                 await _write(request, call)
                 return _respond(step, request, call)
+
+    async def _wait(self, seconds: float, request: httpx2.Request) -> None:
+        """Wait *seconds* for the server, honoring *request*'s read timeout: past it, raise ``ReadTimeout`` at it."""
+        read = _read_timeout(request)
+        if read is not None and seconds > read:
+            await self._sleep(read)
+            msg = "scheduled read timeout"
+            raise httpx2.ReadTimeout(msg, request=request)
+        if math.isinf(seconds):
+            # No sleep ends it: a test clock refuses an endless one, and an instant one returns at once.
+            await asyncio.get_running_loop().create_future()
+        await self._sleep(seconds)
 
 
 async def _write(request: httpx2.Request, call: _Send, *, limit: int | None = None, body: bool = True) -> _Write:
@@ -498,20 +524,19 @@ async def _write(request: httpx2.Request, call: _Send, *, limit: int | None = No
     return write
 
 
-def response_parts(step: Respond) -> tuple[list[tuple[str, str]], bytes]:
-    """Return the headers and the body *step* answers with, in :class:`FaultyTransport` and ``FakeTransport`` alike.
+def response_parts(step: Respond) -> tuple[list[tuple[bytes, bytes]], bytes]:
+    """Return the header lines and the body *step* answers with, in :class:`FaultyTransport` and ``FakeTransport``.
 
-    Each line of the step's headers is kept, a repeated one (``Set-Cookie``) as often as it was given, under its name
-    as it was written.
+    Each line of the step's headers is kept as the bytes it was given, as a server sends them, a value outside ASCII
+    given as bytes included, a repeated one (``Set-Cookie``) as often as it was given, under its name as it was written.
     """
-    given = cast("httpx2.Headers", step.headers)
-    headers = [(name.decode(given.encoding), value.decode(given.encoding)) for name, value in given.raw]
+    headers = list(cast("httpx2.Headers", step.headers).raw)
     if step.retry_after is not None:
-        headers.append(("Retry-After", _seconds(step.retry_after)))
+        headers.append((b"Retry-After", _seconds(step.retry_after).encode("ascii")))
     if step.json is _NO_JSON:
         return headers, step.content
-    if all(name.lower() != "content-type" for name, _ in headers):
-        headers.append(("Content-Type", "application/json"))
+    if all(name.lower() != b"content-type" for name, _ in headers):
+        headers.append((b"Content-Type", b"application/json"))
     return headers, _json_body(step.json)
 
 
@@ -524,10 +549,12 @@ def _json_body(value: object) -> bytes:
     return encoded_json(value, subject="json=", takes=_JSON_TAKES, instead=_JSON_INSTEAD, compact=False)
 
 
-def _respond(step: Respond, request: httpx2.Request, call: _Send, *, dropped: bool = False) -> httpx2.Response:
-    """Return the response *step* describes, whose body records its close in *call*, and is cut off when *dropped*."""
+def _respond(
+    step: Respond, request: httpx2.Request, call: _Send, *, cut: Callable[[], Awaitable[None]] | None = None
+) -> httpx2.Response:
+    """Return the response *step* describes, whose body records its close in *call*, and is cut short by *cut*."""
     headers, content = response_parts(step)
-    body = _TrackedBody(content, call, lost=request if dropped else None)
+    body = _TrackedBody(content, call, cut=cut)
     response = httpx2.Response(step.status_code, headers=headers, stream=body, request=request)
     call.response = response
     return response

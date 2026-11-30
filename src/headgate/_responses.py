@@ -593,6 +593,8 @@ def _body_reader[T](
         value = _not_a_coroutine(name, decode(content))
         if refuse is not None and (refused := refuse(value)) is not None:
             if not isinstance(refused, RefusedError):
+                if isinstance(refused, Coroutine):
+                    refused.close()  # nothing awaits it, so Python would warn that it never was
                 msg = f"refuse= returns a RefusedError, or None to accept the value (got {named(refused)})"
                 raise reader_misuse(msg)
             raise refused

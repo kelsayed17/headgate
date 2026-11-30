@@ -336,6 +336,18 @@ def _builds_an_async_function(self: object, type_: object, /) -> Callable[[objec
     return _runs_later
 
 
+def _builds_a_class(self: object, type_: object, /) -> type:
+    """Return a model class where a function goes: calling it builds an instance from its fields, not from bytes."""
+    del self, type_
+    return _Row
+
+
+def _builds_its_type(self: object, type_: object, /) -> object:
+    """Return the type it was asked for, where a function of the body's bytes goes, as a forgotten decoder does."""
+    del self
+    return type_
+
+
 #: Why a codec's member, or a function it builds, is refused for being async.
 _MEMBERS_SYNCHRONOUS: Final = (
     "a codec's members, and the functions they build, are synchronous functions, which readers and writers call "
@@ -366,8 +378,10 @@ _ENCODES: Final = "a function writing a value as bytes"
             _builds_an_async_function,
             f"returns {_DECODES} (got the coroutine function _runs_later): {_MEMBERS_SYNCHRONOUS}",
         ),
+        (_builds_a_class, f"returns {_DECODES} (got the class _Row)"),
+        (_builds_its_type, f"returns {_DECODES} (got the type dict[str, int])"),
     ],
-    ids=["async", "no-return", "async-function"],
+    ids=["async", "no-return", "async-function", "a-class", "its-type"],
 )
 def test_a_decoder_that_builds_no_synchronous_function_is_refused_where_it_is_built(
     build: Callable[[Codec], object], decoder: object, says: str
@@ -376,7 +390,9 @@ def test_a_decoder_that_builds_no_synchronous_function_is_refused_where_it_is_bu
 
     Each was taken, and every body failed as the server's unreadable one (``'coroutine' object is not callable``) or
     read as a coroutine; ``check_codec`` said the codec built a decoder for a class it cannot decode, or read back a
-    coroutine. A coroutine ``decoder()`` returned is closed unrun, so Python warns of nothing.
+    coroutine. A coroutine ``decoder()`` returned is closed unrun, so Python warns of nothing. A class or a type in
+    place of the function, such as the type it was asked for, was taken too, and each body was handed to its
+    constructor, which takes fields, not bytes.
     """
     with pytest.raises(TypeError) as raised:
         build(_breaking("_Broken", decoder=decoder))
@@ -403,15 +419,17 @@ def test_a_decoder_that_builds_no_synchronous_function_is_refused_where_it_is_bu
             _builds_an_async_function,
             f"returns {_ENCODES} (got the coroutine function _runs_later): {_MEMBERS_SYNCHRONOUS}",
         ),
+        (_builds_a_class, f"returns {_ENCODES} (got the class _Row)"),
     ],
-    ids=["async", "no-return", "async-function"],
+    ids=["async", "no-return", "async-function", "a-class"],
 )
 def test_an_encoder_that_builds_no_synchronous_function_is_refused_where_it_is_built(
     build: Callable[[Codec], object], built_for: str, encoder: object, says: str
 ) -> None:
     """Refuse, naming the codec's ``encoder``, one that is async, forgot its ``return``, or returns an ``async def``.
 
-    A reader that reads an empty body as an empty array builds one too, to encode it.
+    A reader that reads an empty body as an empty array builds one too, to encode it. A class in place of the
+    function is refused where the writer is built too, as a decoder's is, where it failed only at the first write.
     """
     with pytest.raises(TypeError) as raised:
         build(_breaking("_Broken", encoder=encoder))
@@ -600,6 +618,44 @@ def test_a_writer_refuses_a_codecs_media_type_that_is_no_text() -> None:
         writer_for(_breaking("_Untyped", media_type=None), dict[str, int])
 
 
+@pytest.mark.parametrize(
+    ("media_type", "got"), [(None, "NoneType"), (b"application/json", "bytes")], ids=["none", "bytes"]
+)
+def test_the_conformance_check_names_a_media_type_that_is_no_text(media_type: object, got: str) -> None:
+    """Raise the ``TypeError`` a writer raises for a ``media_type`` that is not a ``str``, naming the codec's member.
+
+    The check matched it against a pattern, and failed with ``re``'s own ``TypeError: expected string or bytes-like
+    object``, which named nothing.
+    """
+    with pytest.raises(TypeError) as raised:
+        check_codec(_breaking("_Untyped", media_type=media_type))
+    assert str(raised.value) == f"_Untyped.media_type takes a media type, such as 'application/json' (got {got})"
+
+
+@pytest.mark.parametrize(
+    "media_type",
+    ["json", "application/", "/json", "application json", "application/json/x", "application/json "],
+    ids=["no-subtype", "empty-subtype", "empty-type", "space", "two-slashes", "trailing-space"],
+)
+def test_a_writer_refuses_a_codecs_media_type_that_is_no_type_and_subtype(media_type: str) -> None:
+    """Refuse a ``media_type`` that is not ``type/subtype``, where the writer is built, as ``check_codec`` fails it.
+
+    The writer took it, and sent it as every call's ``Content-Type``.
+    """
+    with pytest.raises(
+        ValueError, match=r"^_Shapeless\.media_type takes a media type, a type/subtype such as "
+    ) as raised:
+        writer_for(_breaking("_Shapeless", media_type=media_type), dict[str, int])
+    assert str(raised.value).endswith(f"(got {media_type!r})")
+
+
+def test_a_writer_sends_a_media_type_with_parameters() -> None:
+    """Take a media type with parameters, ``type/subtype; name=value``, as a ``Content-Type`` carries them."""
+    write = writer_for(_breaking("_Parameters", media_type="application/json; charset=utf-8"), dict[str, int])
+
+    assert write({"a": 1}).content_type == "application/json; charset=utf-8"
+
+
 # --- The two flavors fail alike ---
 
 
@@ -666,6 +722,33 @@ def test_both_flavors_refuse_a_types_name_anywhere_in_the_expression(
     assert str(raised.value) == (
         f"{flavor.__name__} cannot {verb} {type_text(type_)}, which names a type with the string {name!r}: write the "
         f"type itself, {name}, not its name"
+    )
+
+
+@pytest.mark.parametrize("flavor", [msgspec_flavor, pydantic_flavor], ids=["msgspec", "pydantic"])
+@pytest.mark.parametrize(
+    ("build", "verb", "call"),
+    [
+        (reader_for, "decode", "reader_for(..., {})"),
+        (writer_for, "encode", "writer_for(..., {})"),
+        (lambda codec, type_: decode_with(codec, b"1", type_), "decode", "decode_with(..., {})"),
+        (lambda codec, type_: codec.decoder(type_), "decode", "{}"),
+        (lambda codec, type_: codec.encoder(type_), "encode", "{}"),
+    ],
+    ids=["reader-for", "writer-for", "decode-with", "decoder", "encoder"],
+)
+def test_a_types_name_with_a_flavors_codec_is_told_the_call_it_made(
+    flavor: ModuleType, build: Callable[[Codec, object], object], verb: str, call: str
+) -> None:
+    """Spell the fix in the call that was made, ``decode_with(..., int)``, not in the flavor's own ``reader(int)``.
+
+    ``decode_with(CODEC, b"1", "int")``, ``reader_for(CODEC, "X")`` and ``writer_for(CODEC, "X")`` were told to write
+    ``reader(...)`` or ``writer(...)``, calls they never made; a codec's member called as it is names the type alone.
+    """
+    with pytest.raises(TypeError) as raised:
+        build(flavor.CODEC, "int")
+    assert str(raised.value) == (
+        f"{flavor.__name__} cannot {verb} 'int', a string: write the type itself, {call.format('int')}, not its name"
     )
 
 

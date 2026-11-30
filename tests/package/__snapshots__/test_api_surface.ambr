@@ -396,8 +396,9 @@
       field timeout: bool = False
   class DropMidBody(object)(after_bytes: 'int') -> 'None'
       field after_bytes: int
-  class DropMidResponse(object)(respond: 'Respond' = <factory>) -> 'None'
+  class DropMidResponse(object)(respond: 'Respond' = <factory>, *, timeout: 'bool' = False) -> 'None'
       field respond: Respond = <factory>
+      field timeout: bool = False
   class FakeNetwork(Generic)()
       property clients
       def resolve(self, host: 'str', *addresses: 'str') -> 'Self'

@@ -652,6 +652,32 @@ async def test_a_refuse_that_returns_a_class_names_it() -> None:
             await client.get("x", expect=read)
 
 
+async def _refuses_later(value: object, /) -> RefusedError | None:
+    """Refuse nothing, later: an ``async def`` check, whose coroutine a plain ``refuse=`` hands on."""
+    del value
+    return None
+
+
+def _hands_on_a_coroutine(value: object, /) -> Coroutine[object, object, RefusedError | None]:
+    """Return what :func:`_refuses_later` returns, unawaited, as a plain ``def`` that calls an ``async def`` does."""
+    return _refuses_later(value)
+
+
+@pytest.mark.filterwarnings("error")
+async def test_a_refuse_that_returns_a_coroutine_closes_it_unrun() -> None:
+    """Close the coroutine a plain ``refuse=`` returns when the call refuses it: nothing awaits it.
+
+    It was refused, and left open, so Python still warned that it was never awaited.
+    """
+    read = body_reader(lambda body: body, refuse=cast("Callable[[bytes], RefusedError | None]", _hands_on_a_coroutine))
+    async with _client(httpx2.Response(200, content=b"x")) as client:
+        with pytest.raises(
+            TypeError, match=r"^refuse= returns a RefusedError, or None to accept the value \(got coroutine\)$"
+        ):
+            await client.get("x", expect=read)
+    gc.collect()
+
+
 def test_a_refusal_is_raised_as_an_upstream_status_error() -> None:
     """Refuse a ``kind`` that is no ``UpstreamStatusError``, which the client could not raise the refusal as."""
     with pytest.raises(TypeError, match=r"^kind= takes an UpstreamStatusError subclass, such as AuthError .*\(got"):

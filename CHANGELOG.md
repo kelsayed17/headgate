@@ -6,6 +6,61 @@ change the public API; such changes are listed under **Changed** and **Removed**
 
 ## [Unreleased]
 
+### Security
+
+- A one-time code under the name of the channel or the factor it came by was shown in clear: an error message, an
+  event and httpx2's `HTTP Request:` log line showed `verify?sms_otp=123456` as it was sent. `email_otp`, `sms_otp`,
+  `totp_code`, `mfa_token` and `2fa_code`, and the names APIs give one, AWS STS's MFA `TokenCode`, Firebase's
+  `oobCode`, Auth0's `oob_code`, `binding_code` and `recovery_code`, Steam's `twofactorcode`, Devise's `otp_attempt`
+  and HTML's `one-time-code`, with `two_factor_code`, `backup_code`, `sms_code` and `email_code`, are now redacted as
+  `otp=***` is, whatever their case or separator. In a message, a name that starts with a digit is compared whole too,
+  where `2fa_code=` was compared from its first letter, as `fa_code`. Each name is listed, never matched in part, so
+  `footprint` and `spotprice` keep their values.
+
+### Added
+
+- `DropMidResponse(..., timeout=True)`, a body that stops arriving: `FaultyTransport` answers with the `Respond`'s
+  status, headers and body, then sends nothing more, so a read past that body waits out the request's read timeout and
+  raises `httpx2.ReadTimeout` (`ClientTimeoutError` from a call), which the send's `FaultCall` records as its `error`;
+  without a read timeout it waits until it is cancelled, as `Slow(math.inf)` does. It is given by keyword, as
+  `ConnectFail(timeout=True)` is the connect that times out.
+
+### Fixed
+
+- `DropMidResponse` on a HEAD, or with a 204 or a 304, raised `httpx2.ReadError` (`TransportError` from a call) when
+  its body was read, where on the network such a response is complete once its head arrives, so a drop after it fails
+  nothing. It now answers as the network does: the body reads to its end, and the send's `FaultCall` records no
+  `error`.
+- A `Respond` whose `headers=` is an `httpx2.Headers` holding a value outside ASCII as bytes,
+  `httpx2.Headers([(b"X-Name", "é".encode())])`, passed its checks, since such bytes go out as given, then failed with
+  `UnicodeEncodeError` when `FakeTransport` or `FaultyTransport` served it. Both now send each line as the bytes it was
+  given, as a server sends them, and the response reads them as httpx2 reads a server's.
+- A walk whose body `copy.deepcopy` cannot copy, one holding a lock or a `mappingproxy`, failed at the page that
+  copies it for `put=` with deepcopy's own `TypeError: cannot pickle '_thread.lock' object`, which named neither
+  `put=` nor `payload=`. It now raises `TypeError` naming both, the body's type and why the walk copies it: `put= is
+  handed a deep copy of the body it builds on, so it can change it without changing payload= or an earlier page's
+  body`, with deepcopy's error chained.
+- A type's name given to `decode_with`, `reader_for` or `writer_for` with a flavor's `CODEC`,
+  `decode_with(headgate.msgspec.CODEC, b"1", "int")`, was told to write `reader(int)`, a call it never made. The
+  refusal now names the call that was made: `write the type itself, decode_with(..., int), not its name`, and
+  `reader_for(..., X)` and `writer_for(..., X)` for those; a flavor's `reader`, `writer` and `decode` still say
+  `reader(X)`, `writer(X)` and `decode(..., X)`, and a codec's `decoder` or `encoder` called as it is names the type
+  alone.
+- A plain `refuse=` that returns a coroutine, what an `async def` it calls returns, was refused at the call, but its
+  coroutine was left open, so Python still warned that it was never awaited. It is now closed unrun.
+- A codec whose `decoder()` returns a class or a type in place of a function, such as the type it was asked for, was
+  taken, and every body was handed to its constructor, which takes fields, not bytes: a call failed as the server's
+  unreadable body, or read the bytes into a field. It now raises `TypeError` where the reader is built, naming the
+  member:
+  `Codec.decoder(Order) returns a function of the body's bytes (got the class Order)`; an `encoder()` that does the
+  same is refused where the writer is built, where it failed at the first write. A codec of raw bytes returns
+  `lambda content: content`, not `bytes`.
+- `check_codec` given a codec whose `media_type` is not a `str` failed with `re`'s own `TypeError: expected string or
+  bytes-like object`. It now raises the `TypeError` a writer raises, naming `Codec.media_type`.
+- `writer_for` took a codec's `media_type` that is not `type/subtype`, such as `"json"`, though `check_codec` fails
+  it, and every call sent it as its `Content-Type`. It now raises `ValueError` where the writer is built, naming
+  `Codec.media_type`; parameters may follow, as in `"application/json; charset=utf-8"`.
+
 ## [0.16.0] - 2026-11-29
 
 The rest of a fresh review of 0.14.0, on top of 0.15.0. A mistake in code you hand headgate is named where it is made,
