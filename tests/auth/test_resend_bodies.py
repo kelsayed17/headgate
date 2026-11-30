@@ -372,7 +372,7 @@ class _ExchangeThenTheGet(_OwnFlow):
         self, request: httpx2.Request, response: httpx2.Response
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         refused = response.request
-        token = yield self.exchange(httpx2.Request("POST", "https://login.example/token"))
+        token = yield self.own_request(httpx2.Request("POST", "https://login.example/token"))
         refused.headers["Authorization"] = f"Bearer {token.text}"
         yield refused
 
@@ -384,7 +384,7 @@ class _ExchangeThenTheCall(_OwnFlow):
     async def answer(
         self, request: httpx2.Request, response: httpx2.Response
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        token = yield self.exchange(httpx2.Request("POST", "https://login.example/token"))
+        token = yield self.own_request(httpx2.Request("POST", "https://login.example/token"))
         request.headers["Authorization"] = f"Bearer {token.text}"
         yield request
 
@@ -448,7 +448,7 @@ class _RevokesAfter(_OwnAuth):
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         request.headers["Authorization"] = "Bearer fresh"
         yield request
-        yield self.exchange(httpx2.Request("POST", "https://login.example/revoke"))
+        yield self.own_request(httpx2.Request("POST", "https://login.example/revoke"))
 
 
 def _orders(sent: list[tuple[str, str, str | None]], refusal: int) -> httpx2.MockTransport:
@@ -524,7 +524,7 @@ async def test_a_flow_still_sends_what_it_yields_after_a_redirected_calls_succes
     """
     sent: list[tuple[str, str, str | None]] = []
     async with _client(_RevokesAfter(), _orders(sent, httpx2.codes.UNAUTHORIZED)) as client:
-        with pytest.raises(TypeError, match=r"^_RevokesAfter\.async_auth_flow ended on an exchange"):
+        with pytest.raises(TypeError, match=r"^_RevokesAfter\.async_auth_flow ended on its own request"):
             await client.post("orders", body=_ORDER, expect=nothing)
 
     assert [(method, path) for method, path, _ in sent] == [

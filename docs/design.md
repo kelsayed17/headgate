@@ -69,7 +69,7 @@ Client.get(url, expect=..., **options)
   _deadline          asyncio.timeout(time left) around everything below
   _exchange          the origin's breaker: admission, then track() around the send and the body read
     httpx2.AsyncClient.send
-      auth flow                  once per call (a SigningAuth only marks the request); its exchanges use this stack
+      auth flow                  once per call (a SigningAuth only marks the request); its own requests use this stack
       request hooks              every hop: the credential guard; the SSRF check over a custom transport
       RetryTransport             attempts, classification, backoff, Retry-After, budget, hedging
         AttemptTransport         AttemptFinished per send (only with observers)

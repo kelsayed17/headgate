@@ -368,9 +368,7 @@ class ClientConfigurationError(ClientError):
 
     Distinct from :class:`AuthError`, which is a 401/403 the upstream returned. This is raised without any bad status at
     all: the mint succeeded and told us something about our own setup that the client cannot work with (a rotating
-    credential where a static one is required, say), or an auth flow's exchange (:meth:`~headgate.Auth.exchange`) is
-    addressed to an origin the client does not trust, which ``SecurityOptions(trusted_origins=)`` lacks. An operator
-    has to change something.
+    credential where a static one is required, say). An operator has to change something.
     """
 
 
@@ -422,11 +420,11 @@ class ForbiddenDestinationError(ClientError):
     address that is not globally routable: loopback, private, link-local, multicast, reserved or unspecified,
     IPv4-mapped and NAT64 forms included. The destination usually comes from data (a redirect, a cursor URL, a URL a
     user supplied) rather than from configuration, so it is its own subtype rather than a
-    :class:`ClientConfigurationError`: a boundary can answer it as the caller's bad input. Also raised for an auth
-    flow's exchange (:meth:`~headgate.Auth.exchange`) redirected off the origins it may reach: the client's trusted
-    ones, and for a :class:`~headgate.CachedTokenAuth` mint's hop the origin the mint addressed; and for a body a hook
-    or an auth flow wrote, about to go to an origin the client does not trust. Nothing was sent, so it is never retried
-    and never charged to a circuit breaker.
+    :class:`ClientConfigurationError`: a boundary can answer it as the caller's bad input. Also raised for a request
+    an auth sends of its own (:meth:`~headgate.Auth.own_request`, a :class:`~headgate.CachedTokenAuth` mint's hop)
+    redirected off the origin it was addressed to, a trusted one's included, named for the auth and that request; and
+    for a body a hook or an auth flow wrote, about to go to an origin the client does not trust. Nothing was sent, so
+    it is never retried and never charged to a circuit breaker.
     """
 
 

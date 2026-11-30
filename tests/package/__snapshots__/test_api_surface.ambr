@@ -485,7 +485,7 @@
       property credential_headers
       def credential_identity(self) -> 'bytes'
       property credential_params
-      def exchange(self, request: 'httpx2.Request', /) -> 'httpx2.Request'
+      def own_request(self, request: 'httpx2.Request', /) -> 'httpx2.Request'
   class AuthError(UpstreamStatusError)(message: 'str', *, status_code: 'int | None', code: 'str | None' = None, body: 'str | None' = None, problem: 'Problem | None' = None, **details: 'Unpack[ErrorDetails]') -> 'None'
   class BearerAuth(StaticHeaderAuth)(token: 'str') -> 'None'
   type Body = EncodedBody | Json | Form | Multipart | Raw

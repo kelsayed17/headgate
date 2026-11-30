@@ -415,9 +415,9 @@ ClientError                      also: an unparsable URL, a pagination loop
 │   └── RateLimitError           429, a quota refusal, or a server pause past the deadline
 ├── ResponseParseError           a 2xx body the reader could not read
 ├── ResponseTooLargeError        a body past max_response_bytes
-├── ForbiddenDestinationError    a hop the SSRF guard refused, or an auth's exchange or body sent off its origins
+├── ForbiddenDestinationError    a hop the SSRF guard refused, or an auth's own request or body sent off its origins
 ├── PageLimitError               a paginated walk spent its page budget with pages left
-└── ClientConfigurationError     our own setup is wrong, as an exchange to an origin not trusted is
+└── ClientConfigurationError     our own setup is wrong
 ```
 
 Every error carries `source` (the client's host), `method`, `url` (credentials redacted), `request_id`, `attempts`,

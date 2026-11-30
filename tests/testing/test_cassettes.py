@@ -9,8 +9,8 @@ skips. The filter's vcrpy configuration alone does it all, as an SDK's tests set
 middleware to the client the SDK builds; as the client's middleware too, it does the same.
 
 A ``CachedTokenAuth``'s mint, whatever it sends, is never recorded, since its auth can be seeded when replaying, and
-neither is what an auth flow's own code sends. An exchange a flow marks fails a recording and a replay alike: a
-cassette holds the API's calls, made under an auth that sends no exchange.
+neither is what an auth flow's own code sends. A request a flow marks as its own fails a recording and a replay
+alike: a cassette holds the API's calls, made under an auth that sends none.
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ from headgate import (
     HttpOptions,
     Minted,
     Rate,
-    SecurityOptions,
     as_bytes,
 )
 from headgate.testing import CassetteFilter, RecordedRequest
@@ -45,7 +44,7 @@ _BASE = "https://api.example.test"
 _MINT_ORIGIN = "https://auth.example.test"
 _MINT_URL = f"{_MINT_ORIGIN}/token"
 
-#: The secrets the exchange involves: the long-lived key the mint sends, the token it returns, the session cookie.
+#: The secrets the token exchange involves: the long-lived key the mint sends, the token it returns, the session cookie.
 _API_KEY = "long-lived-api-key"
 _MINTED = "minted-access-value"
 _SESSION = "session-cookie-value"
@@ -95,7 +94,7 @@ class _ExchangingAuth(_Own):
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        response = yield self.exchange(httpx2.Request("POST", _MINT_URL, json={"api_key": _API_KEY}))
+        response = yield self.own_request(httpx2.Request("POST", _MINT_URL, json={"api_key": _API_KEY}))
         request.headers["Authorization"] = f"Bearer {response.json()['token']}"
         yield request
 
@@ -106,7 +105,7 @@ class _LogsIn(_Own):
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         login = {"method": "user.login", "params": {"password": _API_KEY}}
-        response = yield self.exchange(httpx2.Request("POST", request.url, json=login))
+        response = yield self.own_request(httpx2.Request("POST", request.url, json=login))
         request.headers["Authorization"] = f"Bearer {response.json()['token']}"
         yield request
 
@@ -157,8 +156,7 @@ def _client(auth: Auth, cassettes: CassetteFilter, network: httpx2.MockTransport
         base_url=_BASE,
         policy=CallPolicy(rate=Rate.per_second(1000)),
         auth=auth,
-        # The token host is trusted, so an exchange reaches the recorder rather than being refused for its origin.
-        http=HttpOptions(transport=network, security=SecurityOptions(trusted_origins=frozenset({_MINT_ORIGIN}))),
+        http=HttpOptions(transport=network),
         middleware=(cassettes,) if middleware else (),
     )
 
@@ -223,10 +221,10 @@ async def test_a_cassette_replays_without_the_network(tmp_path: Path) -> None:
 @_SET_UPS
 @pytest.mark.parametrize("replaying", [False, True], ids=["recording", "replaying"])
 @pytest.mark.parametrize("auth", [_ExchangingAuth, _LogsIn], ids=["a-token-exchange", "a-login-to-the-calls-url"])
-async def test_an_exchange_fails_a_recording_and_a_replay(
+async def test_an_own_request_fails_a_recording_and_a_replay(
     tmp_path: Path, auth: Callable[[], Auth], *, replaying: bool, middleware: bool
 ) -> None:
-    """Refuse an exchange under a cassette before vcrpy sends it on, recording or replaying, naming the recipe.
+    """Refuse an own request under a cassette before vcrpy sends it on, recording or replaying, naming the recipe.
 
     It was recorded as it was sent, its secret in its body and the token in its answer; left out of the cassette, a
     replay would send it to the network. No replay can serve it, so a cassette is made under an auth that sends none.
@@ -237,7 +235,7 @@ async def test_an_exchange_fails_a_recording_and_a_replay(
     with vcr.VCR(**filtered.vcr_config()).use_cassette(str(cassette), record_mode="none" if replaying else "all"):
         network = httpx2.MockTransport(lambda request: sent.append(request) or _network(request))
         client = _client(auth(), filtered, network, middleware=middleware)
-        with pytest.raises(AssertionError, match=r"an exchange .* is never recorded.*BearerAuth"):
+        with pytest.raises(AssertionError, match=r"an auth flow's own request .* is never recorded.*BearerAuth"):
             await client.get("data", expect=as_bytes)
 
     assert sent == []
@@ -274,8 +272,8 @@ class _Recorded:
         self.uri = uri
 
 
-async def test_the_mark_ends_with_the_exchange() -> None:
-    """Mark an exchange for a recorder's hooks while it is sent, and not the call's request after it.
+async def test_the_mark_ends_with_the_own_request() -> None:
+    """Mark an own request for a recorder's hooks while it is sent, and not the call's request after it.
 
     A recorder of the test's own asks the filter's hook about each send as vcrpy does: the call goes on recorded.
     """
@@ -298,10 +296,11 @@ async def test_the_mark_ends_with_the_exchange() -> None:
     assert seen == [(_MINT_URL, "refused"), (f"{_BASE}/data", "recorded")]
 
 
-async def test_a_replay_under_an_auth_that_sends_no_exchange(tmp_path: Path) -> None:
+async def test_a_replay_under_an_auth_that_sends_no_own_request(tmp_path: Path) -> None:
     """Record under a bearer held beforehand, and replay under any, as the testing guide's recipe does.
 
-    The flow that exchanges fails the recording, naming the recipe; the bearer makes the cassette, which replays.
+    The flow that sends its own request fails the recording, naming the recipe; the bearer makes the cassette, which
+    replays.
     """
     cassette = tmp_path / "call.yaml"
     with pytest.raises(AssertionError, match=r"BearerAuth"):
@@ -347,3 +346,22 @@ async def test_an_unseeded_mint_is_refused_when_replaying(
         with pytest.raises(AssertionError, match=r"seed the auth"):
             await client.get("data", expect=as_bytes)
     assert sent == []
+
+
+class _MintsByQuery(CachedTokenAuth):
+    """A mint whose hop carries its key in the query, under a name no secret-name list holds."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        del request
+        response = yield httpx2.Request("GET", _MINT_URL, params={"client_key": _API_KEY})
+        yield Minted(response.json()["token"], 3600.0)
+
+
+async def test_a_refused_mint_is_named_with_every_query_value_redacted() -> None:
+    """Name an unseeded mint's hop in a replay's refusal with every query value redacted: no name is declared."""
+    replaying = CassetteFilter(auths=(_MintsByQuery(),), replaying=True)
+    client = _client(_MintsByQuery(), replaying, httpx2.MockTransport(_refuse))
+    with pytest.raises(AssertionError, match=r"\(https://auth\.example\.test/token\?client_key=\*\*\*\)") as raised:
+        await client.get("data", expect=as_bytes)
+    assert _API_KEY not in str(raised.value)

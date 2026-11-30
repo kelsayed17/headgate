@@ -295,16 +295,18 @@ def route_template(template: Template) -> str:
     return "".join(out)
 
 
-def _redact_query(query: str) -> str:
+def _redact_query(query: str, *, every_value: bool) -> str:
     """Return *query* with the value of every credential parameter replaced, and every other byte kept as it was.
 
-    Names are compared decoded, so ``api%5Fkey`` is caught too. The placeholder is written as a literal ``***``, not
-    percent-encoded: a sanitized URL is for display, never for sending.
+    Names are compared decoded, so ``api%5Fkey`` is caught too; *every_value* replaces each pair's value whatever its
+    name. The placeholder is written as a literal ``***``, not percent-encoded: a sanitized URL is for display, never
+    for sending.
     """
     pairs: list[str] = []
     for pair in query.split("&"):
-        name = pair.partition("=")[0]
-        pairs.append(f"{name}={_REDACTED}" if is_secret_param(unquote_plus(name)) else pair)
+        name, has_value, _ = pair.partition("=")
+        secret = (every_value and bool(has_value)) or is_secret_param(unquote_plus(name))
+        pairs.append(f"{name}={_REDACTED}" if secret else pair)
     return "&".join(pairs)
 
 
@@ -314,7 +316,7 @@ def _redact_userinfo(netloc: str) -> str:
     return f"{_REDACTED}@{hostport}" if userinfo else netloc
 
 
-def sanitize_url(url: str) -> str:
+def sanitize_url(url: str, *, every_value: bool = False) -> str:
     """Return *url* with its credentials replaced by ``***``, for display; it never raises.
 
     Each part is masked with the same literal ``***``, never percent-encoded, so a search for ``***`` finds every one:
@@ -323,6 +325,9 @@ def sanitize_url(url: str) -> str:
     * the value of each secret query parameter, its name kept as it was sent: ``?api_key=s`` becomes ``?api_key=***``,
       and ``?api%5Fkey=s`` (a name compared decoded) becomes ``?api%5Fkey=***``;
     * the value of each secret ``name=value`` pair in the fragment (an OAuth implicit-flow ``#access_token=``).
+
+    *every_value* replaces the value of every query parameter, for a URL whose parameters no declaration names (a
+    request an auth sends of its own), so no name tells which holds a credential.
 
     A sanitized URL is for showing, not for sending. Everything else in the URL is kept byte for byte, so the URL a
     message names is the one that was sent. A URL too malformed to split (an unclosed IPv6 bracket), or one whose
@@ -341,7 +346,7 @@ def sanitize_url(url: str) -> str:
     return urlunsplit(
         parts._replace(
             netloc=_redact_userinfo(parts.netloc),
-            query=_redact_query(parts.query),
+            query=_redact_query(parts.query, every_value=every_value),
             fragment=redact_secrets(parts.fragment),
         )
     )

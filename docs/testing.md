@@ -357,13 +357,22 @@ import pytest
 
 from headgate.testing import CassetteFilter
 
-CASSETTES = CassetteFilter(auths=(partner_auth,), headers=("x-partner-signature",), params=("partner_sig",))
-
 
 @pytest.fixture(scope="module")
-def vcr_config() -> dict[str, object]:
-    return CASSETTES.vcr_config()
+def vcr_config(record_mode: str) -> dict[str, object]:
+    # pytest-recording replays by default (--record-mode=none): a replay refuses what no cassette can hold.
+    cassettes = CassetteFilter(
+        auths=(partner_auth,),
+        headers=("x-partner-signature",),
+        params=("partner_sig",),
+        replaying=record_mode == "none",
+    )
+    return cassettes.vcr_config()
 ```
+
+`record_mode` is pytest-recording's fixture. A replay, its default, builds the filter with `replaying=True`, so a mint
+the auth was not seeded for, and what a vendor library sends from inside your flow, fails the test rather than
+reaching the network; a recording (`--record-mode=once`) builds it without, so the mint runs and is left out.
 
 It filters `Authorization`, `Proxy-Authorization`, `Cookie`, every header and parameter the `auths=` declare (each an
 auth or a middleware; anything that declares nothing raises `TypeError`), the headers named in `headers=` and the query
@@ -373,14 +382,14 @@ matched, and drops `Set-Cookie` from recorded responses. A `CachedTokenAuth`'s m
 whatever it sends (the hops it yields, and a request a vendor SDK's client sends from inside it), since a token
 response is a credential and the request carries the secret: the auth marks what it sends for as long as it mints. The
 configuration alone does all of it, so a client an SDK builds is tested as it is, with no middleware of the filter's;
-giving the filter to the client as `middleware=(CASSETTES,)` too, as earlier releases needed, still works.
+giving the filter to the client as middleware too, as earlier releases needed, still works.
 
-An [exchange](auth.md#requests-of-the-flows-own) an auth of your own sends is never recorded: the filter refuses it,
+A [request of its own](auth.md#requests-of-the-flows-own) an auth of yours sends is never recorded: the filter refuses it,
 recording or replaying, with an `AssertionError` before vcrpy sends it on, since its secret and its token may not go
 into a cassette, and no replay could then serve it. What a vendor library sends from inside your flow, through a
 client of its own, is left out as a mint's vendor request is: a replay's filter built with `replaying=True` fails
 it, where without that the replay sends it on to the network. A cassette holds the API's calls, so record and replay
-them under an auth that sends no exchange:
+them under an auth that sends none:
 
 <!-- docs-test: run -->
 ```python
@@ -390,12 +399,12 @@ from headgate import BearerAuth
 from headgate.testing import CassetteFilter
 
 # Record with a token obtained beforehand, replay with any: the filter takes Authorization out of the cassette,
-# and vcrpy matches requests without it. An exchange, or a mint when replaying, fails the test.
+# and vcrpy matches requests without it. A flow's own request, or a mint when replaying, fails the test.
 auth = BearerAuth(os.environ.get("REGISTRY_TOKEN", "test-token"))
 CASSETTES = CassetteFilter(auths=(auth,), replaying=True)
 ```
 
-The flow's exchange itself is tested against a [`FakeTransport`](#faketransport), which records nothing.
+The flow's own request itself is tested against a [`FakeTransport`](#faketransport), which records nothing.
 
 A mint is not recorded, so it cannot be replayed: when replaying, seed the auth with a token
 (`auth.seed(Minted("test-token", 3600))`), and build the replay's filter with `replaying=True`, as

@@ -27,7 +27,7 @@ report = await client.get(t"reports/{report_id}", expect=REPORT, deadline=600.0)
 ```
 
 The deadline is measured on the client's clock from the moment the call is prepared, and everything inside it counts:
-waiting for the rate budget, every attempt and backoff, an auth flow's exchanges (a token mint's hops included),
+waiting for the rate budget, every attempt and backoff, an auth flow's own requests (a token mint's hops included),
 redirects, and reading the body. Layers
 below act on it as well as the outer timer:
 

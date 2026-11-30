@@ -331,8 +331,9 @@ class Client:
       quota refusal a reader found inside a 2xx;
     * ``UpstreamStatusError``: a 5xx that survived retries, a status the call did not declare, or a refusal carrying
       the status it arrived with (401/403 become ``AuthError``);
-    * ``ForbiddenDestinationError``: a hop the SSRF guard refused (``SecurityOptions(block_private_hosts=True)``), or
-      a token mint's hop redirected off its origin;
+    * ``ForbiddenDestinationError``: a hop the SSRF guard refused (``SecurityOptions(block_private_hosts=True)``), an
+      auth's own request (a token mint's hop) redirected off its origin, or a body an auth wrote sent off the trusted
+      ones;
     * ``ResponseParseError``: a 2xx body the reader could not read;
     * ``ResponseTooLargeError``: a body past the call's ``max_response_bytes``, else ``HttpOptions.max_response_bytes``.
 
@@ -1212,8 +1213,8 @@ class Client:
         attempts, and it is raised here, so no call can declare either as an answer. A network failure or timeout,
         in the send or in a verb's body read inside the block, becomes ``TransportError`` /
         ``ClientTimeoutError``; an open breaker ``CircuitOpenError``; a rate budget the server paused past the
-        call's deadline ``RateLimitError``; and a hop the SSRF guard refused, or a token mint's hop redirected off its
-        origin, ``ForbiddenDestinationError``.
+        call's deadline ``RateLimitError``; and a hop the SSRF guard refused, or an auth's own request (a token mint's
+        hop) redirected off its origin, ``ForbiddenDestinationError``.
 
         The breaker is driven here rather than by a transport layer because this is the only scope that spans both the
         send and the body read. It is keyed on the origin the request is addressed to, so a followed redirect's hops
@@ -1251,6 +1252,9 @@ class Client:
             details["retryable"] = self._safe_to_send_again(context, prepared.request)
             raise RateLimitError(str(exc), status_code=None, **details) from None
         except ForbiddenDestinationError as exc:
+            if exc.source is not None:
+                # An auth's own request redirected off its origin: named for the auth and that request, as it fails.
+                raise
             # The SSRF guard refused a hop before it was sent; it names the destination, the site names the call.
             site = self._site(prepared)
             msg = f"{site.method} {site.url}: {exc}"
@@ -1323,15 +1327,15 @@ class Client:
 
         It is retryable as the call stands (:meth:`_reported` holds every error to that), not by the retry layer's
         verdict on the last attempt it judged, which may be an earlier hop's: a request hook's failure on a redirect's
-        hop (the SSRF guard's lookup of its host) comes before any attempt of that hop, which wrote nothing. An
-        exchange, a mint's hop included, is never the call's request, so what it sent leaves the call as it was; its
+        hop (the SSRF guard's lookup of its host) comes before any attempt of that hop, which wrote nothing. An auth's
+        own request, a mint's hop included, is never the call's request, so what it sent leaves the call as it was; its
         failure is charged to the call's origin as a send of the call's would be, when it was addressed there, and to
         no breaker otherwise.
         """
-        if (exchange_failure := mint_hop_failure(exc)) is not None:
+        if (own_failure := mint_hop_failure(exc)) is not None:
             if _charges_the_calls_origin(exc, prepared.request.url.origin):
                 verdict.mark_failed()
-            return exchange_failure
+            return own_failure
         # The attempt that failed is the call's last: a failure raised before it reached the network tested no origin.
         # shortcut: a request hook's failure on a later hop (the SSRF guard's lookup of a redirect target) reads the
         # hop before's progress, so it is charged; mark each hop's progress in the hooks if that matters.
@@ -1591,15 +1595,15 @@ def _network_failure_charges_origin(exc: Exception) -> bool:
     """Return whether a network failure is the origin's, to charge its breaker with (see :meth:`Client._sent`).
 
     Not when it is of our own side's making or a redirect loop (:data:`_LOCAL_FAILURES`), or was shared by the cache
-    from another request's attempt. An exchange's is judged by :func:`_charges_the_calls_origin`.
+    from another request's attempt. An auth's own request's is judged by :func:`_charges_the_calls_origin`.
     """
     return not (isinstance(exc, _LOCAL_FAILURES) or host_untested(exc))
 
 
 def _charges_the_calls_origin(exc: httpx2.HTTPError | OSError, origin: httpx2.Origin) -> bool:
-    """Return whether an exchange's failure *exc* is charged to *origin*'s breaker, the call's, as its send would be.
+    """Return whether an own request's failure *exc* is charged to *origin*'s breaker, the call's, as its send would be.
 
-    Only an exchange addressed to that origin is: a 5xx it was answered with, raised as its failure, or a network
+    Only an own request addressed to that origin is: a 5xx it was answered with, raised as its failure, or a network
     failure once it reached the network. One to another origin, a token host, says nothing of the call's.
     """
     request = hop_request(exc)
@@ -1607,7 +1611,7 @@ def _charges_the_calls_origin(exc: httpx2.HTTPError | OSError, origin: httpx2.Or
         return False
     if isinstance(exc, httpx2.HTTPStatusError):
         return exc.response.status_code >= httpx2.codes.INTERNAL_SERVER_ERROR
-    # The exchange's own context, which the retry layer gave it, says whether its last attempt reached the network.
+    # The own request's context, which the retry layer gave it, says whether its last attempt reached the network.
     sent = CallContext.find(request)
     return sent is not None and sent.progress.dispatched and _network_failure_charges_origin(exc)
 

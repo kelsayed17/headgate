@@ -121,7 +121,8 @@ async def test_a_request_a_flow_builds_is_held_to_its_declarations(
 
     Only the call's own request was checked, so a flow that sent a copy of it with an undeclared header sent it on to
     whatever origin a redirect named. One built without the call's extensions is refused as no request of the call's,
-    and an exchange is held to no declaration: it goes only to a trusted origin (``tests/auth/test_exchanges.py``).
+    and an own request is held to no declaration: it carries what the flow put on it alone
+    (``tests/auth/test_own_requests.py``).
     """
     fake = FakeTransport().reply("GET", "/v1/x", 200)
     built = Client(base_url=_BASE, auth=_SendsAnother(build), http=HttpOptions(transport=fake))
@@ -333,11 +334,12 @@ def _marked_as_a_mint_hop(request: httpx2.Request) -> httpx2.Request:
     return httpx2.Request(request.method, request.url, headers={"X-Api-Key": "secret"}, extensions=marked)
 
 
-async def test_a_flows_request_with_a_mint_hops_marker_is_no_exchange() -> None:
-    """Refuse a plain flow's request that carries a mint hop's chain marker it set itself: it is no exchange.
+async def test_a_flows_request_with_a_mint_hops_marker_is_no_own_request() -> None:
+    """Refuse a plain flow's request that carries a mint hop's chain marker it set itself: it is not its own.
 
-    Only a ``CachedTokenAuth``'s mint hops are exempt: the guard keeps them to the origin their mint addressed. A flow
-    that marked a request of its own so skipped the check, and the guard then trusted the origin it named.
+    Only a request its auth prepared is exempt, a ``CachedTokenAuth``'s mint hop or one the flow marked with
+    ``own_request``: the guard keeps it to the origin it was addressed to. A flow that set the marker itself skipped the
+    check, and the guard then trusted the origin it named.
     """
     fake = FakeTransport().reply("GET", "/v1/x", 200)
     built = Client(base_url=_BASE, auth=_SendsAnother(_marked_as_a_mint_hop), http=HttpOptions(transport=fake))

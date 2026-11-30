@@ -777,7 +777,7 @@ class TestASubclassMustSupplyAMint:
 class TestHopRequest:
     """``hop_request`` finds the marked request a request error or a status error was raised for, and no other."""
 
-    def test_an_error_on_a_marked_request_is_an_exchanges(self) -> None:
+    def test_an_error_on_a_marked_request_is_an_own_requests(self) -> None:
         """Find a request error's request, and a status error's, when it carries the marker."""
         hop = httpx2.Request("GET", "https://seed.test/", extensions={AUTH_HOP: Sender.MINT})
         refused = httpx2.HTTPStatusError("refused", request=hop, response=httpx2.Response(401, request=hop))

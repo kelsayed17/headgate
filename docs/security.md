@@ -70,19 +70,22 @@ http = HttpOptions(
 )
 ```
 
-A request an auth flow sends of its own, an [exchange](auth.md#requests-of-the-flows-own) (a token exchange, a login),
-goes to `base_url`'s origin and the trusted ones only. One addressed to any other origin is refused before it is sent,
-as `ClientConfigurationError`, whatever it carries, and a redirect off them as `ForbiddenDestinationError`, rather than
-followed unsigned: the exchange's own headers and form body (a client secret) are credentials the guard cannot tell
-apart, and httpx2 sends the body again on a 307 or 308. A redirect from one trusted origin to another is followed. The
-hops a [`CachedTokenAuth`](auth.md#cachedtokenauth) mint yields are exchanges too, but the origin a hop addresses is
-trusted for it, since a mint takes its token host from configuration: a hop may carry the mint's credentials to the
-token endpoint its code addressed, and to the redirects that endpoint answers with on the same origin or a trusted one,
-and nowhere else.
+A [request an auth flow sends of its own](auth.md#requests-of-the-flows-own) (a token exchange, a login, marked with
+`own_request`), and a hop a [`CachedTokenAuth`](auth.md#cachedtokenauth) mint yields, is trusted at the origin it is
+addressed to, for itself alone: it carries there what its auth put on it, and nothing anyone else stamped, so a
+middleware's credentials, and what it copied of the call's headers (the client's, the view's, the call's own), are
+withheld there unless that origin is trusted. One carrying a credential of the call's with the call's value (a copy of
+the call's headers) raises `TypeError` where its flow yields it. A redirect off that origin, a trusted one's included,
+is refused before it is sent, as `ForbiddenDestinationError` named for the auth, rather than followed unsigned: its own
+headers and form body (a client secret) are credentials the guard cannot tell apart, and httpx2 sends the body again
+on a 307 or 308. The trusted origins are trusted with the call's credentials, not with an auth's own, so the token
+host need not be among them, and trusting it would hand it the call's: a next page the API names there would carry the
+call's bearer.
 
 A body an auth's hook or flow rewrote goes to a trusted origin only, for the same reason. A flow that writes a
 credential into the call's body (a JSON-RPC `auth` field) has a hop that would carry it to an origin you do not trust,
-a 307's or a next page's, refused before it is sent, as `ForbiddenDestinationError`. A
+a 307's or a next page's, refused before it is sent, as `ForbiddenDestinationError`; a body it only read, the caller's
+own upload a body-hash signature covers, is the call's still. A
 [`SigningAuth`](auth.md#signingauth)'s `sign` or a `CachedTokenAuth`'s `attach` that puts a nonce, a key, a signature
 or a token in the form makes a body the guard cannot take the credential out of. A signer signs no hop to another
 origin, and what it writes goes out on a copy of the hop it signs, so a hop there, a 307's or 308's included, carries

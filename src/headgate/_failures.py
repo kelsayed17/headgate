@@ -237,13 +237,14 @@ def shorten(text: str, limit: int = MESSAGE_TEXT_LIMIT) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def loggable_url(url: str) -> str:
+def loggable_url(url: str, *, every_value: bool = False) -> str:
     """Return *url* as every message names it: credentials redacted (:func:`sanitize_url`), then shortened.
 
-    A control character is percent-encoded, so a URL httpx2 refused (one taken from a response, say) cannot start a
-    forged line in a log that records the message.
+    *every_value* redacts every query value, for a request an auth sends of its own, whose parameters need no
+    declaration. A control character is percent-encoded, so a URL httpx2 refused (one taken from a response, say)
+    cannot start a forged line in a log that records the message.
     """
-    return shorten(_CONTROL.sub(_percent_encoded, sanitize_url(url)), _URL_LIMIT)
+    return shorten(_CONTROL.sub(_percent_encoded, sanitize_url(url, every_value=every_value)), _URL_LIMIT)
 
 
 def _percent_encoded(match: re.Match[str]) -> str:
@@ -528,17 +529,20 @@ def _unreadable_token_response(exc: Exception, source: str, reading: httpx2.Requ
         detail = f"missing key {detail}"
     if reading is None:
         return ResponseParseError(f"unreadable token response: {detail}", source=source)
-    method, log_url = reading.method, loggable_url(str(reading.url))
+    method, log_url = reading.method, loggable_url(str(reading.url), every_value=True)
     message = f"unreadable token response for {method} {log_url}: {detail}"
     return ResponseParseError(message, source=source, method=method, url=log_url)
 
 
 def _request_line(exc: httpx2.HTTPError | OSError) -> tuple[str, str]:
-    """Return the method and loggable URL of the request *exc* names, or placeholders when it names none."""
+    """Return the method and URL of the request an auth sent of its own *exc* names, every query value redacted.
+
+    Placeholders stand for a request when it names none.
+    """
     try:
         request = exc.request if isinstance(exc, httpx2.HTTPError) else None
     except RuntimeError:  # httpx2 raises when the error was built without a request
         request = None
     if request is None:
         return "token", "endpoint"
-    return request.method, loggable_url(str(request.url))
+    return request.method, loggable_url(str(request.url), every_value=True)

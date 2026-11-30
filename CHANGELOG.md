@@ -18,14 +18,18 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `footprint` and `spotprice` keep their values.
 - An auth flow's request of its own, one it built and yielded beside the call's (a token exchange, a login), was sent
   as any request: a 307 or 308 that answered it re-sent its body, a client secret in a form, to the origin the redirect
-  named; a realm a server named in its challenge received that body; headers the flow copied from the call reached an
-  origin the client does not trust; a body the flow wrote on the call's request (a credential in a JSON-RPC body)
-  followed a redirect or a next page anywhere; and a `CassetteFilter` recorded the exchange, its secret and its token,
-  and what a vendor library sent from inside the flow. A flow now marks its own requests with `Auth.exchange`: an
-  exchange goes only to `base_url`'s origin and `SecurityOptions(trusted_origins=)`, and never reaches a cassette; a
-  body the flow writes goes only to those origins; and what the flow's own code sends through a client of its own is
-  left out of a recording. A request built with the call's extensions is the call's, so an exchange so built is marked
-  too. A cassette recorded before holds these: re-record it, and rotate the secrets it holds.
+  named; headers the flow copied from the call, the call's own credential among them, reached the origin it was
+  addressed to, a realm a server named included; a body the flow wrote on the call's request (a credential in a
+  JSON-RPC body) followed a redirect or a next page anywhere; its query, a key under a name no secret-name list holds,
+  was shown in clear in httpx2's log line and in its errors, as a `CachedTokenAuth` mint's hop's was; and a
+  `CassetteFilter` recorded it, its secret and its token, and what a vendor library sent from inside the flow. A flow
+  now marks its own requests with `Auth.own_request`: such a request is trusted at the origin it is addressed to, for
+  what the flow put on it alone, as a mint's hop is, so what it copied of the call's headers is withheld there unless
+  that origin is trusted, one carrying a credential of the call's is refused, and a redirect off that origin is
+  refused; its URL is shown with every query value redacted, a mint's hop's too; and it never reaches a cassette. A
+  body the flow writes goes only to trusted origins, and what the flow's own code sends through a client of its own is
+  left out of a recording. A request built with the call's extensions is the call's, so one of the flow's own so built
+  is marked too. A cassette recorded before holds these: re-record it, and rotate the secrets it holds.
 
 ### Added
 
@@ -34,20 +38,21 @@ change the public API; such changes are listed under **Changed** and **Removed**
   raises `httpx2.ReadTimeout` (`ClientTimeoutError` from a call), which the send's `FaultCall` records as its `error`;
   without a read timeout it waits until it is cancelled, as `Slow(math.inf)` does. It is given by keyword, as
   `ConnectFail(timeout=True)` is the connect that times out.
-- `Auth.exchange(request)`, which marks a request an auth flow sends of its own (a token exchange, a login) and returns
-  it: `token = yield self.exchange(httpx2.Request("POST", url, data=form))`. Under a headgate client an exchange gets
-  what a `CachedTokenAuth` mint's hop gets: it goes only to `base_url`'s origin and
-  `SecurityOptions(trusted_origins=)`, and is followed only within them; it takes the call's timeouts, cut to what the
-  call's deadline leaves, and the call's `User-Agent`, unless it sets its own, and its `Host` is its own URL's; its
-  sends are its own, retried under the client's retry policy, never the call's `retry=`, and none of them a send of the
-  call's; its answer arrives read, up to 1 MiB; it is never looked up in the cache nor stored; and its failure is its
-  own, the `ClientError` a mint's would be, named for the auth and the exchange
-  (`[RegistryAuth] exchange failed for GET https://auth.registry.example/token`), never the call's. A middleware sees
-  each of its attempts as a call of its own (`call_view(request).call` is the exchange's), and no observer sees an
-  event for it. `exchange()` raises `TypeError` for anything but an `httpx2.Request`, for a `Content-Length` or a
+- `Auth.own_request(request)`, which marks a request an auth flow sends of its own (a token exchange, a login) and
+  returns it: `token = yield self.own_request(httpx2.Request("POST", url, data=form))`. Under a headgate client such a
+  request gets what a `CachedTokenAuth` mint's hop gets: it is trusted at the origin it is addressed to, which the
+  client need not trust, for what the flow put on it alone, and a redirect off that origin is refused; it takes the
+  call's timeouts, cut to what the call's deadline leaves, and the call's `User-Agent`, unless it sets its own, and its
+  `Host` is its own URL's; its sends are its own, retried under the client's retry policy, never the call's `retry=`,
+  and none of them a send of the call's; its answer arrives read, up to 1 MiB; it is never looked up in the cache nor
+  stored; and its failure is its own, the `ClientError` a mint's would be, named for the auth and the request
+  (`[RegistryAuth] own request failed for GET https://auth.registry.example/token?service=***`), never the call's,
+  its URL shown with every query value redacted, as httpx2's log line shows it. A middleware sees each of its attempts
+  as a call of its own (`call_view(request).call` is the request's), and no observer sees an event for it.
+  `own_request()` raises `TypeError` for anything but an `httpx2.Request`, for a `Content-Length` or a
   `Transfer-Encoding` that does not frame the request's own body (one copied from the call's headers), and in a
-  `CachedTokenAuth`'s `mint`, whose every request is an exchange already; and `ValueError` for a relative URL, since an
-  exchange is sent as it is, not joined onto `base_url`. Under a bare `httpx2.AsyncClient` nothing reads the mark.
+  `CachedTokenAuth`'s `mint`, whose every request is its own already; and `ValueError` for a relative URL, since an own
+  request is sent as it is, not joined onto `base_url`. Under a bare `httpx2.AsyncClient` nothing reads the mark.
 
 ### Changed
 
@@ -101,63 +106,73 @@ change the public API; such changes are listed under **Changed** and **Removed**
   with: `RateBudget(Rate(requests=5, period=1.0), effective=..., in_flight=0, pause_remaining=0)`. It now shows the
   constructor's arguments, then the state under the names it is read by: `RateBudget(Rate(requests=5, period=1.0),
   max_in_flight=3, adaptive=Adaptive(...), effective_rate=Rate(...), in_flight=0, pause_remaining=0)`.
-- An auth flow that yielded a request that was neither the call's nor an exchange, one it built beside the call or in
+- An auth flow that yielded a request that was neither the call's nor its own, one it built beside the call or in
   the call's place without `request.extensions`, or a copy of `response.request` without its, had it sent as one no
   call had made, since the layers below read the call from those extensions: two views with different `X-Tenant-Key`
   headers shared one cache entry, so one tenant was served the other's response, and a POST rebuilt so, which the
   server then took, was reported `retryable`. The client now refuses such a request with `TypeError` before it is sent,
-  naming the flow and both fixes: mark a request of the flow's own with `self.exchange(request)`, and build one in the
-  call's place with `extensions=request.extensions`, or change the call's request in place. The call's request with
+  naming the flow and both fixes: mark a request of the flow's own with `self.own_request(request)`, and build one in
+  the call's place with `extensions=request.extensions`, or change the call's request in place. The call's request with
   its extensions replaced or cleared is refused too, saying to add to them. A request built with the call's extensions
-  is the call's, sent, counted and recorded as the call's, an exchange so built included: mark it.
+  is the call's, sent, counted and recorded as the call's, one of the flow's own so built included: mark it.
 - A body an auth flow wrote on a request of the call's (a rebuild whose body differs from the call's, or one that
   streams a body of its own) went wherever the request went, a 307's or a 308's hop and a next page on another origin
   included, since the credential guard takes a credential out of the headers and the query, never out of a body. It
   now goes only to `base_url`'s origin and `SecurityOptions(trusted_origins=)`: a hop elsewhere that would carry it is
-  refused before it is sent, as `ForbiddenDestinationError`, as a body an `attach` writes is. A rebuild that keeps the
-  call's body as it was is not held so. Trust the origin if the credential in the body is meant for it.
-- An exchange addressed to an origin the client does not trust now raises `ClientConfigurationError` before it is sent,
-  whatever it carries, naming the auth, the exchange and the origin: add the origin to
-  `SecurityOptions(trusted_origins=)` if it is the token host the flow means to use. It reaches no other origin, so its
-  headers and query parameters need no declaration, which ends 0.13.3's rule for a flow's request of its own; the
-  call's requests stay held to the auth's declarations. An exchange to a host the client cannot know when it is built
-  (an anonymous registry's realm, a metadata token service the SSRF guard refuses) goes through a client of the flow's
-  own.
-- An exchange's redirect off `base_url`'s origin and the trusted ones is refused before it is sent, as
-  `ForbiddenDestinationError`, and one between them is followed. A `CachedTokenAuth` mint's hop redirected to a
-  trusted origin is now followed too (a token host that redirects by region), where it was refused; one to any other
-  origin than those and the one the mint addressed is still refused.
+  refused before it is sent, as `ForbiddenDestinationError`, as a body an `attach` writes is. A body is judged by its
+  bytes: a rebuild that keeps the call's body as it was, and the caller's own upload the flow only read (a body-hash
+  signature's `await request.aread()`, or `requires_request_body = True`), is not held so, and follows the API's 307
+  to a storage origin. Trust the origin if the credential in the body is meant for it.
+- A request of a flow's own needs no declaration, which ends 0.13.3's rule for it: it is trusted at the origin it is
+  addressed to, for what the flow put on it alone, so its token host need not be in `SecurityOptions(trusted_origins=)`,
+  and is better left out, since a trusted origin gets the call's credentials too (a next page the API names there would
+  carry the call's bearer). The call's requests stay held to the auth's declarations. One that carries a credential of
+  the call's (a name the auth declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value,
+  as `headers=request.headers` copies it) raises `TypeError` where it is yielded, naming the flow and the credential:
+  build its headers fresh. What it, or a `CachedTokenAuth` mint's hop, copied of the call's headers (the client's, the
+  view's, the call's own) is withheld at its origin unless that origin is trusted, as a middleware's credentials are,
+  where a mint's hop carried it to its token host.
+- A redirect of a flow's own request off the origin it was addressed to, which was followed anywhere, is refused before
+  it is sent, as a `CachedTokenAuth` mint's hop's is, a trusted origin's included, as `ForbiddenDestinationError` named
+  for the auth and the redirected request (`[RegistryAuth] POST https://cdn.example/token (own request): refused to
+  follow a redirect from https://login.example: ...`); a mint's hop's refusal is named so too, where it was named for
+  the call. A flow that means to follow one yields the redirected request itself, marked with `own_request`.
 - A flow that ended on a request of its own, giving up on a failed token exchange (`if token.status_code != 200:
   return`) or sending a revoke after the call, had that request's answer taken for the call's: the token host's 401
-  became the call's `AuthError`, and its 200 the call's success. A flow that ends on an exchange now raises the
-  exchange's error, what `raise_for_status()` on its answer raises, mapped as the exchange's failure; catch that
-  error. One that ends on an exchange's success raises `TypeError` naming the flow: yield the call's request after it,
-  and send a revoke outside the flow, through a client of its own.
+  became the call's `AuthError`, and its 200 the call's success. A flow that ends on its own request now raises that
+  request's error, what `raise_for_status()` on its answer raises, mapped as that request's failure; catch that
+  error. One that ends on its own request's success raises `TypeError` naming the flow: yield the call's request after
+  it, and send a revoke outside the flow, through a client of its own.
 - What an auth flow's own code raised was taken for the call's network failure: an `OSError` it raised (a key file it
-  could not read) or an httpx2 error (a vendor library's `ConnectError`, a `raise_for_status()`) became a
+  could not read), or an httpx2 error on a request it did not send (a vendor library's `ConnectError`), became a
   `TransportError`, charged to the API origin's breaker once the call had gone out, and a `TimeoutError` became the
-  call's deadline. Each is now raised as it is, so no breaker and no `retryable` verdict sees it; an
-  `httpx2.HTTPStatusError` is the failure of the request it names: an exchange's, or the call's own answer, which the
-  call then goes on with as if the flow had ended on it, so its `expect=` reads the status. Code that caught
-  `TransportError` for an `OSError` its flow raised catches the `OSError`. What a flow's own code sends through a
-  client of its own (a vendor library's request) is now left out of a recording, as a mint's vendor request is, so a
-  replay without `replaying=True` sends it on to the network, where it was replayed from the cassette: build the
-  replay's filter with `replaying=True`, which fails it.
+  call's deadline. Each is now raised as it is, so no breaker and no `retryable` verdict sees it. An httpx2 error on a
+  request the flow sent is that request's failure, as before: a body that drops while the flow reads the call's answer
+  (`await response.aread()`, or `requires_response_body = True`), or the `ProtocolError` httpx2's `DigestAuth` raises
+  for a malformed challenge, is the call's `TransportError`, judged by the call and counted by its origin's breaker.
+  An `httpx2.HTTPStatusError` is the failure of the request it names: the flow's own request's, or the call's own
+  answer, which the call goes on with as if the flow had ended on it, so its `expect=` reads the status, where it was a
+  `TransportError`. Code that caught `TransportError` for an `OSError` its flow raised catches the `OSError`. What a
+  flow's own code sends through a client of its own (a vendor library's request) is now left out of a recording, as a
+  mint's vendor request is, so a replay without `replaying=True` sends it on to the network, where it was replayed from
+  the cassette: build the replay's filter with `replaying=True`, which fails it.
 - An auth flow's request of its own was charged to the API origin's breaker by when it failed, not by where it went:
   one that failed after the call's own send (a 401's realm) was charged to the API origin whichever host failed, one
   that failed before it to none, and a `CachedTokenAuth` mint's hop to none wherever it went, so an API whose own token
-  endpoint was down never opened its breaker. An exchange's failure, a mint's hop's included, is now charged as a send
-  of the call's would be when it went to the call's own origin (a network failure once it reached the network, a 5xx
-  raised as its error), and to no breaker when it went to any other. The call's deadline passing while the flow's own
-  code runs or an exchange is in flight is charged to none, as during a mint.
+  endpoint was down never opened its breaker. The failure of a flow's own request, a mint's hop's included, is now
+  charged as a send of the call's would be when it went to the call's own origin (a network failure once it reached
+  the network, a 5xx raised as its error), and to no breaker when it went to any other. The call's deadline passing
+  while the flow's own code runs or its own request is in flight is charged to none, as during a mint.
 - The answer to an auth flow's request of its own reached the flow as httpx2 hands a flow one, unread, so the flow
-  read it whole with `await response.aread()`, whatever its size. An exchange's answer now arrives read, up to 1 MiB,
-  as a mint's hop's does, so `.json()` needs no `aread()`; a larger one fails as `ResponseTooLargeError` naming the
-  exchange.
-- A `CassetteFilter` recorded an auth flow's request of its own as it was sent. It now refuses an exchange, recording
-  or replaying, with an `AssertionError` before vcrpy sends it on, as does the filter given as middleware, naming the
-  recipe: record and replay the API's calls under an auth that sends no exchange, such as a `BearerAuth` holding a
-  token obtained beforehand, and test the flow's exchange itself against a `FakeTransport`.
+  read it whole with `await response.aread()`, whatever its size. The answer to a flow's own request now arrives
+  read, up to 1 MiB, as a mint's hop's does, so `.json()` needs no `aread()`; a larger one fails as
+  `ResponseTooLargeError` naming that request.
+- A `CassetteFilter` recorded an auth flow's request of its own as it was sent. It now refuses one, recording or
+  replaying, with an `AssertionError` before vcrpy sends it on, as does the filter given as middleware, naming the
+  recipe: record and replay the API's calls under an auth that sends none, such as a `BearerAuth` holding a token
+  obtained beforehand, and test the flow's own request itself against a `FakeTransport`. The guide's pytest-recording
+  recipe builds the filter with `replaying=True` when pytest-recording's `record_mode` is `"none"`, its default, so a
+  replay refuses what no cassette holds rather than sending it on to the network.
 
 ### Fixed
 
@@ -212,8 +227,8 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - `copy.replace(Route("/x"), fragment="/y")` raised `TypeError`, since a route is no dataclass. A `Route` now takes
   `copy.replace(route, fragment=..., deadline=...)`, building a route of the changes that is checked as a new one is.
 - A `CachedTokenAuth` mint's GET hop was looked up in the client's cache, so an entry a call had stored for its URL
-  answered the mint in the token endpoint's place. It, and every exchange, is now sent past the cache: never looked up
-  nor stored.
+  answered the mint in the token endpoint's place. It, and every request a flow sends of its own, is now sent past
+  the cache: never looked up nor stored.
 
 ## [0.16.0] - 2026-11-29
 

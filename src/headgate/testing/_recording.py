@@ -9,23 +9,21 @@ headers, the query parameters :func:`headgate._url.is_secret_param` names (the w
 (a :class:`~headgate.security.CredentialCarrier`). Its hooks skip whatever a ``CachedTokenAuth`` sends while it mints
 a token (the hops its mint yields, and a vendor SDK's request from inside the mint), and whatever an auth flow's own
 code sends through a client of its own, which the client marks for as long as either runs
-(:data:`headgate._auth.AUTH_SENDING`): a token response is a credential, and not the endpoint's answer. An exchange
-an auth flow marks (``Auth.exchange``) is refused, recording or replaying, before vcrpy sends it on: no replay can serve
-it, so a cassette holds the API's calls, made under an auth that sends no exchange.
+(:data:`headgate.security._credentials.AUTH_SENDING`): a token response is a credential, and not the endpoint's
+answer. A request an auth flow marks as its own (``Auth.own_request``) is refused, recording or replaying, before vcrpy
+sends it on: no replay can serve it, so a cassette holds the API's calls, made under an auth that sends none.
 
-The recipe, with pytest-recording::
-
-    CASSETTES = CassetteFilter(auths=(my_auth,))
+The recipe, with pytest-recording, whose ``record_mode`` fixture says whether the run replays (its default)::
 
     @pytest.fixture(scope="module")
-    def vcr_config() -> dict[str, object]:
-        return CASSETTES.vcr_config()
+    def vcr_config(record_mode: str) -> dict[str, object]:
+        return CassetteFilter(auths=(my_auth,), replaying=record_mode == "none").vcr_config()
 
 The configuration alone does it, so a client an SDK builds is tested as it is, with no middleware of the filter's. A
 skipped mint is not replayed, so seed the auth with a token when replaying (``CachedTokenAuth.seed``), and build the
 filter with ``replaying=True`` then: an unseeded mint fails the test instead of reaching the network, as does what a
-flow's own code sends. The filter is a :class:`~headgate.Middleware` too, which, given to a client, refuses an exchange,
-and a mint's hop when replaying, before the stack sends it.
+flow's own code sends. The filter is a :class:`~headgate.Middleware` too, which, given to a client, refuses an auth
+flow's own request, and a mint's hop when replaying, before the stack sends it.
 
 vcrpy 8.3 and later patch httpx2's own transports (``httpx2.AsyncHTTPTransport``, which headgate's default network
 transport is, and ``httpx2.MockTransport``), below headgate's whole stack: a cassette holds each send as it went on
@@ -88,7 +86,7 @@ class CassetteFilter:
 
         *replaying* (for ``record_mode="none"``) makes a mint, and what an auth flow's own code sends, fail the test
         with an ``AssertionError``: neither is ever recorded, so vcrpy would let it reach the network, with the auth's
-        secret. An exchange a flow marks fails the test whatever *replaying* says.
+        secret. A request a flow marks as its own fails the test whatever *replaying* says.
         """
         check_kind("replaying", replaying, bool, "a bool")
         check_kind("auths", auths, Iterable, _AUTHS_WANTED)
@@ -128,11 +126,11 @@ class CassetteFilter:
         own code sends, whatever sends it, is told by the mark the client sets for as long as either runs, so the
         configuration alone keeps it out of the cassette.
 
-        :raises AssertionError: for an exchange a flow marked, recording or replaying, and for a mint's request or the
-            flow's own, when replaying: vcrpy sends a request this skips on to the network.
+        :raises AssertionError: for a request a flow marked as its own, recording or replaying, and for a mint's
+            request or what the flow's code sends, when replaying: vcrpy sends a request this skips on to the network.
         """
         sending = AUTH_SENDING.get()
-        if sending is Sender.EXCHANGE:
+        if sending is Sender.OWN:
             raise AssertionError(_unrecordable(request.uri))
         if sending is not None:
             if self._replaying:
@@ -158,12 +156,13 @@ class CassetteFilter:
         return response
 
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
-        """Send *request*, unless it is an exchange, or a mint's hop when replaying, which fails the test unsent.
+        """Send *request*, unless it is an auth flow's own, or a mint's hop when replaying, which fails the test unsent.
 
-        :raises AssertionError: for an exchange a flow marked, and for a ``CachedTokenAuth``'s mint hop when replaying.
+        :raises AssertionError: for a request a flow marked as its own, and for a ``CachedTokenAuth``'s mint hop when
+            replaying.
         """
         sender = request.extensions.get(AUTH_HOP)
-        if sender is Sender.EXCHANGE:
+        if sender is Sender.OWN:
             raise AssertionError(_unrecordable(str(request.url)))
         if self._replaying and sender is not None:
             raise AssertionError(_unreplayable(str(request.url), Sender.MINT))
@@ -175,22 +174,24 @@ def _unreplayable(url: str, sender: Sender) -> str:
 
     *sender* says what sent it: a mint, which a replay seeds, or an auth flow's own code, which it swaps.
     """
+    shown = sanitize_url(url, every_value=True)
     if sender is Sender.MINT:
         return (
-            f"a token mint ({sanitize_url(url)}) is never recorded, so it cannot be replayed: seed the auth with a "
-            "token when replaying (CachedTokenAuth.seed)"
+            f"a token mint ({shown}) is never recorded, so it cannot be replayed: seed the auth with a token when "
+            "replaying (CachedTokenAuth.seed)"
         )
     return (
-        f"a request an auth flow's own code sends ({sanitize_url(url)}) is never recorded, so it cannot be replayed: "
-        "replay under an auth that sends none, such as a BearerAuth holding a test token"
+        f"a request an auth flow's own code sends ({shown}) is never recorded, so it cannot be replayed: replay under "
+        "an auth that sends none, such as a BearerAuth holding a test token"
     )
 
 
 def _unrecordable(url: str) -> str:
-    """Return why an exchange to *url* fails a recording and a replay: no cassette holds it, no replay serves it."""
+    """Return why an auth flow's own request to *url* fails a recording and a replay: no cassette holds it."""
     return (
-        f"an exchange ({sanitize_url(url)}) is never recorded, so no cassette can replay it: record and replay the "
-        "API's calls under an auth that sends no exchange, such as a BearerAuth holding a token obtained beforehand"
+        f"an auth flow's own request ({sanitize_url(url, every_value=True)}) is never recorded, so no cassette can "
+        "replay it: record and replay the API's calls under an auth that sends none, such as a BearerAuth holding a "
+        "token obtained beforehand"
     )
 
 

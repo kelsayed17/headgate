@@ -75,7 +75,7 @@ call raises `TransportError` rather than sending it empty. Give `Raw` a factory 
 body, so it is re-sent, and a 307 answering it followed, as for any GET.
 
 The retry policy applies to each request the client sends: a followed redirect's hop, and an auth flow's
-[exchange](auth.md#requests-of-the-flows-own), a [`CachedTokenAuth`](auth.md#cachedtokenauth)'s mint hop included,
+[own request](auth.md#requests-of-the-flows-own), a [`CachedTokenAuth`](auth.md#cachedtokenauth)'s mint hop included,
 each run their own sequence of attempts. Each hop is re-sent by its own
 method and body, so the GET a 303 makes of a POST is re-sent as a GET; the error the call raises still judges the
 POST (see [below](#what-retryable-means)).
@@ -132,7 +132,7 @@ Each attempt's connect, read, write and pool timeouts are cut to the time left b
 [deadline](deadlines.md). No retry or hedge, and no wait before one, starts with less than `min_attempt_time` left: the
 call raises its last failure with the note `deadline exhausted` instead of sleeping past the deadline. A request's first
 attempt has no failure to raise instead, so it is sent with whatever time is left, a redirect's hop or an auth flow's
-exchange (a token mint's hop) included; the deadline still ends it.
+own request (a token mint's hop) included; the deadline still ends it.
 
 The retry layer checks the origin's [circuit breaker](breaker.md) before every retry and after every wait, and stops
 with the note `circuit opened` once it refuses. A whole retry sequence counts once toward the breaker.
@@ -209,7 +209,7 @@ token request answered 429 or 503 was re-sent only if it carried an idempotency 
 [auth](auth.md#cachedtokenauth)). Whether a call that is not retryable may still have been processed is
 [`sent`](errors.md#what-every-error-carries). Like any error a call raises, a token mint's is retryable only while
 sending the call again is safe as it stands: once a send of a POST may have been processed (a 503 under the policy's
-key, say), the failure of its re-mint is not. An exchange, a mint's hop included, is never the call's request, so
+key, say), the failure of its re-mint is not. An auth's own request, a mint's hop included, is never the call's, so
 what it sent leaves the call as it was: a GET whose token request lost its connection after writing it is retryable.
 
 ## Attempt history
