@@ -16,20 +16,21 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `otp=***` is, whatever their case or separator. In a message, a name that starts with a digit is compared whole too,
   where `2fa_code=` was compared from its first letter, as `fa_code`. Each name is listed, never matched in part, so
   `footprint` and `spotprice` keep their values.
-- An auth flow's request of its own, one it built and yielded beside the call's (a token exchange, a login), was sent
-  as any request: a 307 or 308 that answered it re-sent its body, a client secret in a form, to the origin the redirect
+- An auth flow's request of its own, one it built and yielded beside the call's (a token exchange, a login), was sent as
+  any request: a 307 or 308 that answered it re-sent its body, a client secret in a form, to the origin the redirect
   named; headers the flow copied from the call, the call's own credential among them, reached the origin it was
-  addressed to, a realm a server named included; a body the flow wrote on the call's request (a credential in a
-  JSON-RPC body) followed a redirect or a next page anywhere; its query, a key under a name no secret-name list holds,
-  was shown in clear in httpx2's log line and in its errors, as a `CachedTokenAuth` mint's hop's was; and a
-  `CassetteFilter` recorded it, its secret and its token, and what a vendor library sent from inside the flow. A flow
-  now marks its own requests with `Auth.own_request`: such a request is trusted at the origin it is addressed to, for
-  what the flow put on it alone, as a mint's hop is, so what it copied of the call's headers is withheld there unless
-  that origin is trusted, one carrying a credential of the call's is refused, and a redirect off that origin is
-  refused; its URL is shown with every query value redacted, a mint's hop's too; and it never reaches a cassette. A
-  body the flow writes goes only to trusted origins, and what the flow's own code sends through a client of its own is
-  left out of a recording. A request built with the call's extensions is the call's, so one of the flow's own so built
-  is marked too. A cassette recorded before holds these: re-record it, and rotate the secrets it holds.
+  addressed to, a realm a server named included; a body the flow wrote on the call's request (a credential in a JSON-RPC
+  body) followed a redirect or a next page anywhere; its query, a key under a name no secret-name list holds, was shown
+  in clear in httpx2's log line and in its errors, as a `CachedTokenAuth` mint's hop's was; and a `CassetteFilter`
+  recorded it, its secret and its token, and what a vendor library sent from inside the flow. A flow now marks its own
+  requests with `Auth.own_request`: such a request is trusted at the origin it is addressed to, for what the flow put on
+  it alone, as a mint's hop is, so what it copied of the call's headers is withheld there unless that origin is trusted,
+  one carrying a credential of the call's is refused unless that origin is trusted with the call's credentials, and a
+  redirect off that origin is refused; its URL is shown with every query value redacted, a mint's hop's too; and it
+  never reaches a cassette. A body the flow writes goes only to trusted origins, and what the flow's own code sends
+  through a client of its own is left out of a recording. A request built with the call's extensions is the call's, so
+  one of the flow's own so built is marked too. A cassette recorded before holds these: re-record it, and rotate the
+  secrets it holds.
 
 ### Added
 

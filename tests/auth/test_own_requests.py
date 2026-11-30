@@ -461,14 +461,18 @@ async def test_an_own_request_is_trusted_at_its_own_origin_for_itself(build: _Bu
 
 
 class _CopiesTheCalls(_Own):
-    """Send the call bearing its token; answered 401, send an own request built from the call's own *part*."""
+    """Send the call bearing its token; answered 401, send *url* an own request built from the call's own *part*.
+
+    The call then goes again, bearing the token the own request's answer names.
+    """
 
     credential_params: ClassVar = frozenset({"api_key"})
 
-    def __init__(self, part: str) -> None:
-        """Copy the call's ``headers`` or its ``params`` onto the own request."""
+    def __init__(self, part: str, url: str = _TOKEN_URL) -> None:
+        """Copy the call's ``headers`` or its ``params`` onto an own request to *url*."""
         super().__init__()
         self._part = part
+        self._url = url
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
@@ -478,9 +482,18 @@ class _CopiesTheCalls(_Own):
         if response.status_code != httpx2.codes.UNAUTHORIZED:
             return
         if self._part == "headers":
-            yield self.own_request(httpx2.Request("POST", _TOKEN_URL, headers=request.headers))
+            answer = yield self.own_request(httpx2.Request("POST", self._url, headers=request.headers))
         else:
-            yield self.own_request(httpx2.Request("GET", _TOKEN_URL, params=request.url.params))
+            answer = yield self.own_request(httpx2.Request("GET", self._url, params=request.url.params))
+        request.headers["Authorization"] = f"Bearer {answer.json()['token']}"
+        yield request
+
+
+def _refuses_the_calls_first_token(request: httpx2.Request) -> httpx2.Response:
+    """Answer 401 to the token ``_CopiesTheCalls`` sends first, and a token and ``ok`` to any other."""
+    if request.headers.get("Authorization") == "Bearer the-calls-token":
+        return httpx2.Response(httpx2.codes.UNAUTHORIZED)
+    return _ok(request)
 
 
 @pytest.mark.parametrize(
@@ -493,11 +506,40 @@ async def test_an_own_request_carrying_a_credential_of_the_calls_is_refused(part
     """
     net = _Net({f"{_BASE}/x": httpx2.Response(httpx2.codes.UNAUTHORIZED)})
     async with _client(_CopiesTheCalls(part), net) as client:
-        message = rf"^_CopiesTheCalls\.async_auth_flow yielded its own request carrying the call's {named}: .* fresh"
+        message = (
+            rf"^_CopiesTheCalls\.async_auth_flow yielded its own request carrying the call's {named} to {_LOGIN}, "
+            r"which the client does not trust with the call's credentials: .* fresh .*"
+            r"\(SecurityOptions\(trusted_origins=\)\)"
+        )
         with pytest.raises(TypeError, match=message):
             await client.get("x", expect=nothing)
 
     assert net.to(_LOGIN) == []
+
+
+@pytest.mark.parametrize("part", ["headers", "params"], ids=["a-header", "a-parameter"])
+@pytest.mark.parametrize(
+    ("url", "http"),
+    [(f"{_BASE}/refresh", None), (_TOKEN_URL, _trusting(_LOGIN))],
+    ids=["base-urls-origin", "a-trusted-origin"],
+)
+async def test_an_own_request_carrying_the_calls_credential_to_a_trusted_origin_is_sent(
+    part: str, url: str, http: HttpOptions | None
+) -> None:
+    """Send an own request carrying the call's credential to an origin trusted with it, as the call's may go there.
+
+    A refresh endpoint may want the token the call bore.
+    """
+    net = _Net({f"{_BASE}/x": _refuses_the_calls_first_token})
+    async with _client(_CopiesTheCalls(part, url), net, http) as client:
+        await client.get("x", expect=nothing)
+
+    own = next(sent for sent in net.sent if str(sent.url.copy_with(query=None)) == url)
+    if part == "headers":
+        assert own.headers["Authorization"] == "Bearer the-calls-token"
+    else:
+        assert own.url.params["api_key"] == "the-calls-key"
+    assert net.sent[-1].headers["Authorization"] == "Bearer t-1"
 
 
 @pytest.mark.parametrize("origin", [_LOGIN, _BASE], ids=["a-trusted-origin", "base-urls-origin"])
@@ -509,7 +551,7 @@ async def test_an_own_request_to_a_trusted_origin_goes_as_written(origin: str) -
         return httpx2.Request("POST", f"{origin}/token", headers={"Authorization": "Basic dXNlcjpwYXNz"}, content=b"x")
 
     net = _Net()
-    async with _client(_Exchanging(basic), net) as client:
+    async with _client(_Exchanging(basic), net, _trusting(_LOGIN)) as client:
         await client.get("x", expect=nothing)
 
     own, _ = net.sent

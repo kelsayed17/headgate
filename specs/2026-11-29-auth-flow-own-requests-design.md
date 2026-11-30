@@ -10,15 +10,17 @@ An adversarial review of the batch found two security problems and three regress
 first design where they conflict, and the sections below are edited to match:
 
 1. **Trust, per request** (2.2). A request of the flow's own is trusted as a mint's hop is: at the origin it is
-   addressed to, for itself alone. It carries there exactly what the flow put on it, and nothing anyone else stamps:
-   a middleware's credentials, and what it copied of the call's headers (the client's, the view's, the call's own),
-   are withheld there unless that origin is trusted. The first design's refusal of an own request to an untrusted
-   origin, as `ClientConfigurationError`, is gone: requiring the token host in `trusted_origins` made that trust
-   global, so the token host got the middleware's API key, and a next page the API named there got the call's bearer
-   (in 0.16.0 an untrusted token host received the body alone). One that carries a credential of the call's (a name
-   the auth declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value, as
-   `headers=request.headers` copies it) is refused with `TypeError` where it is yielded, saying to build its headers
-   fresh: a server-named realm gets only what the flow put on the request itself.
+   addressed to, for itself alone. It carries there exactly what the flow put on it, and nothing anyone else stamps: a
+   middleware's credentials, and what it copied of the call's headers (the client's, the view's, the call's own), are
+   withheld there unless that origin is trusted. The first design's refusal of an own request to an untrusted origin, as
+   `ClientConfigurationError`, is gone: requiring the token host in `trusted_origins` made that trust global, so the
+   token host got the middleware's API key, and a next page the API named there got the call's bearer (in 0.16.0 an
+   untrusted token host received the body alone). One that carries a credential of the call's (a name the auth declares,
+   or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value, as `headers=request.headers` copies it)
+   is refused with `TypeError` where it is yielded, saying to build its headers fresh: a server-named realm gets only
+   what the flow put on the request itself. An origin the client trusts with the call's credentials (`base_url`'s,
+   `trusted_origins`) may have them, so one addressed there is sent: a refresh endpoint may want the call's token, and
+   the call's request may go there anyway.
 2. **Redirects** (2.1, 2.8). An own request's and a mint's hop's redirect off its own origin is refused, a trusted
    origin's included, as 0.16.0 refused a mint's: the first design's trusted-to-trusted rule re-posted a mint's
    `client_secret` to a trusted CDN. A flow that means to follow one yields the redirected request itself, marked.
@@ -400,10 +402,10 @@ The wrapper that drives every flow (`_CallerMarking`, installed at `src/headgate
      call's, an own request so built included;
   2. 3.2: a body the flow writes on a request of the call's goes only to trusted origins, judged by its bytes, so the
      caller's upload a flow only read is the call's still;
-  3. 2.2: an own request's names need no declaration, which ends 0.13.3's rule for a flow's own request; one carrying
-     a credential of the call's raises `TypeError` where it is yielded; what it, or a mint's hop, copied of the call's
-     headers is withheld at its own origin unless that origin is trusted; and its token host is better left out of
-     `trusted_origins`;
+  3. 2.2: an own request's names need no declaration, which ends 0.13.3's rule for a flow's own request; one carrying a
+     credential of the call's raises `TypeError` where it is yielded, unless its origin is trusted with the call's
+     credentials; what it, or a mint's hop, copied of the call's headers is withheld at its own origin unless that
+     origin is trusted; and its token host is better left out of `trusted_origins`;
   4. 2.1 and 2.8: an own request's redirect off its own origin is refused, as a mint's hop's is, a trusted origin's
      included, named for the auth, a mint's hop's refusal too, where it was named for the call;
   5. 2.6: a flow that ends on an own request raises its error, or `TypeError` after a success;
@@ -556,8 +558,9 @@ builds it with the call's extensions.
    nothing anyone else stamped. The first design refused one to an untrusted origin, as `ClientConfigurationError`,
    which made the token host's trust global; that refusal is gone.
 3. **One carrying a credential of the call's is refused where it is yielded** (2.2), as `TypeError`: a name the auth
-   declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value. What else it copied of the
-   call's headers is withheld at its origin unless that origin is trusted, a mint's hop's too.
+   declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value, to an origin the client does
+   not trust with the call's credentials. What else it copied of the call's headers is withheld at its origin unless
+   that origin is trusted, a mint's hop's too.
 4. **A redirect off its own origin is refused** (2.1), a trusted origin's included, a mint's hop's too, named for the
    auth and the redirected request. The first design followed one between trusted origins.
 5. **A mint's hops keep the trust of the origin their mint addressed** (2.8), given only to the hops

@@ -228,7 +228,11 @@ class CredentialGuard:
         An auth's own request (:data:`AUTH_HOP`) is trusted at the origin it was addressed to, for what its auth put
         on it (see :meth:`__call__`); a request that sets :data:`CHAIN_ORIGIN` itself is not.
         """
-        return request.url.origin in self._trusted or _at_its_own(request)
+        return self.trusts_origin(request.url.origin) or _at_its_own(request)
+
+    def trusts_origin(self, origin: httpx2.Origin) -> bool:
+        """Return whether *origin* may have the call's credentials: ``base_url``'s, or one of ``trusted_origins``."""
+        return origin in self._trusted
 
     def _hold(self, request: httpx2.Request) -> None:
         """Refuse an auth's own request redirected off the origin it was addressed to, before it is sent.

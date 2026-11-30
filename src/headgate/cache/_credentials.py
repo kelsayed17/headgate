@@ -82,6 +82,7 @@ from headgate._core import (
     CredentialStamper,
     ExplicitHeaders,
     named,
+    origin_text,
 )
 from headgate._url import is_secret_param, query_pairs, with_query_pairs, without_query_names
 from headgate.cache._policy import Partition
@@ -89,7 +90,7 @@ from headgate.security._addresses import deciders, forbidden_reason
 from headgate.security._credentials import AUTH_HOP, BODY_STAMPED, Sender
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Iterable
+    from collections.abc import AsyncGenerator, Callable, Iterable
 
     from headgate._auth import Auth
     from headgate.cache._policy import HttpCache
@@ -148,7 +149,8 @@ class _CallerMarking(httpx2.Auth):
     A body the flow wrote on a request of the call's is marked, as an ``attach``'s is
     (:data:`~headgate.security._credentials.BODY_STAMPED`), so it goes to a trusted origin only. An own request is
     held to none of the declarations: the guard trusts it at the origin it is addressed to, for what the flow put on
-    it, so it may carry none of the call's credentials (:meth:`_refuse_copied`).
+    it, so it may carry none of the call's credentials there unless the client trusts that origin with them
+    (:meth:`_refuse_copied`).
 
     Once a redirect that changed the call's method (a POST a 303 made a GET) carried the call's request to an answer,
     of any status, the server answered the call, and the call goes on as that redirected request: the flow yielding
@@ -159,11 +161,22 @@ class _CallerMarking(httpx2.Auth):
     holds is edited. Whatever else the flow yields goes as it is, and no own request counts as an answer of the call's.
     """
 
-    def __init__(self, auth: Auth, *, headers: frozenset[str], params: frozenset[str]) -> None:
-        """Run *auth*, marking which of *headers* (lower case) and *params* each request carries before it does."""
+    def __init__(
+        self,
+        auth: Auth,
+        *,
+        headers: frozenset[str],
+        params: frozenset[str],
+        trusts_origin: Callable[[httpx2.Origin], bool],
+    ) -> None:
+        """Run *auth*, marking which of *headers* (lower case) and *params* each request carries before it does.
+
+        *trusts_origin* tells an origin the client trusts with the call's credentials, as the guard does.
+        """
         self._auth = auth
         self._headers = headers
         self._params = params
+        self._trusts_origin = trusts_origin
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
@@ -267,9 +280,11 @@ class _CallerMarking(httpx2.Auth):
 
         The guard trusts an own request at the origin it is addressed to for what it carries, which may be a realm a
         server named: a name the auth declares, or ``Authorization``, ``Proxy-Authorization`` or ``Cookie``, with the
-        call's value is the call's credential, and would go there with it.
+        call's value is the call's credential, and would go there with it. An origin the client trusts with the call's
+        credentials (``base_url``'s, ``trusted_origins``) may have it: a refresh endpoint may want the call's token.
 
-        :raises TypeError: naming the flow and the credential, saying to build the request fresh.
+        :raises TypeError: naming the flow, the credential and the origin, saying to build the request fresh, or to
+            trust the origin if the credential is meant for it.
         """
         headers = [
             name
@@ -281,11 +296,14 @@ class _CallerMarking(httpx2.Auth):
             for name in sorted(self._params)
             if set(sent.url.params.get_list(name)) & set(call.url.params.get_list(name))
         ]
-        if headers or params:
+        if (headers or params) and not self._trusts_origin(sent.url.origin):
             msg = (
                 f"{type(self._auth).__name__}.{hook} yielded its own request carrying the call's "
-                f"{', '.join(headers + params)}: an own request goes to the origin it is addressed to with what it "
-                "carries, so build its headers and query fresh rather than copying the call's (headers=request.headers)"
+                f"{', '.join(headers + params)} to {origin_text(sent.url.origin)}, which the client does not trust "
+                "with the call's credentials: an own request goes to the origin it is addressed to with what it "
+                "carries, so build its headers and query fresh rather than copying the call's "
+                "(headers=request.headers), or trust the origin (SecurityOptions(trusted_origins=)) if the credential "
+                "is meant for it"
             )
             raise TypeError(msg)
 
@@ -509,18 +527,19 @@ def _redirected_from(wire: httpx2.Request, response: httpx2.Response, request: h
     return httpx2.Request(hop.method, hop.url, headers=hop.headers.copy(), extensions=dict(hop.extensions))
 
 
-def mark_caller_credentials(auth: Auth | None) -> httpx2.Auth | None:
+def mark_caller_credentials(auth: Auth | None, *, trusts_origin: Callable[[httpx2.Origin], bool]) -> httpx2.Auth | None:
     """Return *auth*, marking on each request which of its declared credentials the call set itself.
 
     Every auth headgate ships leaves a header or parameter the call set alone, so a call's own ``Authorization`` is
     sent under a name the cache represents by the auth's identity. The mark (:data:`CALLER_CREDENTIALS`) tells the
     view to label by the call's value instead. Its flow runs before the request hooks and the transport stack, so it
-    is the only place that sees the request as the call built it.
+    is the only place that sees the request as the call built it. *trusts_origin* is the guard's: an own request may
+    carry the call's credentials only to an origin it trusts.
     """
     if auth is None:
         return None
     headers = frozenset(name.lower() for name in auth.credential_headers)
-    return _CallerMarking(auth, headers=headers, params=auth.credential_params)
+    return _CallerMarking(auth, headers=headers, params=auth.credential_params, trusts_origin=trusts_origin)
 
 
 class CredentialScope:

@@ -171,13 +171,15 @@ registry = Client(base_url="https://registry.example", auth=RegistryAuth("Basic 
 A request of the flow's own gets what a [`CachedTokenAuth`](#cachedtokenauth) mint's hop gets:
 
 - **Trust at its own origin, for itself.** It goes to the origin it is addressed to, which the client need not trust,
-  carrying there what the flow put on it, its headers, its query and its body, so none of its names needs a
-  declaration; and nothing anyone else stamped: a middleware's credentials, and what it copied of the call's headers
-  (the client's, the view's, the call's own), are withheld there unless that origin is trusted. One carrying a
-  credential of the call's (a name the auth declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the
-  call's value, as `headers=request.headers` copies it) raises `TypeError` where it is yielded: build its headers
-  fresh. What a server-named realm receives is only what the flow put there, so the flow addresses its own requests
-  from configuration, or from a server it means them for, as the registry names its own realm.
+  carrying there what the flow put on it, its headers, its query and its body, so none of its names needs a declaration;
+  and nothing anyone else stamped: a middleware's credentials, and what it copied of the call's headers (the client's,
+  the view's, the call's own), are withheld there unless that origin is trusted. One carrying a credential of the call's
+  (a name the auth declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value, as
+  `headers=request.headers` copies it) raises `TypeError` where it is yielded, unless its origin is trusted with the
+  call's credentials (`base_url`'s, or one of `trusted_origins`): build its headers fresh, or trust the origin if the
+  credential is meant for it, as a refresh endpoint that wants the call's token is. What a server-named realm receives
+  is only what the flow put there, so the flow addresses its own requests from configuration, or from a server it means
+  them for, as the registry names its own realm.
 - **No redirect off that origin.** One within it is followed; one to any other origin, a trusted one's included, is
   refused before it is sent, as `ForbiddenDestinationError` named for the auth and the redirected request, since
   httpx2 sends a body again on a 307 or a 308. A flow that means to follow one yields the redirected request itself,

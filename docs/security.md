@@ -75,12 +75,12 @@ A [request an auth flow sends of its own](auth.md#requests-of-the-flows-own) (a 
 addressed to, for itself alone: it carries there what its auth put on it, and nothing anyone else stamped, so a
 middleware's credentials, and what it copied of the call's headers (the client's, the view's, the call's own), are
 withheld there unless that origin is trusted. One carrying a credential of the call's with the call's value (a copy of
-the call's headers) raises `TypeError` where its flow yields it. A redirect off that origin, a trusted one's included,
-is refused before it is sent, as `ForbiddenDestinationError` named for the auth, rather than followed unsigned: its own
-headers and form body (a client secret) are credentials the guard cannot tell apart, and httpx2 sends the body again
-on a 307 or 308. The trusted origins are trusted with the call's credentials, not with an auth's own, so the token
-host need not be among them, and trusting it would hand it the call's: a next page the API names there would carry the
-call's bearer.
+the call's headers) raises `TypeError` where its flow yields it, unless its origin is trusted with the call's
+credentials. A redirect off that origin, a trusted one's included, is refused before it is sent, as
+`ForbiddenDestinationError` named for the auth, rather than followed unsigned: its own headers and form body (a client
+secret) are credentials the guard cannot tell apart, and httpx2 sends the body again on a 307 or 308. The trusted
+origins are trusted with the call's credentials, not with an auth's own, so the token host need not be among them, and
+trusting it would hand it the call's: a next page the API names there would carry the call's bearer.
 
 A body an auth's hook or flow rewrote goes to a trusted origin only, for the same reason. A flow that writes a
 credential into the call's body (a JSON-RPC `auth` field) has a hop that would carry it to an origin you do not trust,

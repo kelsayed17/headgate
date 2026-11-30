@@ -169,7 +169,7 @@ def build_http_client(
     base_url = base_url if base_url.endswith("/") else base_url + "/"
     return httpx2.AsyncClient(
         transport=transport,
-        auth=mark_caller_credentials(credentials.auth),
+        auth=mark_caller_credentials(credentials.auth, trusts_origin=credentials.guard.trusts_origin),
         base_url=base_url,
         headers=_default_headers(http),
         cookies=credentials.cookie_jar,

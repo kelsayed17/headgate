@@ -157,9 +157,17 @@ async def _flow(auth: httpx2.Auth, request: httpx2.Request) -> list[httpx2.Reque
         await flow.aclose()
 
 
+def _trusts_none(origin: httpx2.Origin) -> bool:
+    """Trust no origin with the call's credentials, as a guard trusts only those it is given: no flow here needs one."""
+    del origin
+    return False
+
+
 async def test_the_mark_names_what_the_call_set_before_the_auth_ran() -> None:
     """Mark the auth's declared names the request already carried, and leave the auth's flow as it was."""
-    auth = mark_caller_credentials(StaticHeaderAuth({"X-Api-Key": "service", "X-Other": "o"}))
+    auth = mark_caller_credentials(
+        StaticHeaderAuth({"X-Api-Key": "service", "X-Other": "o"}), trusts_origin=_trusts_none
+    )
     assert auth is not None
     request = httpx2.Request("GET", f"{_URL}&api_key=a", headers={"x-api-key": "alice"})
 
@@ -182,7 +190,7 @@ class _Minting(CachedTokenAuth):
 
 async def test_the_mark_passes_every_hop_of_the_auths_flow_through() -> None:
     """Hand each request the auth's flow yields to the client and each response back, to the end of the flow."""
-    auth = mark_caller_credentials(_Minting())
+    auth = mark_caller_credentials(_Minting(), trusts_origin=_trusts_none)
     assert auth is not None
 
     hop, call = await _flow(auth, httpx2.Request("GET", _URL))
@@ -194,4 +202,4 @@ async def test_the_mark_passes_every_hop_of_the_auths_flow_through() -> None:
 
 def test_no_auth_is_marked() -> None:
     """Leave no auth as it is: there is no name to mark."""
-    assert mark_caller_credentials(None) is None
+    assert mark_caller_credentials(None, trusts_origin=_trusts_none) is None

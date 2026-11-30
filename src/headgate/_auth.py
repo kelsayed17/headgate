@@ -468,7 +468,8 @@ class Auth(httpx2.Auth, ABC):
         other raises ``TypeError`` before it is sent. Under a headgate client an own request is trusted at the origin it
         is addressed to, for itself, as a :class:`CachedTokenAuth` mint's hop is: it carries there what the flow put
         on it, and nothing a middleware, the client, the view or the call set, unless that origin is trusted, and one
-        carrying a credential of the call's (a copy of the call's headers) raises ``TypeError`` where it is yielded.
+        carrying a credential of the call's (a copy of the call's headers) raises ``TypeError`` where it is yielded,
+        unless that origin is trusted with the call's credentials (``base_url``'s, or one of ``trusted_origins``).
         A redirect off that origin is refused. It takes the call's timeouts, cut to what the call's deadline leaves, and
         the call's ``User-Agent``, unless it sets its own; its sends are its own, retried under the client's retry
         policy and none of them a send of the call's; its answer arrives read, up to 1 MiB; its failure is named for
