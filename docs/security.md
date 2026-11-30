@@ -70,13 +70,19 @@ http = HttpOptions(
 )
 ```
 
-The hops a [`CachedTokenAuth`](auth.md#cachedtokenauth) mint flow yields may carry the mint's credentials to the token
-endpoint its code addressed, and to the redirects that endpoint answers with on the same origin, and nowhere else. A
-mint hop's redirect to any other origin is refused before it is sent, as `ForbiddenDestinationError`, rather than
-followed unsigned: the hop's own headers and form body (a client secret) are credentials the guard cannot tell apart,
-and httpx2 sends the body again on a 307 or 308.
+A request an auth flow sends of its own, an [exchange](auth.md#requests-of-the-flows-own) (a token exchange, a login),
+goes to `base_url`'s origin and the trusted ones only. One addressed to any other origin is refused before it is sent,
+as `ClientConfigurationError`, whatever it carries, and a redirect off them as `ForbiddenDestinationError`, rather than
+followed unsigned: the exchange's own headers and form body (a client secret) are credentials the guard cannot tell
+apart, and httpx2 sends the body again on a 307 or 308. A redirect from one trusted origin to another is followed. The
+hops a [`CachedTokenAuth`](auth.md#cachedtokenauth) mint yields are exchanges too, but the origin a hop addresses is
+trusted for it, since a mint takes its token host from configuration: a hop may carry the mint's credentials to the
+token endpoint its code addressed, and to the redirects that endpoint answers with on the same origin or a trusted one,
+and nowhere else.
 
-A body an auth's hook rewrote goes to a trusted origin only, for the same reason. A
+A body an auth's hook or flow rewrote goes to a trusted origin only, for the same reason. A flow that writes a
+credential into the call's body (a JSON-RPC `auth` field) has a hop that would carry it to an origin you do not trust,
+a 307's or a next page's, refused before it is sent, as `ForbiddenDestinationError`. A
 [`SigningAuth`](auth.md#signingauth)'s `sign` or a `CachedTokenAuth`'s `attach` that puts a nonce, a key, a signature
 or a token in the form makes a body the guard cannot take the credential out of. A signer signs no hop to another
 origin, and what it writes goes out on a copy of the hop it signs, so a hop there, a 307's or 308's included, carries
@@ -89,10 +95,11 @@ Every [middleware](configuration.md#middleware) declares the credentials it stam
 same way, with `credential_headers` and `credential_params`, each empty when it stamps none; `Client()` refuses one
 that does not. A middleware runs inside the transport stack, after the request hook, so
 the guard runs a second time below the last middleware, on every attempt of every hop, and removes what it declares
-from any hop not addressed to `base_url`'s origin or a trusted one. An auth flow's token host is not trusted for a
-middleware's credentials: the middleware did not choose it. A [`SigningAuth`](auth.md#signingauth) signs each attempt
-to a trusted origin below the rate budget, on a copy of the hop, and the guard runs once more on that copy, so no
-redirect carries a signature on; a hop to an untrusted origin goes out unsigned.
+from any hop not addressed to `base_url`'s origin or a trusted one. The token host a mint addresses is trusted for
+the mint's hops alone, not for a middleware's credentials: the middleware did not choose it. A
+[`SigningAuth`](auth.md#signingauth) signs each attempt to a trusted origin below the rate budget, on a copy of the
+hop, and the guard runs once more on that copy, so no redirect carries a signature on; a hop to an untrusted origin
+goes out unsigned.
 
 A credential set below every hop's guard would go wherever a hop goes, so the curl transport refuses one where it is
 built: a `CurlOpt.HTTPHEADER`, `HTTP3_HTTPHEADER`, `COOKIE`, `USERPWD`, `USERNAME`, `PASSWORD`, `XOAUTH2_BEARER` or a

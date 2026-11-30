@@ -34,7 +34,8 @@ Only what the origin itself showed:
 | a 5xx the call fetched itself, retryable or not: a 501 or 505, which the retry policy does not re-send, still means the origin could not serve the request | a 429: the origin is up and asked us to slow down, which the rate budget handles |
 | a network failure or timeout, in the send or the body read, the call's deadline cutting off an attempt on the network included, when the call first went to the network with at least half its deadline left | our own side's failures: an unencodable header, an unsupported scheme, an invalid URL, our pool running out of connections |
 | | a redirect loop past `max_redirects`: the origin answered every hop, and the loop is one URL's configuration, as a 4xx is |
-| | a failure on a hop an auth flow made to mint a credential (that is the token host's failure) |
+| | a failure on an auth flow's [exchange](auth.md#requests-of-the-flows-own), a mint's hop included, to another origin than the call's (that is the token host's failure): one to the call's own origin counts as the call's send would |
+| | an exception an auth flow's own code raises, even an `OSError` or an httpx2 error: it is the flow's, not the origin's |
 | | a cache hit, a stored 5xx, or an outcome shared from another identical request's fetch |
 | | a call its caller cancelled, a deadline passing before the request reached the network, a body over the size cap, a refused SSRF destination |
 | | a response a middleware answered itself, without sending the request, and a network error raised before the attempt reached the network: a middleware's own `httpx2.ConnectError`, a `SigningAuth.sign` that raises `OSError`, the SSRF guard's failed lookup of the call's own host over a custom transport |
@@ -46,7 +47,8 @@ A call that ends on its deadline while an attempt is on the network, waiting for
 **does** count, as a timeout: an origin that hangs is failing, and it is the deadline's timer, not httpx2's own
 timeout, that ends such a call (each attempt's timeouts are cut to the time left, but httpx2 starts each phase's clock
 later). A deadline that passes before the attempt reached the network (in a rate-budget wait, a middleware or a token
-mint), or while the auth waits for or makes a token mint (a re-mint after a 401 included), records nothing, as does a
+mint), while the auth waits for or makes a token mint (a re-mint after a 401 included), or while an auth flow's own
+code runs or its exchange is in flight, records nothing, as does a
 caller cancelling the call itself, with `asyncio.timeout` or `wait_for` around it. So does a deadline cutting off a
 call whose first send went out with less than half of it left, the rest spent on the client's own side (a rate-budget
 turn, a middleware, a token mint): the origin was given the lesser part of the deadline, so the cut says too little

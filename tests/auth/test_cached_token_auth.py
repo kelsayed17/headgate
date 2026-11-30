@@ -23,8 +23,9 @@ import httpx2
 import pytest
 
 from headgate import AuthError, Client, HttpOptions, TransportError, _auth
-from headgate._auth import AUTH_HOP, FRESH_TOKEN_S, CachedTokenAuth, Minted, failed_on_auth_hop
+from headgate._auth import AUTH_HOP, FRESH_TOKEN_S, CachedTokenAuth, Minted, hop_request
 from headgate.errors import ClientConfigurationError, ResponseParseError
+from headgate.security._credentials import Sender
 from headgate.testing import FakeTransport, Respond, TestClock, fake_network, instant_waits
 from tests.support.responses import RESPONSE
 from tests.support.tokens import TEST_BEARER, premint
@@ -683,7 +684,7 @@ class TestAMintThatYieldsRequests:
         with pytest.raises(httpx2.ConnectError) as exc:
             await client_factory(_HoppingAuth(), handle).get("/data")
 
-        assert failed_on_auth_hop(exc.value)
+        assert hop_request(exc.value) is not None
 
     async def test_the_pair_is_cached_and_concurrent_first_calls_share_one_mint(self, client_factory: _Factory) -> None:
         """Hold the lock across the hops, so concurrent first calls wait for one mint and reuse it."""
@@ -773,26 +774,28 @@ class TestASubclassMustSupplyAMint:
         assert sent.headers["Authorization"] == "Bearer tok-1"
 
 
-class TestFailedOnAuthHop:
-    """``failed_on_auth_hop`` recognizes only a request error stamped with a marked request."""
+class TestHopRequest:
+    """``hop_request`` finds the marked request a request error or a status error was raised for, and no other."""
 
-    def test_an_error_on_a_marked_request_is_an_auth_hop_failure(self) -> None:
-        """Recognize a request error whose request carries the marker."""
-        hop = httpx2.Request("GET", "https://seed.test/", extensions={AUTH_HOP: True})
+    def test_an_error_on_a_marked_request_is_an_exchanges(self) -> None:
+        """Find a request error's request, and a status error's, when it carries the marker."""
+        hop = httpx2.Request("GET", "https://seed.test/", extensions={AUTH_HOP: Sender.MINT})
+        refused = httpx2.HTTPStatusError("refused", request=hop, response=httpx2.Response(401, request=hop))
 
-        assert failed_on_auth_hop(httpx2.ConnectError("down", request=hop))
+        assert hop_request(httpx2.ConnectError("down", request=hop)) is hop
+        assert hop_request(refused) is hop
 
     def test_an_error_on_the_calls_own_request_is_not(self) -> None:
         """Charge an unmarked request's failure to its host."""
-        assert not failed_on_auth_hop(httpx2.ConnectError("down", request=_get()))
+        assert hop_request(httpx2.ConnectError("down", request=_get())) is None
 
     def test_an_error_built_without_a_request_is_not(self) -> None:
         """Treat a request error with no request attached, as a transport double may raise, as the call's own."""
-        assert not failed_on_auth_hop(httpx2.ConnectError("down"))
+        assert hop_request(httpx2.ConnectError("down")) is None
 
     def test_an_error_that_is_not_a_request_error_is_not(self) -> None:
         """Ignore exceptions httpx2 does not stamp with a request, such as a bare ``OSError``."""
-        assert not failed_on_auth_hop(OSError("reset"))
+        assert hop_request(OSError("reset")) is None
 
 
 class TestOneMint:

@@ -473,7 +473,7 @@ class _ReAuthenticates(Auth):
         request.headers["Authorization"] = "Bearer old"
         response = yield request
         if response.status_code == httpx2.codes.UNAUTHORIZED:
-            yield httpx2.Request("POST", _EXCHANGE_URL)
+            yield self.exchange(httpx2.Request("POST", _EXCHANGE_URL))
             request.headers["Authorization"] = "Bearer new"
             yield request
 
@@ -498,9 +498,16 @@ class _Rebuilds(Auth):
 
 
 def _over(network: FaultyTransport, auth: Auth, policy: CallPolicy | None = None) -> Client:
-    """Return a client with *auth* over *network*, re-sending once without waiting unless *policy* says otherwise."""
+    """Return a client with *auth* over *network*, re-sending once without waiting unless *policy* says otherwise.
+
+    It trusts the token host, so an exchange of a flow's own goes to it.
+    """
+    trusting = SecurityOptions(trusted_origins=frozenset({"https://login.example.test"}))
     return Client(
-        base_url=_BASE, auth=auth, policy=policy or CallPolicy(retry=_ONCE_MORE), http=HttpOptions(transport=network)
+        base_url=_BASE,
+        auth=auth,
+        policy=policy or CallPolicy(retry=_ONCE_MORE),
+        http=HttpOptions(transport=network, security=trusting),
     )
 
 

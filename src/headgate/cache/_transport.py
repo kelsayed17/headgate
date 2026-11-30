@@ -62,6 +62,7 @@ from headgate._core import CacheChecked, CacheOutcome, CallContext, Slot, keep_d
 from headgate.cache._credentials import CredentialScope
 from headgate.cache._policy import Partition, caches_request, stores_status
 from headgate.retry._policy import NETWORK_ERRORS, RETRY_POLICY
+from headgate.security._credentials import AUTH_HOP
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Generator
@@ -720,7 +721,9 @@ class ResilientCacheTransport(AsyncCacheTransport):
     4.4), so it is fetched fresh, never looked up or stored. **Nor is any request that reaches this layer with a body**
     (:func:`_carries_body`), whoever wrote it: one a middleware added to a GET the call sent without one is part of what
     the request asks, which its URL does not say. A stream a middleware wraps around a GET's empty body, to count what
-    it sends, is no body by itself, so that GET is cached as any is.
+    it sends, is no body by itself, so that GET is cached as any is. **Nor is an auth's exchange**
+    (:data:`~headgate.security._credentials.AUTH_HOP`, a ``CachedTokenAuth`` mint's hop included): its answer is a
+    credential, which an entry a call stored for its URL would answer stale.
     """
 
     def __init__(
@@ -753,9 +756,15 @@ class ResilientCacheTransport(AsyncCacheTransport):
             stamp_ttl(request, self._ttl, keep=True)
         context = CallContext.find(request)
         uncached = (
-            context is not None
-            and bool(context.get(UNCACHED) or context.get(HAS_BODY) or context.info.method.upper() not in _SAFE_METHODS)
-        ) or _carries_body(request)
+            (
+                context is not None
+                and bool(
+                    context.get(UNCACHED) or context.get(HAS_BODY) or context.info.method.upper() not in _SAFE_METHODS
+                )
+            )
+            or _carries_body(request)
+            or bool(request.extensions.get(AUTH_HOP))
+        )
         # A Range asks for part of a body, which no stored whole one answers and whose 206 is never stored.
         if (
             uncached

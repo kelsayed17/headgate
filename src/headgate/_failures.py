@@ -52,6 +52,7 @@ __all__ = [
     "SHAPE_ERRORS",
     "CallSite",
     "body_snippet",
+    "hop_status_error",
     "is_reader_misuse",
     "is_transient_status",
     "loggable_url",
@@ -481,30 +482,42 @@ def mint_error(exc: Exception, *, source: str, reading: httpx2.Request | None = 
     if isinstance(exc, ClientError):
         return exc
     if isinstance(exc, httpx2.HTTPStatusError):
-        resp = exc.response
-        method, log_url = _request_line(exc)
-        kind = AuthError if resp.status_code in _AUTH_STATUSES else UpstreamStatusError
-        try:
-            body = body_snippet(resp)
-        except httpx2.ResponseNotRead:  # a mint that checked the status of a streamed response before reading it
-            body = None
-        should = _should_retry(resp, _MINT_JUDGE)
-        return kind(
-            f"token mint failed for {method} {log_url}",
-            status_code=resp.status_code,
-            body=body,
-            source=source,
-            method=method,
-            url=log_url,
-            retryable=resp.status_code in _MINT_JUDGE.statuses if should is None else should,
-            retry_after=retry_after_of(resp),
-        )
+        return hop_status_error(exc, source=source)
     if isinstance(exc, httpx2.HTTPError | OSError):
         method, log_url = _request_line(exc)
         return transport_error(exc, CallSite(source, method, f"{log_url} (token mint)"))
     if isinstance(exc, SHAPE_ERRORS + _MISREAD_RESPONSE_ERRORS) and not is_reader_misuse(exc):
         return _unreadable_token_response(exc, source, reading)
     return exc
+
+
+def hop_status_error(exc: httpx2.HTTPStatusError, *, source: str, what: str = "token mint") -> UpstreamStatusError:
+    """Return the status ladder's error for a ``raise_for_status()`` on a token endpoint's answer: a mint's, *what*.
+
+    ``AuthError`` for 401/403, ``UpstreamStatusError`` otherwise, named ``{what} failed for POST <url>`` and for
+    *source*, the auth class. Nothing of the call was sent, or the server refused it with the 401 the flow mints again
+    after, so it is retryable when the default retry policy would re-send the status: as the endpoint's
+    ``x-should-retry`` on it says, read as the policy reads it, else for one of its ``statuses``. Its ``retry_after`` is
+    a 429's or a 503's ``retry-after-ms`` or ``Retry-After``.
+    """
+    resp = exc.response
+    method, log_url = _request_line(exc)
+    kind = AuthError if resp.status_code in _AUTH_STATUSES else UpstreamStatusError
+    try:
+        body = body_snippet(resp)
+    except httpx2.ResponseNotRead:  # a mint that checked the status of a streamed response before reading it
+        body = None
+    should = _should_retry(resp, _MINT_JUDGE)
+    return kind(
+        f"{what} failed for {method} {log_url}",
+        status_code=resp.status_code,
+        body=body,
+        source=source,
+        method=method,
+        url=log_url,
+        retryable=resp.status_code in _MINT_JUDGE.statuses if should is None else should,
+        retry_after=retry_after_of(resp),
+    )
 
 
 def _unreadable_token_response(exc: Exception, source: str, reading: httpx2.Request | None) -> ResponseParseError:

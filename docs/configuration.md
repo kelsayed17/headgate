@@ -304,10 +304,11 @@ leaves it out (see [partitions](caching.md#partitions)). An auth subclasses [`he
 A middleware reads its call through `headgate.call_view(request)`, a `headgate.events.CallView` taken when asked: its
 `call`, the call's `CallInfo` (method, URL, absolute URL and `template`, the same record events carry), its `attempt` (1 on the first send,
 2 on the first retry or hedge) and the seconds `remaining` before its deadline, or `None` without one. It returns
-`None` for a request no client call built. A request a `CachedTokenAuth`'s `mint` yields goes through the middleware
-too, as every request the client sends does, and its view is the hop's own: its `call` names the hop's method and URL,
-and `remaining` is `None`, though the hop's timeouts are still cut to what the call's deadline leaves. No observer sees
-an event for a hop: its time is part of the call's.
+`None` for a request no client call built. An auth flow's [exchange](auth.md#requests-of-the-flows-own), a request a
+`CachedTokenAuth`'s `mint` yields included, goes through the middleware too, as every request the client sends does,
+and its view is the exchange's own: its `call` names the exchange's method and URL, with no template, its `attempt`
+counts the exchange's sends, and `remaining` is `None`, though the exchange's timeouts are still cut to what the call's
+deadline leaves. No observer sees an event for an exchange: its time is part of the call's.
 
 <!-- docs-test: run -->
 ```python

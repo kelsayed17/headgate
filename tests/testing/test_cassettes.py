@@ -8,8 +8,9 @@ network here is an ``httpx2.MockTransport`` and every send that reaches it is re
 skips. The filter's vcrpy configuration alone does it all, as an SDK's tests set it up, since they cannot add
 middleware to the client the SDK builds; as the client's middleware too, it does the same.
 
-A ``CachedTokenAuth``'s mint, whatever it sends, is never recorded, since its auth can be seeded when replaying. A
-request an auth of one's own sends, its own token exchange included, is recorded as it is sent, and replays.
+A ``CachedTokenAuth``'s mint, whatever it sends, is never recorded, since its auth can be seeded when replaying, and
+neither is what an auth flow's own code sends. An exchange a flow marks fails a recording and a replay alike: a
+cassette holds the API's calls, made under an auth that sends no exchange.
 """
 
 from __future__ import annotations
@@ -21,8 +22,19 @@ import httpx2
 import pytest
 import vcr
 
-from headgate import Auth, CachedTokenAuth, CallPolicy, Client, HttpOptions, Minted, Rate, as_bytes
-from headgate.testing import CassetteFilter
+from headgate import (
+    Auth,
+    BearerAuth,
+    CachedTokenAuth,
+    CallPolicy,
+    Client,
+    HttpOptions,
+    Minted,
+    Rate,
+    SecurityOptions,
+    as_bytes,
+)
+from headgate.testing import CassetteFilter, RecordedRequest
 from tests.support.tokens import premint
 
 if TYPE_CHECKING:
@@ -30,7 +42,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _BASE = "https://api.example.test"
-_MINT_URL = "https://auth.example.test/token"
+_MINT_ORIGIN = "https://auth.example.test"
+_MINT_URL = f"{_MINT_ORIGIN}/token"
 
 #: The secrets the exchange involves: the long-lived key the mint sends, the token it returns, the session cookie.
 _API_KEY = "long-lived-api-key"
@@ -66,8 +79,8 @@ class _VendorMint(CachedTokenAuth):
         yield Minted(response.json()["token"], 3600.0)
 
 
-class _ExchangingAuth(Auth):
-    """An auth of one's own whose flow makes its own token exchange, from the API key in its body, as the mint does."""
+class _Own(Auth):
+    """An auth of one's own that sets ``Authorization``; each subclass writes its flow."""
 
     credential_headers: ClassVar = frozenset({"authorization"})
     credential_params: ClassVar = frozenset[str]()
@@ -76,28 +89,53 @@ class _ExchangingAuth(Auth):
     def credential_identity(self) -> bytes:
         return _API_KEY.encode()
 
+
+class _ExchangingAuth(_Own):
+    """An auth of one's own whose flow makes its own token exchange, from the API key in its body, as the mint does."""
+
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
-        response = yield httpx2.Request("POST", _MINT_URL, json={"api_key": _API_KEY})
-        await response.aread()
+        response = yield self.exchange(httpx2.Request("POST", _MINT_URL, json={"api_key": _API_KEY}))
         request.headers["Authorization"] = f"Bearer {response.json()['token']}"
         yield request
 
 
-class _Rebuilds(Auth):
-    """An auth of one's own whose flow sends a copy of the call's request it built, without the call's extensions."""
-
-    credential_headers: ClassVar = frozenset({"authorization"})
-    credential_params: ClassVar = frozenset[str]()
+class _LogsIn(_Own):
+    """An auth of one's own that logs in to the call's own URL with a password, as a JSON-RPC API takes it."""
 
     @override
-    def credential_identity(self) -> bytes:
-        return b"static-value"
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        login = {"method": "user.login", "params": {"password": _API_KEY}}
+        response = yield self.exchange(httpx2.Request("POST", request.url, json=login))
+        request.headers["Authorization"] = f"Bearer {response.json()['token']}"
+        yield request
+
+
+class _VendorInTheFlow(_Own):
+    """An auth of one's own whose flow gets its token from a vendor library, which sends through a client of its own."""
+
+    def __init__(self, network: Callable[[httpx2.Request], httpx2.Response]) -> None:
+        """Have the vendor send over *network*."""
+        self._network = network
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(self._network)) as vendor:
+            response = await vendor.post(_MINT_URL, json={"api_key": _API_KEY})
+        request.headers["Authorization"] = f"Bearer {response.json()['token']}"
+        yield request
+
+
+class _Rebuilds(_Own):
+    """An auth of one's own whose flow sends a copy of the call's request it built, with the call's extensions."""
 
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         headers = {**request.headers, "Authorization": "Bearer static-value"}
-        yield httpx2.Request(request.method, request.url, headers=headers, content=request.content)
+        extensions = request.extensions
+        yield httpx2.Request(
+            request.method, request.url, headers=headers, content=request.content, extensions=extensions
+        )
 
 
 def _network(request: httpx2.Request) -> httpx2.Response:
@@ -119,7 +157,8 @@ def _client(auth: Auth, cassettes: CassetteFilter, network: httpx2.MockTransport
         base_url=_BASE,
         policy=CallPolicy(rate=Rate.per_second(1000)),
         auth=auth,
-        http=HttpOptions(transport=network),
+        # The token host is trusted, so an exchange reaches the recorder rather than being refused for its origin.
+        http=HttpOptions(transport=network, security=SecurityOptions(trusted_origins=frozenset({_MINT_ORIGIN}))),
         middleware=(cassettes,) if middleware else (),
     )
 
@@ -158,10 +197,7 @@ async def test_a_cassette_holds_the_call_and_no_credential(
 
 
 async def test_a_flows_rebuild_of_the_calls_request_is_recorded_as_the_call(tmp_path: Path) -> None:
-    """Record a request a flow built in the call's place, without the call's extensions, as the call it is.
-
-    It was taken for the flow's own token exchange and left out of the cassette.
-    """
+    """Record a request a flow built in the call's place, with the call's extensions, as the call it is."""
     recorded = await _record(tmp_path / "call.yaml", _Rebuilds())
 
     assert f"{_BASE}/data" in recorded
@@ -184,19 +220,103 @@ async def test_a_cassette_replays_without_the_network(tmp_path: Path) -> None:
     assert replayed == _BODY
 
 
-@pytest.mark.parametrize("replaying", [False, True])
-async def test_an_auths_own_exchange_is_recorded_as_sent_and_replays(tmp_path: Path, *, replaying: bool) -> None:
-    """Record an auth's own token exchange as it was sent, and replay it, then the call, without the network.
+@_SET_UPS
+@pytest.mark.parametrize("replaying", [False, True], ids=["recording", "replaying"])
+@pytest.mark.parametrize("auth", [_ExchangingAuth, _LogsIn], ids=["a-token-exchange", "a-login-to-the-calls-url"])
+async def test_an_exchange_fails_a_recording_and_a_replay(
+    tmp_path: Path, auth: Callable[[], Auth], *, replaying: bool, middleware: bool
+) -> None:
+    """Refuse an exchange under a cassette before vcrpy sends it on, recording or replaying, naming the recipe.
 
-    Its auth has nothing to seed, so a replaying filter does not refuse it as it refuses a mint.
+    It was recorded as it was sent, its secret in its body and the token in its answer; left out of the cassette, a
+    replay would send it to the network. No replay can serve it, so a cassette is made under an auth that sends none.
     """
     cassette = tmp_path / "call.yaml"
-    assert _MINT_URL in await _record(cassette, _ExchangingAuth())
+    filtered = CassetteFilter(auths=(auth(),), replaying=replaying)
+    sent: list[httpx2.Request] = []
+    with vcr.VCR(**filtered.vcr_config()).use_cassette(str(cassette), record_mode="none" if replaying else "all"):
+        network = httpx2.MockTransport(lambda request: sent.append(request) or _network(request))
+        client = _client(auth(), filtered, network, middleware=middleware)
+        with pytest.raises(AssertionError, match=r"an exchange .* is never recorded.*BearerAuth"):
+            await client.get("data", expect=as_bytes)
 
-    filtered = CassetteFilter(auths=(_ExchangingAuth(),), replaying=replaying)
-    with vcr.VCR(**filtered.vcr_config()).use_cassette(str(cassette), record_mode="none"):
-        client = _client(_ExchangingAuth(), filtered, httpx2.MockTransport(_refuse), middleware=False)
-        assert await client.get("data", expect=as_bytes) == _BODY
+    assert sent == []
+    recorded = await asyncio.to_thread(cassette.read_text, encoding="utf-8") if cassette.exists() else ""
+    assert _API_KEY not in recorded
+    assert _MINTED not in recorded
+
+
+async def test_a_flows_own_code_is_left_out_of_the_cassette(tmp_path: Path) -> None:
+    """Leave out what a vendor library sends from inside a flow, as a mint's vendor request, and record the call after.
+
+    It was recorded, the key in its body and the token in its answer. A replaying filter refuses it, as it refuses a
+    mint it sees, before vcrpy sends it on.
+    """
+    cassette = tmp_path / "call.yaml"
+    recorded = await _record(cassette, _VendorInTheFlow(_network))
+
+    assert f"{_BASE}/data" in recorded
+    for secret in (_API_KEY, _MINTED, _MINT_URL):
+        assert secret not in recorded
+
+    replaying = CassetteFilter(auths=(_VendorInTheFlow(_refuse),), replaying=True)
+    with vcr.VCR(**replaying.vcr_config()).use_cassette(str(cassette), record_mode="none"):
+        client = _client(_VendorInTheFlow(_refuse), replaying, httpx2.MockTransport(_refuse), middleware=False)
+        with pytest.raises(AssertionError, match=r"an auth flow's own code .* is never recorded"):
+            await client.get("data", expect=as_bytes)
+
+
+class _Recorded:
+    """The part of a vcrpy request the filter reads: its URI."""
+
+    def __init__(self, uri: str) -> None:
+        """Stand for a request to *uri*."""
+        self.uri = uri
+
+
+async def test_the_mark_ends_with_the_exchange() -> None:
+    """Mark an exchange for a recorder's hooks while it is sent, and not the call's request after it.
+
+    A recorder of the test's own asks the filter's hook about each send as vcrpy does: the call goes on recorded.
+    """
+    hook = CassetteFilter().before_record_request
+    seen: list[tuple[str, str]] = []
+
+    def network(request: httpx2.Request) -> httpx2.Response:
+        recorded: RecordedRequest = _Recorded(str(request.url))
+        try:
+            outcome = "recorded" if hook(recorded) is not None else "left out"
+        except AssertionError:
+            outcome = "refused"
+        seen.append((str(request.url), outcome))
+        return _network(request)
+
+    client = _client(_ExchangingAuth(), CassetteFilter(), httpx2.MockTransport(network), middleware=False)
+    async with client:
+        await client.get("data", expect=as_bytes)
+
+    assert seen == [(_MINT_URL, "refused"), (f"{_BASE}/data", "recorded")]
+
+
+async def test_a_replay_under_an_auth_that_sends_no_exchange(tmp_path: Path) -> None:
+    """Record under a bearer held beforehand, and replay under any, as the testing guide's recipe does.
+
+    The flow that exchanges fails the recording, naming the recipe; the bearer makes the cassette, which replays.
+    """
+    cassette = tmp_path / "call.yaml"
+    with pytest.raises(AssertionError, match=r"BearerAuth"):
+        await _record(cassette, _ExchangingAuth())
+
+    recorder = vcr.VCR(**CassetteFilter(auths=(BearerAuth("obtained-beforehand"),), replaying=True).vcr_config())
+    with recorder.use_cassette(str(cassette), record_mode="all"):
+        live = _client(
+            BearerAuth("obtained-beforehand"), CassetteFilter(), httpx2.MockTransport(_network), middleware=False
+        )
+        assert await live.get("data", expect=as_bytes) == _BODY
+    with recorder.use_cassette(str(cassette), record_mode="none"):
+        replay = _client(BearerAuth("test-token"), CassetteFilter(), httpx2.MockTransport(_refuse), middleware=False)
+        assert await replay.get("data", expect=as_bytes) == _BODY
+    assert "obtained-beforehand" not in await asyncio.to_thread(cassette.read_text, encoding="utf-8")
 
 
 @_SET_UPS

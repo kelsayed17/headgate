@@ -375,11 +375,27 @@ response is a credential and the request carries the secret: the auth marks what
 configuration alone does all of it, so a client an SDK builds is tested as it is, with no middleware of the filter's;
 giving the filter to the client as `middleware=(CASSETTES,)` too, as earlier releases needed, still works.
 
-A request an auth of your own sends, its own token exchange included, is recorded as it is sent: its body and its
-answer, a client secret and a token in them, go into the cassette, and only the names filtered above are taken out. To
-keep a real secret out, record with the auth swapped for one that sends no exchange, such as a `BearerAuth` holding a
-token obtained beforehand, or write the exchange as a `CachedTokenAuth`, whose mint the filter leaves out and a replay
-seeds.
+An [exchange](auth.md#requests-of-the-flows-own) an auth of your own sends is never recorded: the filter refuses it,
+recording or replaying, with an `AssertionError` before vcrpy sends it on, since its secret and its token may not go
+into a cassette, and no replay could then serve it. What a vendor library sends from inside your flow, through a
+client of its own, is left out as a mint's vendor request is: a replay's filter built with `replaying=True` fails
+it, where without that the replay sends it on to the network. A cassette holds the API's calls, so record and replay
+them under an auth that sends no exchange:
+
+<!-- docs-test: run -->
+```python
+import os
+
+from headgate import BearerAuth
+from headgate.testing import CassetteFilter
+
+# Record with a token obtained beforehand, replay with any: the filter takes Authorization out of the cassette,
+# and vcrpy matches requests without it. An exchange, or a mint when replaying, fails the test.
+auth = BearerAuth(os.environ.get("REGISTRY_TOKEN", "test-token"))
+CASSETTES = CassetteFilter(auths=(auth,), replaying=True)
+```
+
+The flow's exchange itself is tested against a [`FakeTransport`](#faketransport), which records nothing.
 
 A mint is not recorded, so it cannot be replayed: when replaying, seed the auth with a token
 (`auth.seed(Minted("test-token", 3600))`), and build the replay's filter with `replaying=True`, as
