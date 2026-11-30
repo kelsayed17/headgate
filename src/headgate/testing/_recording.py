@@ -13,11 +13,14 @@ code sends through a client of its own, which the client marks for as long as ei
 answer. A request an auth flow marks as its own (``Auth.own_request``) is refused, recording or replaying, before vcrpy
 sends it on: no replay can serve it, so a cassette holds the API's calls, made under an auth that sends none.
 
-The recipe, with pytest-recording, whose ``record_mode`` fixture says whether the run replays (its default)::
+The recipe, with pytest-recording, whose fixtures say whether vcrpy replays the test's cassette: under
+``--record-mode=none``, its default, and under ``once`` when the cassette exists::
 
-    @pytest.fixture(scope="module")
-    def vcr_config(record_mode: str) -> dict[str, object]:
-        return CassetteFilter(auths=(my_auth,), replaying=record_mode == "none").vcr_config()
+    @pytest.fixture
+    def vcr_config(record_mode: str, vcr_cassette_dir: str, default_cassette_name: str) -> dict[str, object]:
+        recorded = Path(vcr_cassette_dir, f"{default_cassette_name}.yaml").exists()
+        replaying = record_mode == "none" or (record_mode == "once" and recorded)
+        return CassetteFilter(auths=(my_auth,), replaying=replaying).vcr_config()
 
 The configuration alone does it, so a client an SDK builds is tested as it is, with no middleware of the filter's. A
 skipped mint is not replayed, so seed the auth with a token when replaying (``CachedTokenAuth.seed``), and build the

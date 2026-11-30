@@ -343,11 +343,12 @@ async def test_a_mint_hops_redirect_off_its_origin_is_refused(target: str) -> No
 class _ExchangingAuth(Auth):
     """An auth of one's own whose flow sends a client secret, in two headers and the form, to a token host first.
 
-    The host is the flow's to choose, and may be one the server named (a 401's ``Bearer realm``), never vetted.
+    The host is the flow's to choose, which its auth declares (``own_request_origins``), not the client's to trust.
     """
 
     credential_headers: ClassVar = frozenset({"authorization", "x-client-secret"})
     credential_params: ClassVar = frozenset[str]()
+    own_request_origins: ClassVar = frozenset({"https://login.example"})
 
     @override
     def credential_identity(self) -> bytes:
@@ -368,7 +369,7 @@ class _ExchangingAuth(Auth):
 
 
 async def test_an_auths_own_request_carries_its_credentials_to_its_own_origin() -> None:
-    """Send an own request's credentials to the origin it is addressed to, which the client need not trust.
+    """Send an own request's credentials to the origin it is addressed to, which its auth declares and no one trusts.
 
     It is trusted there for what its flow put on it, as a mint's hop is at its token host: the call's own credentials
     still go only to the trusted origins.

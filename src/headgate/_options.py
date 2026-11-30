@@ -43,6 +43,7 @@ from headgate._core import (
     check_not_letters,
     check_number,
     check_options,
+    named,
     origin_of,
     origin_text,
     path_has_fragment,
@@ -611,17 +612,33 @@ def check_base_url(base_url: str) -> None:
 _PAST_HOST: Final = re.compile(r"^((?>(?:[^/?#]*:)?(?://)?)[^/?#]*[/?#]).+", re.DOTALL)
 
 
-def _normalized_origin(text: str) -> str:
-    """Return *text*, an ``http(s)://host[:port]`` origin, normalized; ``ValueError`` for anything else."""
+def _normalized_origin(text: str, *, what: str = "trusted origin") -> str:
+    """Return *text*, an ``http(s)://host[:port]`` origin, normalized; ``ValueError`` naming *what* for any other."""
     try:
         url = httpx2.URL(text)
     except httpx2.InvalidURL:
         url = None
     if url is None or not _is_bare_origin(url):
         shown = repr(shorten(_PAST_HOST.sub(r"\g<1>…", hide_userinfo(str(text)), count=1)))
-        msg = f"trusted origin must be an http(s) origin such as 'https://host[:port]' (got {shown})"
+        msg = f"{what} must be an http(s) origin such as 'https://host[:port]' (got {shown})"
         raise ValueError(msg)
     return origin_text(origin_of(url))
+
+
+def declared_origins(owner: str, declared: object) -> frozenset[str]:
+    """Return *declared*, an auth's ``own_request_origins``, each checked and normalized as a trusted origin is.
+
+    :raises TypeError: for anything but a ``frozenset`` of ``str``, naming *owner*'s attribute.
+    :raises ValueError: for an entry that is no ``http(s)://host[:port]`` origin, naming the attribute.
+    """
+    attribute = f"{owner}.own_request_origins"
+    if not (isinstance(declared, frozenset) and all(isinstance(origin, str) for origin in declared)):
+        msg = (
+            f"{attribute} must be a frozenset of origins as text, such as frozenset({{'https://auth.example'}}) (got "
+            f"{named(declared)})"
+        )
+        raise TypeError(msg)
+    return frozenset(_normalized_origin(origin, what=f"an entry of {attribute}") for origin in declared)
 
 
 #: What a proxy URL's error calls a URL httpx2 cannot parse, or one with no scheme, or a scheme without its ``//``.
@@ -813,6 +830,18 @@ class _Headers(Mapping[str, str]):
     @override
     def __repr__(self) -> str:
         return repr(self._headers)
+
+    def copy(self) -> dict[str, str]:
+        """Return the headers as a new ``dict``, as a ``mappingproxy``'s ``copy()`` did."""
+        return dict(self._headers)
+
+    def __or__(self, other: Mapping[str, str]) -> dict[str, str]:
+        """Return these headers merged with *other*'s as a new ``dict``, *other*'s winning a clash, as ``dict`` does."""
+        return {**self._headers, **other}
+
+    def __ror__(self, other: Mapping[str, str]) -> dict[str, str]:
+        """Return *other*'s headers merged with these as a new ``dict``, these winning a clash, as ``dict`` does."""
+        return {**other, **self._headers}
 
 
 @final

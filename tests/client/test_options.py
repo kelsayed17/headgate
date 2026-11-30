@@ -54,7 +54,7 @@ from tests.support.wire import Script
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator, Mapping
     from pathlib import Path
-    from types import CoroutineType
+    from types import CoroutineType, MappingProxyType
 
 
 _RATE = Rate.per_second(1000)
@@ -287,6 +287,23 @@ def test_http_options_copy_deep_copy_and_pickle_with_their_headers(headers: Mapp
     assert dataclasses.asdict(options)["headers"] == dict(headers)
     assert dataclasses.replace(options, max_redirects=2).headers == dict(headers)
     assert repr(options.headers) == repr(dict(headers))
+
+
+def test_http_options_headers_merge_and_copy_into_a_dict() -> None:
+    """Merge the options' headers with ``|`` on either side, and copy them, into a new ``dict``, as 0.16.0's did.
+
+    They were a ``mappingproxy``, whose ``|`` and ``copy()`` a read-only mapping of the options' own lost, so
+    ``HttpOptions(headers=base.headers | {...})`` raised ``TypeError``.
+    """
+    base = HttpOptions(headers={"X-Client-Id": "abc"})
+    headers = cast("MappingProxyType[str, str]", base.headers)  # 0.16.0's type, whose | and copy() it keeps
+    merged = headers | {"X-Extra": "1"}
+    assert (merged, type(merged)) == ({"X-Client-Id": "abc", "X-Extra": "1"}, dict)
+    assert {"X-Client-Id": "x", "X-Extra": "1"} | headers == {"X-Client-Id": "abc", "X-Extra": "1"}
+    copied = headers.copy()
+    copied["X-Extra"] = "1"
+    assert (type(copied), base.headers) == (dict, {"X-Client-Id": "abc"})
+    assert HttpOptions(headers=headers | {"X-Extra": "1"}).headers == merged
 
 
 # --- What reaches httpx2 ---

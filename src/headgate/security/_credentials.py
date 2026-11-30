@@ -31,10 +31,13 @@ those names that the call set itself is removed too, since nothing on the reques
 meant for another origin needs that origin in ``trusted_origins``.
 
 **An auth's own requests** (one an auth flow marks with ``Auth.own_request``, and each hop a
-:class:`~headgate.CachedTokenAuth` mint yields, marked :data:`AUTH_HOP`) are trusted at the origin each was addressed
-to (:data:`CHAIN_ORIGIN`), for itself alone: it carries there what its auth put on it, in its headers, its query and
-its body, and nothing anyone else stamped, so a middleware's credentials, and what it copied of the call's headers
-(:data:`COPIED_HEADERS`: the client's, the view's, the call's own), are withheld there unless that origin is trusted.
+:class:`~headgate.CachedTokenAuth` mint yields, marked :data:`AUTH_HOP`) go where their auth addresses them: a flow's
+only to ``base_url``'s origin, a trusted one, or one its auth declares (``Auth.own_request_origins``), since a server
+may have named any other, and a mint's to the token host its mint was configured with. Each is trusted at the origin
+it was addressed to (:data:`CHAIN_ORIGIN`), for itself alone: it carries there what its auth put on it, in its headers,
+its query and its body, and nothing anyone else stamped, so a middleware's credentials, and what it carries with the
+call's values (:data:`COPIED_HEADERS`: of a flow's, a copy of the client's, the view's, the call's own headers; of a
+mint's hop, the call's credentials), are withheld there unless that origin is trusted.
 A redirect off that origin is refused as :class:`~headgate.errors.ForbiddenDestinationError` before it is sent, a
 trusted origin's included, rather than followed with what the guard cannot tell apart from the rest of the request (a
 client secret in a header of the auth's own, or in the form body, which httpx2 sends again on a 307 or 308): the
@@ -85,6 +88,7 @@ if TYPE_CHECKING:
     from headgate._options import HttpOptions
 
 __all__ = [
+    "ALWAYS_WITHHELD",
     "AUTH_HOP",
     "AUTH_SENDING",
     "CHAIN_ORIGIN",
@@ -131,8 +135,8 @@ AUTH_SENDING: Final = ContextVar[Sender | None]("headgate_auth_sending", default
 CHAIN_ORIGIN: Final = "headgate.chain_origin"
 
 #: The request extension naming the headers (lower case) an auth's own request carries with the call's values, as a
-#: copy of the call's headers does: what the client, a view, the call or the auth set for the call, which the guard
-#: withholds at the request's own origin unless it is trusted.
+#: copy of the call's headers does: what the client, a view, the call or the auth set for the call (of a mint's hop,
+#: the call's credentials alone), which the guard withholds at the request's own origin unless it is trusted.
 COPIED_HEADERS: Final = "headgate.copied_headers"
 
 #: The request extension naming the hook (``Class.hook``) that rewrote a request's body, which may hold the credential
@@ -141,7 +145,7 @@ COPIED_HEADERS: Final = "headgate.copied_headers"
 BODY_STAMPED: Final = "headgate.body_stamped"
 
 #: The headers withheld from an untrusted origin whatever the client's auth declares.
-_ALWAYS_WITHHELD: Final = frozenset({"authorization", "proxy-authorization", "cookie"})
+ALWAYS_WITHHELD: Final = frozenset({"authorization", "proxy-authorization", "cookie"})
 
 
 def check_declarations(owner: str, **declared: object) -> None:
@@ -173,6 +177,7 @@ class CredentialGuard:
         "_headers",
         "_middleware_headers",
         "_middleware_params",
+        "_own_request_origins",
         "_params",
         "_sets_host",
         "_source",
@@ -187,6 +192,7 @@ class CredentialGuard:
         http: HttpOptions,
         middleware: Sequence[Middleware] = (),
         cookie_jar: CookieJar | None,
+        own_request_origins: frozenset[str] = frozenset(),
     ) -> None:
         """Trust *base_url*'s origin and *http*'s ``trusted_origins``; withhold what *auth*, *http*, *middleware* carry.
 
@@ -199,7 +205,7 @@ class CredentialGuard:
         :raises TypeError: for an *auth* whose declarations are not frozensets of names.
         :raises ValueError: for an *auth* that declares a header that is never a credential.
         """
-        headers = set(_ALWAYS_WITHHELD)
+        headers = set(ALWAYS_WITHHELD)
         headers.update({name.lower() for name in http.headers} - UNDECLARABLE)
         params = frozenset[str]()
         if auth is not None:
@@ -220,6 +226,7 @@ class CredentialGuard:
         register_secret_params(params | self._middleware_params)
         trusted = (httpx2.Origin(origin) for origin in http.security.trusted_origins)
         self._trusted = frozenset({base_url.origin, *trusted})
+        self._own_request_origins = frozenset(httpx2.Origin(origin) for origin in own_request_origins)
         self._source = "auth" if auth is None else type(auth).__name__
 
     def trusts(self, request: httpx2.Request) -> bool:
@@ -235,26 +242,42 @@ class CredentialGuard:
         return origin in self._trusted
 
     def _hold(self, request: httpx2.Request) -> None:
-        """Refuse an auth's own request redirected off the origin it was addressed to, before it is sent.
+        """Refuse an auth's own request off the origins it may go to, before it is sent.
 
-        :raises ForbiddenDestinationError: named for the auth and the redirected request, as the request's other
-            failures are, a trusted origin included: the trusted origins are trusted with the call's credentials, not
-            with what an auth's own request carries.
+        Every one is held to the origin it was addressed to, so a redirect off it is refused, a trusted origin's
+        included: the trusted origins are trusted with the call's credentials, not with what an auth's own request
+        carries. A flow's own request (``OWN``) is addressed only to ``base_url``'s origin, a trusted one, or one its
+        auth declares (``own_request_origins``), since a server may have named any other; a mint's hop goes to the
+        token host its mint was configured with, which needs no declaration.
+
+        :raises ForbiddenDestinationError: named for the auth and the request, as the request's other failures are,
+            its URL with every query value redacted.
         """
         sender = request.extensions.get(AUTH_HOP)
-        chain, here = request.extensions.get(CHAIN_ORIGIN), origin_text(request.url.origin)
-        if not isinstance(sender, Sender) or chain == here:
+        if not isinstance(sender, Sender):
             return
-        follow = "A mint" if sender is Sender.MINT else "A flow"
-        mark = "" if sender is Sender.MINT else ", marked with self.own_request(request)"
-        url = f"{sanitize_url(str(request.url), every_value=True)} ({sender.value})"
-        msg = (
-            f"{request.method} {url}: refused to follow a redirect from {chain}: a request an auth sends of its own "
-            f"carries what it holds (its headers and body) only to the origin it was addressed to. {follow} that means "
-            f"to go there yields that request itself{mark}"
-        )
+        chain, here = request.extensions.get(CHAIN_ORIGIN), origin_text(request.url.origin)
         source = str(request.extensions.get(SENT_BY, self._source))
-        raise ForbiddenDestinationError(msg, source=source, method=request.method, url=url)
+        url = f"{sanitize_url(str(request.url), every_value=True)} ({sender.value})"
+        if chain != here:
+            follow = "A mint" if sender is Sender.MINT else "A flow"
+            mark = "" if sender is Sender.MINT else ", marked with self.own_request(request)"
+            msg = (
+                f"{request.method} {url}: refused to follow a redirect from {chain}: a request an auth sends of its "
+                f"own carries what it holds (its headers and body) only to the origin it was addressed to. {follow} "
+                "that means to go there makes the call with follow_redirects=False, which hands it the redirect, and "
+                f"yields the redirected request itself{mark}"
+            )
+            raise ForbiddenDestinationError(msg, source=source, method=request.method, url=url)
+        origin = request.url.origin
+        if sender is Sender.OWN and not (origin in self._trusted or origin in self._own_request_origins):
+            msg = (
+                f"{request.method} {url}: refused to send it to {here}, which the client does not trust and "
+                f"{source} does not declare: a server may have named it (a 401's realm, a next page's URL), and a "
+                f"request of the flow's own carries the auth's credential there. Add {here} to "
+                f"{source}.own_request_origins if the request is meant for it"
+            )
+            raise ForbiddenDestinationError(msg, source=source, method=request.method, url=url)
 
     async def __call__(self, request: httpx2.Request) -> None:
         """Remove the credentials from *request* unless it is addressed to a trusted origin.
@@ -262,8 +285,9 @@ class CredentialGuard:
         The middleware's are removed unless the origin is ``base_url``'s or a trusted one. An auth's own request at the
         origin it was addressed to keeps what its auth put on it, and loses what it copied of the call's headers.
 
-        :raises ForbiddenDestinationError: for an auth's own request redirected off the origin it was addressed to, and
-            for a hop to an origin it does not trust that carries a body an auth's hook or flow wrote.
+        :raises ForbiddenDestinationError: for a flow's own request to an origin neither trusted nor declared, for an
+            auth's own request redirected off the origin it was addressed to, and for a hop to an origin it does not
+            trust that carries a body an auth's hook or flow wrote.
         """
         self._hold(request)
         origin = request.url.origin

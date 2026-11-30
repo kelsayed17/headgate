@@ -1,8 +1,9 @@
 # Changelog
 
-All notable changes to headgate are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor release may
-change the public API; such changes are listed under **Changed** and **Removed** with what to write instead.
+All notable changes to headgate are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor release may change the public API; such
+changes are listed under **Changed** and **Removed** with what to write instead.
 
 ## [Unreleased]
 
@@ -23,14 +24,16 @@ change the public API; such changes are listed under **Changed** and **Removed**
   body) followed a redirect or a next page anywhere; its query, a key under a name no secret-name list holds, was shown
   in clear in httpx2's log line and in its errors, as a `CachedTokenAuth` mint's hop's was; and a `CassetteFilter`
   recorded it, its secret and its token, and what a vendor library sent from inside the flow. A flow now marks its own
-  requests with `Auth.own_request`: such a request is trusted at the origin it is addressed to, for what the flow put on
-  it alone, as a mint's hop is, so what it copied of the call's headers is withheld there unless that origin is trusted,
-  one carrying a credential of the call's is refused unless that origin is trusted with the call's credentials, and a
-  redirect off that origin is refused; its URL is shown with every query value redacted, a mint's hop's too; and it
-  never reaches a cassette. A body the flow writes goes only to trusted origins, and what the flow's own code sends
-  through a client of its own is left out of a recording. A request built with the call's extensions is the call's, so
-  one of the flow's own so built is marked too. A cassette recorded before holds these: re-record it, and rotate the
-  secrets it holds.
+  requests with `Auth.own_request`: such a request goes only to `base_url`'s origin, a trusted one, or one its auth
+  declares in `Auth.own_request_origins`, so a realm a server names elsewhere is refused before anything is sent there;
+  at the origin it goes to it is trusted for what the flow put on it alone, as a mint's hop is, so what it carries with
+  the call's values is withheld there unless that origin is trusted; one carrying a credential of the call's is refused
+  unless that origin is trusted with the call's credentials, and one carrying the call's `Cookie` at any origin but the
+  call's own; a redirect off that origin is refused; its URL is shown with every query value redacted, a mint's hop's
+  too; and it never reaches a cassette. A body the flow writes goes only to trusted origins, and what the flow's own
+  code sends through a client of its own is left out of a recording. A request built with the call's extensions is the
+  call's, so one of the flow's own so built is marked too. A cassette recorded before holds these: re-record it, and
+  rotate the secrets it holds.
 
 ### Added
 
@@ -54,6 +57,12 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `Transfer-Encoding` that does not frame the request's own body (one copied from the call's headers), and in a
   `CachedTokenAuth`'s `mint`, whose every request is its own already; and `ValueError` for a relative URL, since an own
   request is sent as it is, not joined onto `base_url`. Under a bare `httpx2.AsyncClient` nothing reads the mark.
+- `Auth.own_request_origins`, the origins an auth's own requests may go to besides `base_url`'s and the trusted ones:
+  a `frozenset` of origins, written as `SecurityOptions(trusted_origins=)` takes them
+  (`"https://auth.registry.example"`), as a class attribute or a property, `frozenset()` unless an auth says otherwise.
+  It is read and checked where the client is built: anything but a `frozenset` of `str` raises `TypeError`, and an
+  entry that is no http(s) origin `ValueError`, each naming the auth's attribute. A `CachedTokenAuth` mint's hops need
+  none.
 
 ### Changed
 
@@ -124,20 +133,31 @@ change the public API; such changes are listed under **Changed** and **Removed**
   bytes: a rebuild that keeps the call's body as it was, and the caller's own upload the flow only read (a body-hash
   signature's `await request.aread()`, or `requires_request_body = True`), is not held so, and follows the API's 307
   to a storage origin. Trust the origin if the credential in the body is meant for it.
-- A request of a flow's own needs no declaration, which ends 0.13.3's rule for it: it is trusted at the origin it is
-  addressed to, for what the flow put on it alone, so its token host need not be in `SecurityOptions(trusted_origins=)`,
-  and is better left out, since a trusted origin gets the call's credentials too (a next page the API names there would
-  carry the call's bearer). The call's requests stay held to the auth's declarations. One that carries a credential of
-  the call's (a name the auth declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value,
-  as `headers=request.headers` copies it) raises `TypeError` where it is yielded, naming the flow and the credential:
-  build its headers fresh. What it, or a `CachedTokenAuth` mint's hop, copied of the call's headers (the client's, the
-  view's, the call's own) is withheld at its origin unless that origin is trusted, as a middleware's credentials are,
-  where a mint's hop carried it to its token host.
+- A request of a flow's own needs no declaration of its names, which ends 0.13.3's rule for it, but its origin needs
+  one: it goes only to `base_url`'s origin, a trusted one, or one its auth declares in `Auth.own_request_origins`, and
+  one addressed to any other is refused before anything is sent, as `ForbiddenDestinationError` naming the auth, the
+  request and the attribute, since a server may have named that origin (a 401's realm, a next page's URL) and the
+  request carries the auth's credential. Declare the token host or realm your flow's own requests go to, rather than
+  trusting it: a trusted origin gets the call's credentials too (a next page the API names there would carry the
+  call's bearer). A `CachedTokenAuth` mint's hops need no declaration, since a mint addresses its token endpoint from
+  its own configuration. The call's requests stay held to the auth's declarations. At the origin it goes to, an own
+  request is trusted for what the flow put on it alone: whatever it carries with the call's values (a copy of the
+  client's, the view's or the call's own headers, or a header the flow set to the value the client sets everywhere) is
+  withheld there unless that origin is trusted, as a middleware's credentials are; of a mint's hop only the call's
+  credentials it copied are (its `Authorization`, the bearer a 401 refused on a re-mint, its `Cookie`, a name the auth
+  declares), so a header a mint sets to the client's value (a provider's `X-Client-Id`) reaches its token host, as in
+  0.16.0. One that carries a credential of the call's (a name the auth declares, or `Authorization`,
+  `Proxy-Authorization` or `Cookie`, with the call's value, as `headers=request.headers` copies it) raises `TypeError`
+  where it is yielded, naming the flow, the credential and the origin, unless that origin is trusted with the call's
+  credentials; the call's `Cookie` is refused at any origin but the call's own, a trusted one included, which the jar
+  would never send it to. Build its headers fresh.
 - A redirect of a flow's own request off the origin it was addressed to, which was followed anywhere, is refused before
   it is sent, as a `CachedTokenAuth` mint's hop's is, a trusted origin's included, as `ForbiddenDestinationError` named
   for the auth and the redirected request (`[RegistryAuth] POST https://cdn.example/token (own request): refused to
   follow a redirect from https://login.example: ...`); a mint's hop's refusal is named so too, where it was named for
-  the call. A flow that means to follow one yields the redirected request itself, marked with `own_request`.
+  the call. Under `follow_redirects=True`, the default, httpx2 follows a redirect before the flow sees it: a flow that
+  means to follow one has the call made with `follow_redirects=False`, which hands it the 3xx, and yields the
+  redirected request itself, marked with `own_request`, to an origin it may go to.
 - A flow that ended on a request of its own, giving up on a failed token exchange (`if token.status_code != 200:
   return`) or sending a revoke after the call, had that request's answer taken for the call's: the token host's 401
   became the call's `AuthError`, and its 200 the call's success. A flow that ends on its own request now raises that
@@ -172,8 +192,10 @@ change the public API; such changes are listed under **Changed** and **Removed**
   replaying, with an `AssertionError` before vcrpy sends it on, as does the filter given as middleware, naming the
   recipe: record and replay the API's calls under an auth that sends none, such as a `BearerAuth` holding a token
   obtained beforehand, and test the flow's own request itself against a `FakeTransport`. The guide's pytest-recording
-  recipe builds the filter with `replaying=True` when pytest-recording's `record_mode` is `"none"`, its default, so a
-  replay refuses what no cassette holds rather than sending it on to the network.
+  recipe builds the filter with `replaying=True` whenever vcrpy replays the test's cassette: under `--record-mode=none`,
+  its default, and under `once` when the cassette exists. A filter built without it leaves an unseeded mint, or what a
+  vendor library sends from inside a flow, out as a recording does, and vcrpy sends it on to the network with its
+  secret, as 0.16.0's recipe let it under either.
 
 ### Fixed
 
@@ -215,8 +237,10 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - `copy.deepcopy`, `pickle` and `dataclasses.asdict` of `HttpOptions()`, and of any settings holding one, raised
   `cannot pickle 'mappingproxy' object`, and so did `copy.deepcopy` and `pickle` of an `Expect`. Each now copies,
   deep-copies and pickles to an equal value, as the other option objects do. `HttpOptions.headers` is a read-only
-  mapping of headgate's own where it was a `mappingproxy`, so an edit to it still raises `TypeError`; an `Expect` holds
-  its headers and answers as tuples, and reads each as a new read-only mapping, as before.
+  mapping of headgate's own where it was a `mappingproxy`, so an edit to it still raises `TypeError`, and it merges with
+  `|` on either side and copies with `copy()` into a new `dict`, as the `mappingproxy` did, so
+  `HttpOptions(headers=base.headers | {...})` builds options from options; an `Expect` holds its headers and answers as
+  tuples, and reads each as a new read-only mapping, as before.
 - `copy.deepcopy` and `pickle` of `Timing()` raised `NotImplementedError: System entropy source does not have state`,
   from its default random draw. The draw is now a function `pickle` names, so a timing copies, deep-copies and pickles.
   A `TestClock` is shared as a budget is: `copy.copy` and `copy.deepcopy` of it, and of its `timing`, give the clock
@@ -1253,14 +1277,15 @@ origin the client does not trust, or a guarded client reach a host its SSRF guar
   `Client(rate=)` is removed, so write `Client(base_url=..., policy=CallPolicy(rate=Rate.per_second(10)))` for
   `Client(base_url=..., rate=Rate.per_second(10))`. A rate of the wrong kind raises `TypeError` from `CallPolicy`, and
   `policy_disabled()` still builds a client's budget unpaced.
-- `Expect` declares its answers one way, with `.on()`, which widens the result type with each: `answers` is no longer
-  a constructor argument, and stays readable. Write `Expect(reader(Order)).on(404, nothing)` for
-  `Expect(reader(Order), {404: nothing})`. `Expect` is no longer a dataclass, so no copy drops the answers `.on()` declared:
-  `copy.replace(expect, accept=...)` and `copy.copy(expect)` keep them, and `dataclasses.replace(expect, ...)`, which
-  built one without them, raises `TypeError`; write `copy.replace` for `dataclasses.replace`. Its `ok`, `answers`,
-  `headers` and `accept` are read-only properties, and two equal `Expect` objects hash alike. Its `repr` reads as it
-  is built, `Expect(Reader(as_json), headers={}, accept=None).on(404, Reader(nothing))`, with the answers by status,
-  rather than spelling an `answers=` the constructor refuses.
+- `Expect` declares its answers one way, with `.on()`, which widens the result type with each: `answers` is no longer a
+  constructor argument, and stays readable. Write `Expect(reader(Order)).on(404, nothing)` for
+  `Expect(reader(Order), {404: nothing})`. `Expect` is no longer a dataclass, so no copy drops the answers `.on()`
+  declared: `copy.replace(expect, accept=...)` and `copy.copy(expect)` keep them, and
+  `dataclasses.replace(expect, ...)`, which built one without them, raises `TypeError`; write `copy.replace` for
+  `dataclasses.replace`. Its `ok`, `answers`, `headers` and `accept` are read-only properties, and two equal `Expect`
+  objects hash alike. Its `repr` reads as it is built,
+  `Expect(Reader(as_json), headers={}, accept=None).on(404, Reader(nothing))`, with the answers by status, rather than
+  spelling an `answers=` the constructor refuses.
 - `head()` requires `expect=`, as every verb does: write `head(url, expect=nothing)` for `head(url)`.
 - A middleware reads its call with `headgate.call_view(request)`, which returns a `CallView`: write `call_view` for
   `call_info`. Its `call` is the call's `CallInfo`, as every event's `call` is. `CallInfo.route`, the t-string
@@ -1367,15 +1392,15 @@ origin the client does not trust, or a guarded client reach a host its SSRF guar
   the shared object inside the same block as its clients: `with clock.install(): shared = RateBudget(rate);
   client = Client(..., policy=CallPolicy(rate=shared))`. Under `policy_disabled()` a client ignores a shared budget,
   and is not refused.
-- A call's options are checked for their kind before anything is sent, each a `TypeError` naming the option:
-  `params=` must be a mapping with `str` keys (a list of pairs, httpx's habit, raised an `AttributeError`);
-  `headers=`, on a call, a view (`with_options`, which now raises where the view is made), `HttpOptions` and an
-  `Expect`, must map names to `str` values (pairs raised an `AttributeError`, `{"X-N": 1}` httpx2's own error at the
-  call, and a `bytes` value, `{"X-N": b"1"}`, was accepted and sent); `idempotency_key=` must be a `str` (an `int` raised an `AttributeError`, and `None` is refused: leave the
-  option out for no key); `events(last_event_id=)` must be a `str` or `None`; and `stream(method=)` must be one of
-  `"GET"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`, `"HEAD"` and `"QUERY"`, where any other value, a lower-case
-  `"get"` included, was sent as given (a `str` that is none of them raises `ValueError`). Write `params={"a": 1}`,
-  `headers={"X-N": "1"}`, `idempotency_key=str(key)` and `method="GET"`.
+- A call's options are checked for their kind before anything is sent, each a `TypeError` naming the option: `params=`
+  must be a mapping with `str` keys (a list of pairs, httpx's habit, raised an `AttributeError`); `headers=`, on a call,
+  a view (`with_options`, which now raises where the view is made), `HttpOptions` and an `Expect`, must map names to
+  `str` values (pairs raised an `AttributeError`, `{"X-N": 1}` httpx2's own error at the call, and a `bytes` value,
+  `{"X-N": b"1"}`, was accepted and sent); `idempotency_key=` must be a `str` (an `int` raised an `AttributeError`, and
+  `None` is refused: leave the option out for no key); `events(last_event_id=)` must be a `str` or `None`; and
+  `stream(method=)` must be one of `"GET"`, `"POST"`, `"PUT"`, `"PATCH"`, `"DELETE"`, `"HEAD"` and `"QUERY"`, where any
+  other value, a lower-case `"get"` included, was sent as given (a `str` that is none of them raises `ValueError`).
+  Write `params={"a": 1}`, `headers={"X-N": "1"}`, `idempotency_key=str(key)` and `method="GET"`.
 - Every number a client is configured with is an `int` or a `float`, checked where it is given, a `TypeError` naming
   the field: a `bool`, which a type checker takes for an `int`, a `str`, a `Decimal` and a `Fraction` are refused, and
   a `float` where a count goes. This covers `Timeouts`' four phases, `Rate`, `RateBudget(max_in_flight=)`,
@@ -3073,8 +3098,8 @@ layer. Code written against the 0.1.0 source needs the migrations below; there a
   only when nothing of it was written, the server proved it unprocessed, or it carries an idempotency key.
 - **Retried statuses** are 408, 425, 429, 500, 502, 503 and 504; 501 and other 5xx are no longer retried, and local
   errors (an unencodable header, an unsupported scheme, an invalid URL) are never retried.
-- **`Retry-After`** is waited exactly up to `RetryPolicy.max_retry_after` (30 s) instead of being clamped to 5 s; a longer
-  one raises at once with `retry_after` set.
+- **`Retry-After`** is waited exactly up to `RetryPolicy.max_retry_after` (30 s) instead of being clamped to 5 s; a
+  longer one raises at once with `retry_after` set.
 - **Retry budget.** Retries are capped per client at 20% of first attempts plus 10 a second.
 - **A 60-second deadline** now bounds every call by default, retries and waits included; pass `deadline=None` (per call,
   per route or in the policy) for none.

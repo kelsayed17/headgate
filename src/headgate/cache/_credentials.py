@@ -281,7 +281,9 @@ class _CallerMarking(httpx2.Auth):
         The guard trusts an own request at the origin it is addressed to for what it carries, which may be a realm a
         server named: a name the auth declares, or ``Authorization``, ``Proxy-Authorization`` or ``Cookie``, with the
         call's value is the call's credential, and would go there with it. An origin the client trusts with the call's
-        credentials (``base_url``'s, ``trusted_origins``) may have it: a refresh endpoint may want the call's token.
+        credentials (``base_url``'s, ``trusted_origins``) may have it: a refresh endpoint may want the call's token. The
+        call's ``Cookie`` goes to the call's own origin alone, whatever else is trusted: the jar scopes a cookie to its
+        domain, and would never send the API's session to a partner the client trusts.
 
         :raises TypeError: naming the flow, the credential and the origin, saying to build the request fresh, or to
             trust the origin if the credential is meant for it.
@@ -296,9 +298,17 @@ class _CallerMarking(httpx2.Auth):
             for name in sorted(self._params)
             if set(sent.url.params.get_list(name)) & set(call.url.params.get_list(name))
         ]
+        where = f"{type(self._auth).__name__}.{hook}"
+        if "cookie" in headers and sent.url.origin != call.url.origin:
+            msg = (
+                f"{where} yielded its own request carrying the call's cookie to {origin_text(sent.url.origin)}, "
+                "another origin than the call's: the jar scopes a cookie to its domain, so build the request's headers "
+                "fresh rather than copying the call's (headers=request.headers)"
+            )
+            raise TypeError(msg)
         if (headers or params) and not self._trusts_origin(sent.url.origin):
             msg = (
-                f"{type(self._auth).__name__}.{hook} yielded its own request carrying the call's "
+                f"{where} yielded its own request carrying the call's "
                 f"{', '.join(headers + params)} to {origin_text(sent.url.origin)}, which the client does not trust "
                 "with the call's credentials: an own request goes to the origin it is addressed to with what it "
                 "carries, so build its headers and query fresh rather than copying the call's "

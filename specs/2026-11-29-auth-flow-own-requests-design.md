@@ -1,8 +1,46 @@
 # An auth flow's own requests
 
-Status: accepted · 2026-11-29, revised after review, and again after the review of the combined 0.17.0 batch (the
-revision below, which the sections that follow now read as). For 0.17.0. The goals and anti-goals of
+Status: accepted · 2026-11-29, revised after review, after the review of the combined 0.17.0 batch, and after its
+re-check (the two revisions below, which the sections that follow now read as; the later one wins where they differ).
+For 0.17.0. The goals and anti-goals of
 `specs/2026-11-05-public-api-redesign-design.md` and `specs/2026-11-27-api-second-pass-design.md` bind it.
+
+## Revision after the re-check
+
+The re-check of the revision below found two blockers and four small gaps. These decisions supersede it where they
+conflict, and the sections below are edited to match:
+
+1. **Declared origins** (1, 2.2, 4.7). Trust at any origin a flow's own request is addressed to gave a server-named
+   origin the flow's credential, which 0.16.0 withheld: the guide's registry sent its `Basic` credential to a realm a
+   redirect target's 401 named on `cdn.evil.example`, and a login addressed from a walk's next page went to that page's
+   origin. `Auth` gains `own_request_origins`: the origins the auth's own requests may go to besides `base_url`'s and
+   the trusted ones, a `frozenset` of origins as `SecurityOptions(trusted_origins=)` takes them, as a class attribute
+   or a property like `credential_headers`, `frozenset()` by default and not abstract. It is read and checked once
+   where the client is built (`_stack.py`, with `trusted_origins`' own check), and a bad one raises there, naming the
+   auth's attribute. A request a flow marks (`Sender.OWN`) addressed to an origin neither trusted nor declared is
+   refused before anything is sent, as `ForbiddenDestinationError` named for the auth and the request, its query
+   redacted, saying a server may have named the origin and that it goes in `own_request_origins` if the request is
+   meant for it. The guard refuses it, in `_hold`, where it holds an own request's redirects: it is the one place that
+   knows the trusted origins and sees every hop, a wrapped flow's and a retry's included, before anything is sent.
+   (The driver at the yield was the other place; it would need the trusted origins passed in, and would see an own
+   request only as the flow yields it.) At a declared origin the revision below holds. A `CachedTokenAuth` mint's hops
+   keep 0.16.0's rule, trusted at the origin their mint addresses with no declaration, a wrapped one's included: a
+   mint addresses its token endpoint from its own configuration, while a flow's own request often answers a server's
+   challenge.
+2. **A mint's hop withholds only the call's credentials it copied** (2.2, 2.8). `COPIED_HEADERS` of a mint's hop
+   counts only the call's credentials: `Authorization`, `Proxy-Authorization`, `Cookie` and the names the auth
+   declares. The full by-value rule withheld a mint's own `X-Client-Id`, equal to the client-wide one, from a token
+   endpoint that needs it, which 0.16.0 sent; the old bearer a re-mint copies stays withheld. A flow's own request
+   keeps the full by-value rule.
+3. **The recipe** (2.7). The guide's pytest-recording recipe builds the filter with `replaying=True` whenever vcrpy
+   replays: under `--record-mode=none`, and under `once` over an existing cassette, whose path pytest-recording's
+   `vcr_cassette_dir` and `default_cassette_name` give, so the recipe computes it per test.
+4. **`HttpOptions.headers`** keeps the `|` (on either side) and `copy()` its `mappingproxy` had, each a new `dict`.
+5. **A copied `Cookie`** (2.2) is refused at any origin but the call's own, trusted or not: the jar would never send
+   the API's session to a partner the client trusts.
+6. **Following a redirect** (2.1). Under `follow_redirects=True`, the default, httpx2 follows a redirect before the
+   flow sees it; a flow follows its own request's redirect itself only on a call made with `follow_redirects=False`,
+   as the refusal and the guide now say.
 
 ## Revision after the 0.17.0 review
 
@@ -174,18 +212,28 @@ The wrapper that drives every flow (`_CallerMarking`, installed at `src/headgate
    another port and a trusted origin included, is refused before it is sent, as `ForbiddenDestinationError`, as a
    mint's hop's redirect off its origin is (`src/headgate/security/_credentials.py:189-197`): httpx2 sends a body again
    on a 307 or a 308, and the trusted origins are trusted with the call's credentials, not with a client secret. The
-   refusal is named for the auth and the redirected request, as its other failures are (4). A flow that means to follow
-   one yields the redirected request itself, marked. (The first design followed a redirect between trusted origins;
-   the review showed it re-posting a mint's `client_secret` to a trusted CDN.)
-2. **Trusted at its own origin, for itself.** An own request goes to the origin it is addressed to, which the client
-   need not trust, as a mint's hop goes to its token host (8). The guard trusts it there for what the flow put on it,
+   refusal is named for the auth and the redirected request, as its other failures are (4). Under
+   `follow_redirects=True`, the default, httpx2 follows a redirect before the flow sees it, so a flow that means to
+   follow one has the call made with `follow_redirects=False`, which hands it the 3xx, and yields the redirected
+   request itself, marked, to an origin it may go to (2). (The first design followed a redirect between trusted
+   origins; the review showed it re-posting a mint's `client_secret` to a trusted CDN.)
+2. **Only to an origin it may go to, and trusted there for itself.** An own request goes to `base_url`'s origin, a
+   trusted one, or one its auth declares in `own_request_origins`, which the client need not trust; one addressed to
+   any other origin is refused before anything is sent, in the guard's `_hold`, as `ForbiddenDestinationError` named
+   for the auth and the request: a server may have named that origin (a 401's realm, a redirect target's, a next
+   page's URL), and the request carries the auth's credential (the re-check showed the registry's `Basic` credential
+   going to a realm on `cdn.evil.example`). A mint's hop needs no declaration (8). The guard trusts it there for what
+   the flow put on it,
    its headers, its query and its body, so none of its names needs a declaration (4.3), and for nothing anyone else
    stamped: a middleware's credentials are withheld there, as at any untrusted origin, and so is what it copied of the
    call's headers (the client's, the view's, the call's own), which `_prepare_hop` records as the names it carries
-   with the call's values (`COPIED_HEADERS`); a trusted origin gets them all. One that carries a credential of the
+   with the call's values (`COPIED_HEADERS`), a header the flow set to the value the client sets everywhere
+   included, since nothing tells the two apart; a trusted origin gets them all. One that carries a credential of the
    call's (a name the auth declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value, as
-   `headers=request.headers` copies it) raises `TypeError` where it is yielded, naming the flow and the credential and
-   saying to build its headers fresh: a realm a server named gets only what the flow put on the request itself. The
+   `headers=request.headers` copies it) raises `TypeError` where it is yielded, naming the flow, the credential and the
+   origin and saying to build its headers fresh, unless that origin is trusted with the call's credentials; the call's
+   `Cookie` is refused at any origin but the call's own, a trusted one's included, since the jar scopes it to its
+   domain. The
    first design refused an own request to an untrusted origin, as `ClientConfigurationError`, and so required the token
    host in `trusted_origins`; the review showed that trust to be global: the token host got the middleware's API key,
    and a next page the API named there got the call's bearer, where 0.16.0 sent an untrusted token host the body
@@ -240,17 +288,21 @@ The wrapper that drives every flow (`_CallerMarking`, installed at `src/headgate
 8. **A mint's hops are own requests.** `CachedTokenAuth` marks each request its mint yields (`_prepare_hop`, called at
    `src/headgate/_auth.py:1704`), so a mint writes no marker, and `own_request()` refuses one (section 1): one spelling.
    Its hops get 1 to 7, 7 as today: a recording leaves a mint's hop out, and a filter built with `replaying=True`
-   refuses it. 2 is the trust they had in 0.16.0: the origin the mint addressed is trusted for the hop (`CHAIN_ORIGIN`,
-   `src/headgate/security/_credentials.py:172-178`), and 1 holds its redirects to that origin, as 0.16.0 did; what a
-   hop copied of the call's headers is withheld there now too. Only a hop `CachedTokenAuth` prepared, or a request a
-   flow marked, gets that trust; a request that sets `headgate.chain_origin` itself gets none. The premise, for a mint
-   and a flow alike, is that the auth takes its token host from configuration, never from `request.url`: a mint is
-   handed the call's request and nothing of its answers (`src/headgate/_auth.py:1700`), but a call's URL may be a
-   server's (a next page on another origin), and an auth that builds its token URL from it hands that server what it
-   sends (open question 1). A mint's hop is a hop whichever flow yields it: a flow of the caller's that drives a
-   `CachedTokenAuth`'s flow, adding a header on top, sends its hops as the mint's (4.2). The mint keeps what is its own:
-   what a vendor SDK sends from inside it is left out of a recording too, what its code raises is the token endpoint's
-   failure (`_mint_step`, `src/headgate/_auth.py:1651-1667`), and that failure is shared with the calls waiting on it.
+   refuses it. 2 is the trust they had in 0.16.0, with no declaration: the origin the mint addressed is trusted for the
+   hop (`CHAIN_ORIGIN`, `src/headgate/security/_credentials.py:172-178`), and 1 holds its redirects to that origin, as
+   0.16.0 did; what a hop copied of the call's credentials (`Authorization`, `Proxy-Authorization`, `Cookie`, the names
+   its auth declares, as the bearer a re-mint copies) is withheld there now too, and nothing else it carries, so a
+   header the mint sets to the client's value (a provider's `X-Client-Id`) reaches its token host, as in 0.16.0. Only a
+   hop `CachedTokenAuth` prepared, or a request a flow marked, gets that trust; a request that sets
+   `headgate.chain_origin` itself gets none. The premise for a mint is that it takes its token host from configuration,
+   never from `request.url`: a mint is handed the call's request and nothing of its answers
+   (`src/headgate/_auth.py:1700`), but a call's URL may be a server's (a next page on another origin), and a mint that
+   builds its token URL from it hands that server what it sends (open question 1). A flow's own request often answers a
+   server's challenge, so it carries its declaration instead (2). A mint's hop is a hop whichever flow yields it: a flow
+   of the caller's that drives a `CachedTokenAuth`'s flow, adding a header on top, sends its hops as the mint's (4.2).
+   The mint keeps what is its own: what a vendor SDK sends from inside it is left out of a recording too, what its code
+   raises is the token endpoint's failure (`_mint_step`, `src/headgate/_auth.py:1651-1667`), and that failure is shared
+   with the calls waiting on it.
 
 ### 3. The call's requests, and the flow's own code
 
@@ -301,8 +353,9 @@ The wrapper that drives every flow (`_CallerMarking`, installed at `src/headgate
    headgate ships (a `CachedTokenAuth`'s, whose `attach` may raise) is left to the mapping as before.
 4. **What changes for code that runs today, and what to write:**
    - A token exchange or login of the flow's own: `yield self.own_request(...)`, its headers built fresh rather than
-     copied from the call's, or the request as a `CachedTokenAuth`'s `mint`. Neither needs its host trusted. One built
-     with the call's extensions is the call's: mark it.
+     copied from the call's, and its host declared in `own_request_origins` unless it is `base_url`'s or trusted; or
+     the request as a `CachedTokenAuth`'s `mint`, whose host needs neither. One built with the call's extensions is the
+     call's: mark it.
    - A request built in the call's place without its extensions (0.14.0's guide allowed it; 0.15.0's says to keep
      them), or a copy of `response.request` without its: `extensions=request.extensions`, or the request changed in
      place. The call's request with its extensions replaced or cleared: add to them.
@@ -314,8 +367,10 @@ The wrapper that drives every flow (`_CallerMarking`, installed at `src/headgate
      a client of its own, as a middleware's is (`src/headgate/_middleware.py:60-65`).
    - An own request to a host the SSRF guard refuses under `block_private_hosts` (a metadata token service): send it
      through a client of the flow's own, whose requests 3.3 marks.
-   - A token host the flow's request goes to, trusted for it: take it out of `trusted_origins`, which hands it the
-     call's credentials too.
+   - A token host the flow's request goes to, trusted for it: declare it in `own_request_origins` and take it out of
+     `trusted_origins`, which hands it the call's credentials too.
+   - A flow that follows its own request's redirect itself: make the call with `follow_redirects=False`, which hands
+     the flow the 3xx.
    - A third-party flow that yields a request of its own: a flow of yours drives it and marks each such request.
    - Code that catches `TransportError` for an `OSError` its flow raised: catch the `OSError`.
    - A cassette recorded with an own request or a vendor's request in it holds its secret: re-record it under 2.7's
@@ -365,10 +420,11 @@ The wrapper that drives every flow (`_CallerMarking`, installed at `src/headgate
 7. **Pagination.** Each page of a walk is a call, so a flow that sends its own request on every call sends it on every
    page (a `CachedTokenAuth` mints once for the walk). A next page the server names on another origin is a call there:
    the guard withholds the call's credentials, as today, and a body the flow wrote on the page's request is refused
-   there (3.2). An own request the flow addresses from that page's URL (a JSON-RPC login to `request.url`) goes there
-   with what the flow put on it and nothing else (2.2): where the flow sends its own requests is the flow's to choose,
-   so it takes them from configuration, not from a URL a server named. The first design refused it, which also refused
-   every token host the client had not trusted. A walk's cassette holds its pages, never its own requests.
+   there (3.2). An own request the flow addresses from that page's URL (a JSON-RPC login to `request.url`) is refused
+   before anything is sent unless the page's origin is trusted or its auth declares it (2.2), so a cursor cannot draw
+   the password to its host; at a declared origin it goes with what the flow put on it and nothing else. (The revision
+   below sent it anywhere; the first design refused every origin the client had not trusted.) A walk's cassette holds
+   its pages, never its own requests.
 8. **The breaker.** An own request's failure, a mint's hop's included, is charged as a send of the call's would be when
    the own request went to the call's own origin: a network failure once it reached the network, a 5xx raised as its
    error (2.4, 2.6). One to any other origin is charged to none. On `main` the rule is by order: a failure is charged
@@ -384,15 +440,19 @@ The wrapper that drives every flow (`_CallerMarking`, installed at `src/headgate
 **The release is 0.17.0**: it adds a public method and refuses code that ran, which before 1.0 is a minor release.
 
 - **Added**: `Auth.own_request(request)`, its refusals (section 1), and what an own request gets (section 2), its
-  trust at its own origin, timeouts, `User-Agent`, redacted URL and failures of its own among it.
+  trust at its own origin, timeouts, `User-Agent`, redacted URL and failures of its own among it; and
+  `Auth.own_request_origins`, the origins its own requests may go to besides the trusted ones, checked where the client
+  is built.
 - **Security**, one entry: a flow's own request was sent as any request, so a 307 or 308 re-sent its body to the
   origin the redirect named, headers it copied from the call (the call's own credential among them) reached the origin
   it was addressed to, a body the flow wrote on the call's request followed a redirect or a next page anywhere, its
   query was shown in clear in httpx2's log line and its errors, a mint's hop's too, and a cassette recorded its secret
-  and token, and what a vendor library sent from inside the flow. A flow marks its own requests now: such a request is
-  trusted at its own origin for what the flow put on it alone, so what it copied of the call's headers is withheld
-  there, one carrying a credential of the call's is refused, and a redirect off that origin is refused; its URL is
-  shown with every query value redacted; and it never reaches a cassette. A body the flow writes goes only to trusted
+  and token, and what a vendor library sent from inside the flow. A flow marks its own requests now: such a request
+  goes only to `base_url`'s origin, a trusted one, or one its auth declares, so a realm a server names elsewhere is
+  refused; it is trusted at its own origin for what the flow put on it alone, so what it carries with the call's values
+  is withheld there, one carrying a credential of the call's is refused, the call's `Cookie` anywhere but the call's
+  own origin, and a redirect off that origin is refused; its URL is shown with every query value redacted; and it never
+  reaches a cassette. A body the flow writes goes only to trusted
   origins, and what its own code sends is left out of a recording. A request built with the call's extensions is the
   call's: an own request so built is marked. A cassette recorded before holds these: re-record it, and rotate the
   secrets it holds.
@@ -402,12 +462,15 @@ The wrapper that drives every flow (`_CallerMarking`, installed at `src/headgate
      call's, an own request so built included;
   2. 3.2: a body the flow writes on a request of the call's goes only to trusted origins, judged by its bytes, so the
      caller's upload a flow only read is the call's still;
-  3. 2.2: an own request's names need no declaration, which ends 0.13.3's rule for a flow's own request; one carrying a
-     credential of the call's raises `TypeError` where it is yielded, unless its origin is trusted with the call's
-     credentials; what it, or a mint's hop, copied of the call's headers is withheld at its own origin unless that
-     origin is trusted; and its token host is better left out of `trusted_origins`;
+  3. 2.2: an own request's names need no declaration, which ends 0.13.3's rule for a flow's own request, but its
+     origin does, unless it is trusted (`own_request_origins`); one carrying a credential of the call's raises
+     `TypeError` where it is yielded, unless its origin is trusted with the call's credentials, and the call's `Cookie`
+     anywhere but the call's own origin; what it carries with the call's values is withheld at its own origin unless
+     that origin is trusted, of a mint's hop the call's credentials alone; and its token host is better declared than
+     trusted;
   4. 2.1 and 2.8: an own request's redirect off its own origin is refused, as a mint's hop's is, a trusted origin's
-     included, named for the auth, a mint's hop's refusal too, where it was named for the call;
+     included, named for the auth, a mint's hop's refusal too, where it was named for the call; a flow follows one
+     itself with `follow_redirects=False` on the call;
   5. 2.6: a flow that ends on an own request raises its error, or `TypeError` after a success;
   6. 3.3: what a flow's own code raises is raised as it is, but for an httpx2 error on a request the flow sent, which is
      that request's failure as before, and an `HTTPStatusError` is the failure of the request it names; and what it
@@ -416,9 +479,9 @@ The wrapper that drives every flow (`_CallerMarking`, installed at `src/headgate
   7. 4.8: an own request's failure is charged by its origin, not by when it happened;
   8. 2.4: an own request's answer is handed over read, capped at 1 MiB;
   9. 2.7: a `CassetteFilter` refuses an own request when recording too, where it recorded it as sent, and the guide's
-     recipe replays with `replaying=True`.
+     recipe replays with `replaying=True` whenever vcrpy replays.
 - **Fixed**: a `CachedTokenAuth` mint's GET hop was looked up in the client's cache; it, and every own request, is
-  sent past it (4.5).
+  sent past it (4.5). `HttpOptions.headers` keeps the `|` and `copy()` its `mappingproxy` had, in the options' entry.
 
 The auth guide's section on a flow's own requests becomes a subsection of "Your own auth", **Requests of the flow's
 own**, replacing `docs/auth.md:82-91`: section 3.1's rule in two sentences, the registry flow above, section 2 as a
@@ -465,11 +528,24 @@ Each test fails on `main`, but for the guards named so. In a new `tests/auth/tes
 3. `test_own_request_is_refused_while_a_mint_runs`, and `test_an_override_of_own_request_that_does_not_mark_is_refused`.
 4. `test_an_own_requests_redirect_off_its_own_origin_is_refused`: a 307 to an untrusted origin, another port, another
    trusted origin and `base_url`'s is refused, nothing sent there, named for the auth and the redirected request;
-   `test_an_own_requests_redirect_within_its_own_origin_is_followed`; and
-   `test_a_mint_hops_redirect_to_a_trusted_origin_is_refused`.
-5. `test_an_own_request_is_trusted_at_its_own_origin_for_itself`: a realm on an untrusted origin, carrying a body, a
+   `test_an_own_requests_redirect_within_its_own_origin_is_followed`;
+   `test_a_mint_hops_redirect_to_a_trusted_origin_is_refused`; and
+   `test_a_flow_follows_its_own_requests_redirect_itself_with_follow_redirects_off`.
+5. `test_an_own_request_to_a_realm_the_server_named_is_refused`,
+   `test_an_own_request_to_a_realm_a_redirect_target_named_is_refused` and
+   `test_a_login_to_a_page_another_origin_serves_is_refused`: an own request to an origin neither trusted nor declared
+   is refused, nothing of it sent there, named for the auth with its query redacted;
+   `test_an_own_request_to_a_realm_its_auth_declares_goes`, end to end;
+   `test_an_own_request_to_a_trusted_origin_needs_no_declaration` (`base_url`'s and a trusted origin);
+   `test_a_bad_own_request_origins_is_refused_where_the_client_is_built` (a set, a `str`, a non-text entry, a URL, a
+   bare host); `test_a_mints_hop_needs_no_declaration_for_its_token_host`;
+   `test_an_own_request_is_trusted_at_its_own_origin_for_itself`: a realm on a declared origin, carrying a body, a
    header credential, the call's copied headers or nothing, goes as the flow wrote it, the middleware's key and the
    client's, the view's and the call's headers withheld there;
+   `test_a_mints_own_header_with_a_client_wide_value_reaches_its_token_host`,
+   `test_an_own_requests_header_with_the_calls_value_is_withheld_at_its_own_origin` and
+   `test_a_re_mint_that_copies_the_calls_headers_withholds_the_calls_credentials` (a guard);
+   `test_an_own_request_carrying_the_calls_cookie_to_another_origin_is_refused`;
    `test_an_own_request_carrying_a_credential_of_the_calls_is_refused` (a declared header and a declared parameter with
    the call's value); and `test_an_own_request_to_a_trusted_origin_goes_as_written`, on a trusted origin and on
    `base_url`'s.
@@ -522,7 +598,8 @@ Each test fails on `main`, but for the guards named so. In a new `tests/auth/tes
 19. `test_an_own_request_is_sent_past_the_cache`, a mint's GET hop too: an entry a call stored for its URL answers
     neither.
 20. `test_a_walks_page_on_another_origin_gets_only_what_the_flow_sends_there`: the page there gets none of the call's
-    credentials, and the login the flow addresses from its URL only what the flow put on it.
+    credentials, and the login the flow addresses from its URL, to an origin its auth declares, only what the flow put
+    on it.
 21. `test_a_flow_that_drives_a_cached_token_auth_mints_through_it`: unseeded, the wrapped mint's hop goes to the
     untrusted token host as a mint's, and both calls carry the token and the wrapper's header.
 
@@ -535,7 +612,9 @@ In `tests/testing/test_cassettes.py`:
     is left out of a recording, a filter with `replaying=True` refuses it, and the call's request after it is recorded.
 24. `test_the_mark_ends_with_the_own_request`: a recorder hook of the test's own sees an own request marked and the
     call's request after it unmarked, so the call is recorded.
-25. `test_a_replay_under_an_auth_that_sends_no_own_request`: 2.7's recipe.
+25. `test_a_replay_under_an_auth_that_sends_no_own_request`: 2.7's recipe;
+    `test_a_replay_under_once_of_a_recorded_cassette_refuses_an_unseeded_mint` (a guard: what the recipe's `once` case
+    rests on).
 26. `test_a_refused_mint_is_named_with_every_query_value_redacted`: a replay's refusal of an unseeded mint names its
     hop with every query value redacted (2.4).
 
@@ -554,17 +633,21 @@ builds it with the call's extensions.
 
 1. **The marker is `Auth.own_request(request)`**, not final: the yield refuses an override that does not mark
    (section 1). It was `exchange` until the 0.17.0 review.
-2. **An own request is trusted at its own origin, for itself** (2.2): it carries there what the flow put on it, and
-   nothing anyone else stamped. The first design refused one to an untrusted origin, as `ClientConfigurationError`,
-   which made the token host's trust global; that refusal is gone.
+2. **An own request goes to a trusted or a declared origin, and is trusted there for itself** (2.2): it carries
+   there what the flow put on it, and nothing anyone else stamped. The first design refused one to an untrusted origin,
+   as `ClientConfigurationError`, which made the token host's trust global; the revision after review sent one
+   anywhere, which gave a server-named realm the flow's credential; it now goes where its auth declares
+   (`own_request_origins`), refused elsewhere as `ForbiddenDestinationError`, in the guard.
 3. **One carrying a credential of the call's is refused where it is yielded** (2.2), as `TypeError`: a name the auth
    declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value, to an origin the client does
-   not trust with the call's credentials. What else it copied of the call's headers is withheld at its origin unless
-   that origin is trusted, a mint's hop's too.
+   not trust with the call's credentials, and the call's `Cookie` to any origin but the call's own. What else it
+   carries with the call's values is withheld at its origin unless that origin is trusted; of a mint's hop, the call's
+   credentials alone.
 4. **A redirect off its own origin is refused** (2.1), a trusted origin's included, a mint's hop's too, named for the
    auth and the redirected request. The first design followed one between trusted origins.
-5. **A mint's hops keep the trust of the origin their mint addressed** (2.8), given only to the hops
-   `CachedTokenAuth` prepared, whichever flow yields them (4.2), and to the requests a flow marked.
+5. **A mint's hops keep the trust of the origin their mint addressed** (2.8), with no declaration, given only to the
+   hops `CachedTokenAuth` prepared, whichever flow yields them (4.2), and to the requests a flow marked at an origin
+   they may go to.
 6. **`own_request()` refuses while a mint runs**: a mint's hops are its own requests already, and one spelling stays
    one.
 7. **A request built with the call's extensions is the call's unless marked**; a marked one leaves the call's context
@@ -574,7 +657,8 @@ builds it with the call's extensions.
    redacted, since none of its names is declared.
 9. **What the flow's own code sends is left out of a recording as a mint's is; an own request is refused in either
    mode** (2.7, 3.3). A mint's vendor request already behaves so, and an own request, which no replay can serve, is a
-   mistake under a cassette whenever it runs. The guide's recipe replays with `replaying=True`.
+   mistake under a cassette whenever it runs. The guide's recipe replays with `replaying=True` whenever vcrpy
+   replays: under `none`, and under `once` over an existing cassette.
 10. **An httpx2 error on a request the flow sent is that request's failure** (3.3), as before; only what is not is the
     flow's own. A body the flow only read is the call's still (3.2), judged by its bytes once read.
 11. **The release is 0.17.0** (section 5), not 0.16.1: 0.13.3 refused code that ran in a patch release, but this adds

@@ -353,26 +353,33 @@ per attempt, below the whole stack. `CassetteFilter` keeps credentials out of th
 
 <!-- docs-test: run -->
 ```python
+from pathlib import Path
+
 import pytest
 
 from headgate.testing import CassetteFilter
 
 
-@pytest.fixture(scope="module")
-def vcr_config(record_mode: str) -> dict[str, object]:
-    # pytest-recording replays by default (--record-mode=none): a replay refuses what no cassette can hold.
+@pytest.fixture
+def vcr_config(record_mode: str, vcr_cassette_dir: str, default_cassette_name: str) -> dict[str, object]:
+    # vcrpy replays the test's cassette under --record-mode=none, the default, and under once when it exists.
+    recorded = Path(vcr_cassette_dir, f"{default_cassette_name}.yaml").exists()
     cassettes = CassetteFilter(
         auths=(partner_auth,),
         headers=("x-partner-signature",),
         params=("partner_sig",),
-        replaying=record_mode == "none",
+        replaying=record_mode == "none" or (record_mode == "once" and recorded),
     )
     return cassettes.vcr_config()
 ```
 
-`record_mode` is pytest-recording's fixture. A replay, its default, builds the filter with `replaying=True`, so a mint
-the auth was not seeded for, and what a vendor library sends from inside your flow, fails the test rather than
-reaching the network; a recording (`--record-mode=once`) builds it without, so the mint runs and is left out.
+`record_mode`, `vcr_cassette_dir` and `default_cassette_name` are pytest-recording's fixtures; the last names the
+test's cassette, which a `@pytest.mark.vcr` naming others, or a serializer other than YAML, changes. vcrpy replays a
+cassette under `--record-mode=none` and under `once` over one that exists, and the filter is then built with
+`replaying=True`, so a mint the auth was not seeded for, and what a vendor library sends from inside your flow, fails
+the test rather than reaching the network with its secret: a filter built without it leaves such a request out as a
+recording does, and vcrpy sends it on. A recording (`once` with no cassette yet, `new_episodes`, `all`, `rewrite`)
+builds it without, so the mint runs and is left out.
 
 It filters `Authorization`, `Proxy-Authorization`, `Cookie`, every header and parameter the `auths=` declare (each an
 auth or a middleware; anything that declares nothing raises `TypeError`), the headers named in `headers=` and the query

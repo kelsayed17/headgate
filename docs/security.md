@@ -19,14 +19,12 @@ headgate makes the safe behavior the default and loosening it explicit.
 Every hop goes through the same checks, not only the first request: each redirect, each next page and each request an
 auth flow sends.
 
-<ol class="hg-pipeline">
-  <li><strong>Origin check</strong><span>not your origin or a trusted one? Credentials, <code>Authorization</code>,
-    <code>Cookie</code> and client-wide headers are removed, and it goes out unsigned</span></li>
-  <li><strong>Address check</strong><span>with the SSRF guard on, every address the host resolves to must be public, or
-    nothing is sent</span></li>
-  <li><strong>Pinned connect</strong><span>the connection goes to the address that was checked, so DNS cannot swap it</span></li>
-  <li><strong>Response check</strong><span>an https-to-http redirect is refused, and a one-shot body is never sent twice</span></li>
-</ol>
+<ol class="hg-pipeline"> <li><strong>Origin check</strong><span>not your origin or a trusted one? Credentials,
+<code>Authorization</code>, <code>Cookie</code> and client-wide headers are removed, and it goes out
+unsigned</span></li> <li><strong>Address check</strong><span>with the SSRF guard on, every address the host resolves to
+must be public, or nothing is sent</span></li> <li><strong>Pinned connect</strong><span>the connection goes to the
+address that was checked, so DNS cannot swap it</span></li> <li><strong>Response check</strong><span>an https-to-http
+redirect is refused, and a one-shot body is never sent twice</span></li> </ol>
 
 ## Credentials stay on your origin
 
@@ -71,28 +69,34 @@ http = HttpOptions(
 ```
 
 A [request an auth flow sends of its own](auth.md#requests-of-the-flows-own) (a token exchange, a login, marked with
-`own_request`), and a hop a [`CachedTokenAuth`](auth.md#cachedtokenauth) mint yields, is trusted at the origin it is
-addressed to, for itself alone: it carries there what its auth put on it, and nothing anyone else stamped, so a
-middleware's credentials, and what it copied of the call's headers (the client's, the view's, the call's own), are
-withheld there unless that origin is trusted. One carrying a credential of the call's with the call's value (a copy of
-the call's headers) raises `TypeError` where its flow yields it, unless its origin is trusted with the call's
-credentials. A redirect off that origin, a trusted one's included, is refused before it is sent, as
-`ForbiddenDestinationError` named for the auth, rather than followed unsigned: its own headers and form body (a client
-secret) are credentials the guard cannot tell apart, and httpx2 sends the body again on a 307 or 308. The trusted
-origins are trusted with the call's credentials, not with an auth's own, so the token host need not be among them, and
-trusting it would hand it the call's: a next page the API names there would carry the call's bearer.
+`own_request`) goes only to `base_url`'s origin, a trusted one, or one its auth declares in `own_request_origins`: one
+addressed to any other origin is refused before anything is sent, as `ForbiddenDestinationError` named for the auth,
+since a server may have named it (a 401's realm, a next page's URL) and the request carries the auth's credential. A hop
+a [`CachedTokenAuth`](auth.md#cachedtokenauth) mint yields goes to the token host its mint addresses, which needs no
+declaration, since a mint addresses its token endpoint from its own configuration. Each is trusted at the origin it goes
+to for itself alone: it carries there what its auth put on it, and nothing anyone else stamped, so a middleware's
+credentials, and what it carries with the call's values (a copy of the call's headers: the client's, the view's, the
+call's own; of a mint's hop, the call's credentials alone), are withheld there unless that origin is trusted. One
+carrying a credential of the call's with the call's value raises `TypeError` where its flow yields it, unless its origin
+is trusted with the call's credentials; one carrying the call's `Cookie` raises it at any origin but the call's own,
+trusted or not, since the jar scopes a cookie to its domain. A redirect off that origin, a trusted one's included, is
+refused before it is sent, as `ForbiddenDestinationError` named for the auth, rather than followed unsigned: its own
+headers and form body (a client secret) are credentials the guard cannot tell apart, and httpx2 sends the body again on
+a 307 or 308. The trusted origins are trusted with the call's credentials, not with an auth's own, so the token host
+need not be among them, and trusting it would hand it the call's: a next page the API names there would carry the call's
+bearer.
 
 A body an auth's hook or flow rewrote goes to a trusted origin only, for the same reason. A flow that writes a
-credential into the call's body (a JSON-RPC `auth` field) has a hop that would carry it to an origin you do not trust,
-a 307's or a next page's, refused before it is sent, as `ForbiddenDestinationError`; a body it only read, the caller's
-own upload a body-hash signature covers, is the call's still. A
-[`SigningAuth`](auth.md#signingauth)'s `sign` or a `CachedTokenAuth`'s `attach` that puts a nonce, a key, a signature
-or a token in the form makes a body the guard cannot take the credential out of. A signer signs no hop to another
-origin, and what it writes goes out on a copy of the hop it signs, so a hop there, a 307's or 308's included, carries
-the call's own request, unsigned. The body `attach` writes is the request's own, which a 307 or 308 sends again, and `attach` stamps a
-call naming another origin itself too: such a hop is refused before it is sent, as `ForbiddenDestinationError`,
-whatever frames the body (curl sends one no `Content-Length` declares). A 303, whose next hop is a `GET` with no body,
-is followed. A credential meant for that origin needs it in `trusted_origins`.
+credential into the call's body (a JSON-RPC `auth` field) has a hop that would carry it to an origin you do not trust, a
+307's or a next page's, refused before it is sent, as `ForbiddenDestinationError`; a body it only read, the caller's own
+upload a body-hash signature covers, is the call's still. A [`SigningAuth`](auth.md#signingauth)'s `sign` or a
+`CachedTokenAuth`'s `attach` that puts a nonce, a key, a signature or a token in the form makes a body the guard cannot
+take the credential out of. A signer signs no hop to another origin, and what it writes goes out on a copy of the hop it
+signs, so a hop there, a 307's or 308's included, carries the call's own request, unsigned. The body `attach` writes is
+the request's own, which a 307 or 308 sends again, and `attach` stamps a call naming another origin itself too: such a
+hop is refused before it is sent, as `ForbiddenDestinationError`, whatever frames the body (curl sends one no
+`Content-Length` declares). A 303, whose next hop is a `GET` with no body, is followed. A credential meant for that
+origin needs it in `trusted_origins`.
 
 Every [middleware](configuration.md#middleware) declares the credentials it stamps (a key, a token) the
 same way, with `credential_headers` and `credential_params`, each empty when it stamps none; `Client()` refuses one
@@ -133,7 +137,8 @@ A client that fetches URLs it did not write (webhooks, user-supplied links, curs
 `HttpOptions(security=SecurityOptions(block_private_hosts=True))`. Every hop's host is resolved and refused, as
 `ForbiddenDestinationError`, when any address it resolves to is not globally routable: loopback, private, link-local,
 IPv6 site-local, carrier-grade NAT, multicast, reserved or unspecified, with IPv4-mapped and NAT64 addresses judged by
-the IPv4 address they reach. Nothing is sent to a refused host, and the refusal is never retried or charged to a breaker.
+the IPv4 address they reach. Nothing is sent to a refused host, and the refusal is never retried or charged to a
+breaker.
 
 The default transport **pins** each connection to the address it vetted, in the same step as connecting, so a DNS
 answer that changes between the check and the connect (DNS rebinding) cannot redirect it. The request keeps its host

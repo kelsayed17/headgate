@@ -4,9 +4,9 @@ A client's `auth=` is a `headgate.Auth`: an `httpx2.Auth` that declares what it 
 [credential guard](security.md#credentials-stay-on-your-origin) keeps it on your origin and the
 [cache](caching.md#partitions) keeps each credential's entries apart and the credential itself out of storage. httpx2
 runs the flow of a static auth or a `CachedTokenAuth` once per call, above the transport stack, so a retry re-sends the
-request with the credential the flow gave it; a `SigningAuth` signs every attempt afresh, below the retries. headgate ships
-five (the three static ones below, `SigningAuth` and `CachedTokenAuth`); a plain `httpx2.Auth`, `httpx2.BasicAuth` and
-`httpx2.DigestAuth` included, declares nothing, and `Client()` refuses it with a `TypeError`.
+request with the credential the flow gave it; a `SigningAuth` signs every attempt afresh, below the retries. headgate
+ships five (the three static ones below, `SigningAuth` and `CachedTokenAuth`); a plain `httpx2.Auth`, `httpx2.BasicAuth`
+and `httpx2.DigestAuth` included, declares nothing, and `Client()` refuses it with a `TypeError`.
 
 Every one merges without overriding: a header or parameter the call sets itself wins.
 
@@ -45,21 +45,21 @@ class KeyAuth(Auth):
 The flow is held to its declarations: a header or query parameter it sets that it does not declare raises `TypeError`
 naming it before the request is sent, as for a `sign` or an `attach`, since the guard withholds only declared names from
 an origin you do not trust. That holds for every request of the call's the flow sends: the call's own, and one it builds
-in its place. A [request of the flow's own](#requests-of-the-flows-own) needs no declaration, since it carries only
-what the flow put on it, to the origin it is addressed to; nor does a `CachedTokenAuth`'s mint, whose hops are its
-own requests too, each held to the origin it addresses. The flow answers only
-for what it sets, in the names the client read when it was built: not for what a middleware or the guard changed on a
-request it sends again after a 401, nor for `Authorization`, `Proxy-Authorization` and `Cookie`, which the guard
-withholds from every origin you do not trust whatever an auth declares (httpx2's `DigestAuth` sends back the cookies a
-401 sets). A subclass that leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or
-whose names are all one character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the
-class is defined (or, for a property, when the client is built). An `async_auth_flow` is an async generator, an
-`async def` that yields, since httpx2 drives it: a plain `def` that returns the request, or an `async def` that never
-yields it, raises `TypeError` when the class is defined. A decorator's wrapper is judged as it is: an async generator
-function is taken whatever it drives, a coroutine or generator function is refused whatever it wraps, and a plain one
-(`functools.wraps`) is judged by the function it wraps. `credential_identity()` returns `bytes`, the credential's secret material (`key.encode()` for a key
-held as text), which a client's cache hashes, as it does a middleware's; another buffer, a `bytearray` say, is taken as
-the bytes it holds. Anything else, or a `credential_identity` written as a property, raises `TypeError` naming the
+in its place. A [request of the flow's own](#requests-of-the-flows-own) needs no declaration of the names it sets, since
+it carries nothing but what the flow put on it, and only to an origin it may go to; nor does a `CachedTokenAuth`'s mint,
+whose hops are its own requests too, each held to the origin it addresses. The flow answers only for what it sets, in
+the names the client read when it was built: not for what a middleware or the guard changed on a request it sends again
+after a 401, nor for `Authorization`, `Proxy-Authorization` and `Cookie`, which the guard withholds from every origin
+you do not trust whatever an auth declares (httpx2's `DigestAuth` sends back the cookies a 401 sets). A subclass that
+leaves a member out cannot be built, and a declaration that is not a `frozenset` of names, or whose names are all one
+character long (`frozenset("x-api-key")` is a set of its letters, not one name), fails when the class is defined (or,
+for a property, when the client is built). An `async_auth_flow` is an async generator, an `async def` that yields, since
+httpx2 drives it: a plain `def` that returns the request, or an `async def` that never yields it, raises `TypeError`
+when the class is defined. A decorator's wrapper is judged as it is: an async generator function is taken whatever it
+drives, a coroutine or generator function is refused whatever it wraps, and a plain one (`functools.wraps`) is judged by
+the function it wraps. `credential_identity()` returns `bytes`, the credential's secret material (`key.encode()` for a
+key held as text), which a client's cache hashes, as it does a middleware's; another buffer, a `bytearray` say, is taken
+as the bytes it holds. Anything else, or a `credential_identity` written as a property, raises `TypeError` naming the
 class where the cache reads it, as a client with a cache is built. A base class of your own whose `__init_subclass__`
 skips `super().__init_subclass__()` cuts its subclasses off from those checks, so `Client()` refuses them. A declaration
 of `User-Agent`, `Content-Type` or an `Accept` header raises `ValueError` the same way, since each names the client, the
@@ -75,20 +75,20 @@ its declarations and its async flow, `async_auth_flow`, which `SigningAuth` and 
 own `async_auth_flow` runs `auth_flow`, so an `auth_flow` override runs in an `Auth` subclass that writes no
 `async_auth_flow`, as the `Digest` below does; every auth headgate ships writes its own, which never calls `auth_flow`,
 so a subclass of one that overrides `auth_flow` raises `TypeError` when it is defined. A header computed per request
-belongs in a [`SigningAuth`](#signingauth)'s `sign()`. For basic auth, `StaticHeaderAuth({"Authorization": "Basic " +
-base64.b64encode(b"user:pass").decode()})`.
+belongs in a [`SigningAuth`](#signingauth)'s `sign()`. For basic auth,
+`StaticHeaderAuth({"Authorization": "Basic " + base64.b64encode(b"user:pass").decode()})`.
 
 Once a redirect that changed the call's method (a POST a 303, a 302 or a 301 made a GET) has carried the call's request
-to an answer, of any status, the server answered the call, and the call goes on as that redirected request. A flow
-that then yields the call's own request again (the request it was given, or one built with its extensions, with its
-method and URL), as httpx2's `DigestAuth` does on a 401 and a refresh does on a 401 or a 403, has the last request of
-the call's the server answered sent in its place: a new copy of the GET as its redirect gave it, carrying the headers
-and query parameters the auth declares as the yielded request carries them, but for a declared parameter the
-redirect's URL already holds, which keeps the server's value: a presigned `Location`'s own `token`, say, is not
-replaced by the auth's. Nothing the flow holds is edited, the GET it was handed (`response.request`) included. The POST
-is never sent again, so no flow places an order twice. Whatever else the flow yields goes as it is: a request of its
-own, the refused GET (`response.request`) re-authenticated, or a copy of it built with its extensions. A credential that names
-the POST's method and path, as a digest does, is refused on the GET too, and that 401 is the call's `AuthError`.
+to an answer, of any status, the server answered the call, and the call goes on as that redirected request. A flow that
+then yields the call's own request again (the request it was given, or one built with its extensions, with its method
+and URL), as httpx2's `DigestAuth` does on a 401 and a refresh does on a 401 or a 403, has the last request of the
+call's the server answered sent in its place: a new copy of the GET as its redirect gave it, carrying the headers and
+query parameters the auth declares as the yielded request carries them, but for a declared parameter the redirect's URL
+already holds, which keeps the server's value: a presigned `Location`'s own `token`, say, is not replaced by the auth's.
+Nothing the flow holds is edited, the GET it was handed (`response.request`) included. The POST is never sent again, so
+no flow places an order twice. Whatever else the flow yields goes as it is: a request of its own, the refused GET
+(`response.request`) re-authenticated, or a copy of it built with its extensions. A credential that names the POST's
+method and path, as a digest does, is refused on the GET too, and that 401 is the call's `AuthError`.
 
 Digest auth is httpx2's own flow with the declarations added, since `httpx2.DigestAuth` declares nothing:
 
@@ -122,7 +122,8 @@ which the layers below read the call from: the request the flow was handed, one 
 exchange, a login) is marked, `token = yield self.own_request(httpx2.Request("POST", url, data=form))`, one built with
 the call's extensions included, which would otherwise be sent, counted and recorded as the call's.
 
-A registry's flow answers a 401 with a token from the realm the challenge names:
+A registry's flow answers a 401 with a token from the realm the challenge names, on the origin its auth declares as
+its token service's, from its constructor (`own_request_origins`):
 
 <!-- docs-test: run -->
 ```python
@@ -145,8 +146,14 @@ class RegistryAuth(Auth):
     credential_headers: ClassVar = frozenset({"authorization"})
     credential_params: ClassVar = frozenset[str]()
 
-    def __init__(self, basic: str) -> None:
+    def __init__(self, basic: str, *, token_service: str) -> None:
         self._basic = basic
+        self._token_service = token_service  # the realm's origin, from configuration
+
+    @property
+    @override
+    def own_request_origins(self) -> frozenset[str]:
+        return frozenset({self._token_service})
 
     @override
     def credential_identity(self) -> bytes:
@@ -165,25 +172,33 @@ class RegistryAuth(Auth):
         yield request
 
 
-registry = Client(base_url="https://registry.example", auth=RegistryAuth("Basic dXNlcjpwYXNz"))
+registry = Client(
+    base_url="https://registry.example",
+    auth=RegistryAuth("Basic dXNlcjpwYXNz", token_service="https://auth.registry.example"),
+)
 ```
 
 A request of the flow's own gets what a [`CachedTokenAuth`](#cachedtokenauth) mint's hop gets:
 
-- **Trust at its own origin, for itself.** It goes to the origin it is addressed to, which the client need not trust,
-  carrying there what the flow put on it, its headers, its query and its body, so none of its names needs a declaration;
-  and nothing anyone else stamped: a middleware's credentials, and what it copied of the call's headers (the client's,
-  the view's, the call's own), are withheld there unless that origin is trusted. One carrying a credential of the call's
-  (a name the auth declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value, as
-  `headers=request.headers` copies it) raises `TypeError` where it is yielded, unless its origin is trusted with the
-  call's credentials (`base_url`'s, or one of `trusted_origins`): build its headers fresh, or trust the origin if the
-  credential is meant for it, as a refresh endpoint that wants the call's token is. What a server-named realm receives
-  is only what the flow put there, so the flow addresses its own requests from configuration, or from a server it means
-  them for, as the registry names its own realm.
+- **Only to an origin it may go to, and trusted there for itself.** It goes to `base_url`'s origin, a trusted one, or
+  one its auth declares in `own_request_origins` (a `frozenset` of origins, written as `trusted_origins` takes them, as
+  a class attribute or a property, checked where the client is built); one addressed to any other origin is refused
+  before anything is sent, as `ForbiddenDestinationError` named for the auth and the request, since a server may have
+  named that origin (a 401's realm, a next page's URL) and the request carries the auth's credential. At the origin it
+  goes to it carries its headers, its query and its body, so none of its names needs a declaration, but nothing anyone
+  else stamped: a middleware's credentials are withheld there unless that origin is trusted, and so is every header with
+  the call's value (a copy of the client's, the view's or the call's own headers), even one the flow set itself, since
+  nothing tells a value the flow set from one it copied. One carrying a credential of the call's (a name the auth
+  declares, or `Authorization`, `Proxy-Authorization` or `Cookie`, with the call's value, as `headers=request.headers`
+  copies it) raises `TypeError` where it is yielded: build its headers fresh. An origin trusted with the call's
+  credentials (`base_url`'s, or one of `trusted_origins`) may have them, as a refresh endpoint that wants the call's
+  token does, but for the call's `Cookie`, which goes to the call's own origin alone, since the jar scopes a cookie to
+  its domain.
 - **No redirect off that origin.** One within it is followed; one to any other origin, a trusted one's included, is
   refused before it is sent, as `ForbiddenDestinationError` named for the auth and the redirected request, since
-  httpx2 sends a body again on a 307 or a 308. A flow that means to follow one yields the redirected request itself,
-  marked with `own_request`.
+  httpx2 sends a body again on a 307 or a 308. Under `follow_redirects=True`, the default, httpx2 follows a redirect
+  before the flow sees it; a flow that means to follow one has the call made with `follow_redirects=False`, which hands
+  it the 3xx, and yields the redirected request itself, marked with `own_request`, to an origin it may go to.
 - **The call's timeouts and `User-Agent`**: the call's `timeout` extension unless it sets one, every phase cut to what
   the call's deadline leaves, and the client's `User-Agent` unless it sets one. `own_request()` sets its `Host` to its
   own URL's, so one copied from the call's headers names the host it goes to.
@@ -369,9 +384,9 @@ it:
 - **refresh before expiry**, `refresh_margin` (120 s, a class attribute a subclass may set, `refresh_margin = 30.0`)
   before the token expires, or at half its life when that is shorter, because a token expiring mid-flight fails a
   request that may be a write. The cache reads the class's, so one set on an instance (`self.refresh_margin = 30.0`)
-  raises `TypeError` as each call through the auth starts, before a token is minted, and at `seed()`, and a margin
-  given to the class after it is defined is checked there too. A refresh that fails while the held token has not expired yet sends that token
-  instead of failing the call;
+  raises `TypeError` as each call through the auth starts, before a token is minted, and at `seed()`, and a margin given
+  to the class after it is defined is checked there too. A refresh that fails while the held token has not expired yet
+  sends that token instead of failing the call;
 - **one re-mint on a 401**, for a token revoked early, and never a loop. A token minted in the last 60 seconds is not
   re-minted: a 401 on it is a permissions problem, which reaches the caller as the `AuthError` it is. Nor is a token
   re-minted for a 401 to a request sent without it, such as a call to an origin you do not trust, where the credential
@@ -386,8 +401,8 @@ it:
   next call needs the token endpoint.
 
 The mint is the subclass's `mint(request)`: an async generator that yields the requests the mint needs, each an
-[request of its own](#requests-of-the-flows-own) the auth marks itself, so they travel through the owning client's own stack (its
-transport, rate budget, retries, error mapping and, in a test, `fake_network`), and ends by yielding
+[request of its own](#requests-of-the-flows-own) the auth marks itself, so they travel through the owning client's own
+stack (its transport, rate budget, retries, error mapping and, in a test, `fake_network`), and ends by yielding
 `Minted(token, lifetime)`:
 
 <!-- docs-test: run -->
@@ -449,14 +464,18 @@ one. What the flow can count on:
   method and URL, `remaining=None`), and no observer sees an event for it: its time is part of the call's.
 
 Each hop counts toward `HttpOptions.max_redirects`, because httpx2 keeps one history per call; a mint of several hops
-needs a higher limit. A hop is trusted at the origin it addresses, for what the mint put on it, since a mint takes its
-token host from configuration, never from the call's request, whose URL a server may have named (a next page on
-another origin). A hop may carry the mint's credentials there, and to the redirects it answers with on that origin, and
-nowhere else: a redirect to any other origin, a trusted one's included, is refused before it is sent, as
-`ForbiddenDestinationError` named for the auth and the redirected hop, since a client secret in the hop's own headers
-or form body would go with it. What a hop copied of the call's headers (the client's, the view's) is withheld there,
-as a middleware's credentials are, unless that origin is trusted. A mint that means to follow a redirect yields the
-redirected request itself. Its URL is shown with every query value redacted, as a request of a flow's own is.
+needs a higher limit. A hop is trusted at the origin it addresses, for what the mint put on it, and needs no
+declaration (`own_request_origins` is for a flow's own requests): a mint addresses its token endpoint from its own
+configuration, never from the call's request, whose URL a server may have named (a next page on another origin), while
+a flow's own request often answers a server's challenge. A hop may carry the mint's credentials there, and to the
+redirects it answers with on that origin, and nowhere else: a redirect to any other origin, a trusted one's included,
+is refused before it is sent, as `ForbiddenDestinationError` named for the auth and the redirected hop, since a client
+secret in the hop's own headers or form body would go with it. What a hop copied of the call's credentials (its
+`Authorization`, the bearer a 401 refused on a re-mint, its `Cookie`, a name the auth declares) is withheld there, as a
+middleware's credentials are, unless that origin is trusted; a header the mint sets to the value the client sets
+everywhere (a provider's `X-Client-Id`) goes. A mint that means to follow a redirect has the call made with
+`follow_redirects=False`, which hands it the 3xx, and yields the redirected request itself. Its URL is shown with every
+query value redacted, as a request of a flow's own is.
 
 A failed mint is reported as the token endpoint's failure, never the API call's: a `raise_for_status()` becomes
 `AuthError` (401, 403) or `UpstreamStatusError`, a network failure (in the send or reading the body) `TransportError`,
@@ -509,9 +528,9 @@ calls waiting on that mint share its error, and a refresh inside the margin send
 
 ### A token and a signature
 
-One auth cannot be both: a class of `CachedTokenAuth` and `SigningAuth` is refused where it is defined, since each runs a
-flow of its own. Subclass `CachedTokenAuth` for the token, and sign each attempt in a
+One auth cannot be both: a class of `CachedTokenAuth` and `SigningAuth` is refused where it is defined, since each runs
+a flow of its own. Subclass `CachedTokenAuth` for the token, and sign each attempt in a
 [middleware](configuration.md#middleware), which sees the token on the request and declares what it sets. A middleware
-runs before the rate budget's wait, where a `SigningAuth` signs after it, so a signature that is valid for less time than
-a call may queue (under a tight `Rate`, or a provider's pause) needs a rate the queue stays short under, or a longer
-validity.
+runs before the rate budget's wait, where a `SigningAuth` signs after it, so a signature that is valid for less time
+than a call may queue (under a tight `Rate`, or a provider's pause) needs a rate the queue stays short under, or a
+longer validity.

@@ -421,10 +421,11 @@ class ForbiddenDestinationError(ClientError):
     IPv4-mapped and NAT64 forms included. The destination usually comes from data (a redirect, a cursor URL, a URL a
     user supplied) rather than from configuration, so it is its own subtype rather than a
     :class:`ClientConfigurationError`: a boundary can answer it as the caller's bad input. Also raised for a request
-    an auth sends of its own (:meth:`~headgate.Auth.own_request`, a :class:`~headgate.CachedTokenAuth` mint's hop)
-    redirected off the origin it was addressed to, a trusted one's included, named for the auth and that request; and
-    for a body a hook or an auth flow wrote, about to go to an origin the client does not trust. Nothing was sent, so
-    it is never retried and never charged to a circuit breaker.
+    an auth flow sends of its own (:meth:`~headgate.Auth.own_request`) addressed to an origin neither trusted nor in
+    its auth's :attr:`~headgate.Auth.own_request_origins`, which a server may have named; for one, or a
+    :class:`~headgate.CachedTokenAuth` mint's hop, redirected off the origin it was addressed to, a trusted one's
+    included, each named for the auth and that request; and for a body a hook or an auth flow wrote, about to go to an
+    origin the client does not trust. Nothing was sent, so it is never retried and never charged to a circuit breaker.
     """
 
 

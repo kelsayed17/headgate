@@ -92,6 +92,8 @@ class _Own(Auth):
 class _ExchangingAuth(_Own):
     """An auth of one's own whose flow makes its own token exchange, from the API key in its body, as the mint does."""
 
+    own_request_origins: ClassVar = frozenset({_MINT_ORIGIN})
+
     @override
     async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         response = yield self.own_request(httpx2.Request("POST", _MINT_URL, json={"api_key": _API_KEY}))
@@ -346,6 +348,28 @@ async def test_an_unseeded_mint_is_refused_when_replaying(
         with pytest.raises(AssertionError, match=r"seed the auth"):
             await client.get("data", expect=as_bytes)
     assert sent == []
+
+
+async def test_a_replay_under_once_of_a_recorded_cassette_refuses_an_unseeded_mint(tmp_path: Path) -> None:
+    """Refuse an unseeded mint under ``record_mode="once"`` over a recorded cassette, which vcrpy replays (a guard).
+
+    A filter built with ``replaying=False`` there leaves the mint out as when recording, and vcrpy sends it on to the
+    network, the secret with it, so the guide's recipe builds the filter with ``replaying=True`` whenever vcrpy replays.
+    """
+    cassette = tmp_path / "call.yaml"
+    await _record(cassette, _MintingAuth())
+    for replaying in (False, True):
+        sent: list[httpx2.Request] = []
+        filtered = CassetteFilter(auths=(_MintingAuth(),), replaying=replaying)
+        network = httpx2.MockTransport(lambda request, sent=sent: sent.append(request) or _network(request))
+        with vcr.VCR(**filtered.vcr_config()).use_cassette(str(cassette), record_mode="once"):
+            client = _client(_MintingAuth(), filtered, network, middleware=False)
+            if replaying:
+                with pytest.raises(AssertionError, match=r"seed the auth"):
+                    await client.get("data", expect=as_bytes)
+            else:
+                assert await client.get("data", expect=as_bytes) == _BODY
+        assert [str(request.url) for request in sent] == ([] if replaying else [_MINT_URL])
 
 
 class _MintsByQuery(CachedTokenAuth):

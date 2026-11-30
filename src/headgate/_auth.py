@@ -73,6 +73,7 @@ from headgate._url import redact_secrets, register_secret_params, with_query_pai
 from headgate.errors import ClientConfigurationError, ResponseParseError
 from headgate.retry._policy import REPLAYABLE_BODY
 from headgate.security._credentials import (
+    ALWAYS_WITHHELD,
     AUTH_HOP,
     AUTH_SENDING,
     BODY_STAMPED,
@@ -340,18 +341,33 @@ async def _read_hop(response: httpx2.Response, source: str, sender: Sender = Sen
     return response
 
 
-def _prepare_hop(hop: object, call: httpx2.Request, source: str, sender: Sender = Sender.MINT) -> httpx2.Request:
+def _the_calls_credentials(auth: Auth) -> frozenset[str]:
+    """Return the headers (lower case) a call carries a credential in: those every auth may set, and *auth*'s own."""
+    return ALWAYS_WITHHELD | frozenset(name.lower() for name in auth.credential_headers)
+
+
+def _prepare_hop(
+    hop: object,
+    call: httpx2.Request,
+    source: str,
+    sender: Sender = Sender.MINT,
+    *,
+    credentials: frozenset[str] | None = None,
+) -> httpx2.Request:
     """Return *hop*, a request *source*'s mint (or flow, *sender*) sends of its own for *call*, marked as its own.
 
     The marks are :data:`AUTH_HOP` (*sender*) and the :data:`~headgate.security._credentials.CHAIN_ORIGIN` the
-    credential guard trusts the hop at, for itself, and holds its redirects to, and the names of the headers it
-    carries with the call's values (:data:`~headgate.security._credentials.COPIED_HEADERS`), which the guard withholds
-    there: a copy of the call's headers carries the client's, the view's and the call's. A hop that sets no
-    ``timeout`` extension of its own takes the call's: a request built by hand has none, and a token host that never
-    answered would hold the call, and the mint's lock, until the deadline. Either way the hop's timeouts are cut to the
-    time the call's deadline leaves. A hop that sets no ``User-Agent`` takes the call's, the client's: httpx2 adds a
-    client's own headers only to the requests it builds. A hop built with the call's extensions is held to no call's
-    context, so its sends are its own, retried under the client's policy, and none of them is a send of the call's.
+    credential guard trusts the hop at, for itself, and holds its redirects to, and the names of the headers it carries
+    with the call's values (:data:`~headgate.security._credentials.COPIED_HEADERS`), which the guard withholds there: a
+    copy of the call's headers carries the client's, the view's and the call's. Of a mint's hop only the call's
+    *credentials* count (``Authorization``, ``Proxy-Authorization``, ``Cookie``, the names its auth declares): a header
+    the mint sets with the value the client sets everywhere (a provider's ``X-Client-Id``) is the token endpoint's to
+    get. A hop that sets no ``timeout`` extension of its own takes the call's: a request built by hand has none, and a
+    token host that never answered would hold the call, and the mint's lock, until the deadline. Either way the hop's
+    timeouts are cut to the time the call's deadline leaves. A hop that sets no ``User-Agent`` takes the call's, the
+    client's: httpx2 adds a client's own headers only to the requests it builds. A hop built with the call's extensions
+    is held to no call's context, so its sends are its own, retried under the client's policy, and none of them is a
+    send of the call's.
 
     :raises TypeError: for a step that is no request (the token alone, or a tuple of it and its lifetime), named by its
         type alone, since it may be the token.
@@ -373,7 +389,9 @@ def _prepare_hop(hop: object, call: httpx2.Request, source: str, sender: Sender 
     extensions = {key: value for key, value in hop.extensions.items() if not isinstance(value, CallContext)}
     extensions |= {AUTH_HOP: sender, SENT_BY: source, CHAIN_ORIGIN: origin_text(hop.url.origin)}
     extensions[COPIED_HEADERS] = frozenset(
-        name for name in hop.headers if hop.headers.get_list(name) == call.headers.get_list(name)
+        name
+        for name in hop.headers
+        if (credentials is None or name in credentials) and hop.headers.get_list(name) == call.headers.get_list(name)
     )
     timeout = call.extensions.get("timeout")
     if "timeout" not in extensions and isinstance(timeout, dict):
@@ -460,24 +478,40 @@ class Auth(httpx2.Auth, ABC):
     def credential_identity(self) -> bytes:
         """Return stable bytes naming the credential (its secret material); never stored, only hashed."""
 
+    @property
+    def own_request_origins(self) -> frozenset[str]:
+        """The origins this auth's own requests (:meth:`own_request`) may go to besides the trusted ones: none.
+
+        A ``frozenset`` of origins, written as ``SecurityOptions(trusted_origins=)`` takes them
+        (``"https://auth.registry.example"``), as a class attribute or a property, read and checked where a client is
+        built. A request of the flow's own addressed to an origin that is neither ``base_url``'s, nor a trusted one,
+        nor declared here is refused before it is sent, since a server may have named it (a 401's realm). A
+        :class:`CachedTokenAuth` mint's hops need none: a mint addresses its token endpoint from its own configuration.
+        """
+        return frozenset()
+
     def own_request(self, request: httpx2.Request, /) -> httpx2.Request:
         """Mark *request*, one this auth's flow sends of its own (a token exchange, a login), as its own; return it.
 
-        A flow yields what this returns, ``token = yield self.own_request(httpx2.Request("POST", url, data=form))``,
-        and every request it yields is the call's (one carrying the call's extensions) or such an own request: any
-        other raises ``TypeError`` before it is sent. Under a headgate client an own request is trusted at the origin it
-        is addressed to, for itself, as a :class:`CachedTokenAuth` mint's hop is: it carries there what the flow put
-        on it, and nothing a middleware, the client, the view or the call set, unless that origin is trusted, and one
+        A flow yields what this returns, ``token = yield self.own_request(httpx2.Request("POST", url, data=form))``, and
+        every request it yields is the call's (one carrying the call's extensions) or such an own request: any other
+        raises ``TypeError`` before it is sent. Under a headgate client an own request goes only to ``base_url``'s
+        origin, a trusted one, or one this auth declares in :attr:`own_request_origins`, since a server may have named
+        any other (a 401's realm): one addressed elsewhere is refused before anything is sent. At its origin it is
+        trusted for itself, as a :class:`CachedTokenAuth` mint's hop is: it carries there what the flow put on it, and
+        nothing a middleware set, nor what it carries with the call's values, unless that origin is trusted. One
         carrying a credential of the call's (a copy of the call's headers) raises ``TypeError`` where it is yielded,
-        unless that origin is trusted with the call's credentials (``base_url``'s, or one of ``trusted_origins``).
-        A redirect off that origin is refused. It takes the call's timeouts, cut to what the call's deadline leaves, and
-        the call's ``User-Agent``, unless it sets its own; its sends are its own, retried under the client's retry
-        policy and none of them a send of the call's; its answer arrives read, up to 1 MiB; its failure is named for
-        this auth and its request, never the call's, with every query value redacted, as httpx2's log line shows it; it
-        is never looked up in the cache nor stored; and a ``CassetteFilter`` refuses it, since no cassette can hold it.
-        Its headers and query parameters need no declaration. A flow that ends on an own request raises its error, or
-        ``TypeError`` after its success, since httpx2 takes a flow's last answer for the call's. Under a bare
-        ``httpx2.AsyncClient`` nothing reads the mark.
+        unless that origin is trusted with the call's credentials (``base_url``'s, or one of ``trusted_origins``); one
+        carrying the call's ``Cookie`` raises it at any origin but the call's own. A redirect off that origin is
+        refused, and a flow follows one itself only with ``follow_redirects=False`` on the call, which hands it the
+        redirect. It takes the call's timeouts, cut to what the call's deadline leaves, and the call's ``User-Agent``,
+        unless it sets its own; its sends are its own, retried under the client's retry policy and none of them a send
+        of the call's; its answer arrives read, up to 1 MiB; its failure is named for this auth and its request, never
+        the call's, with every query value redacted, as httpx2's log line shows it; it is never looked up in the cache
+        nor stored; and a ``CassetteFilter`` refuses it, since no cassette can hold it. Its headers and query parameters
+        need no declaration. A flow that ends on an own request raises its error, or ``TypeError`` after its success,
+        since httpx2 takes a flow's last answer for the call's. Under a bare ``httpx2.AsyncClient`` nothing reads the
+        mark.
 
         *request*'s ``Host`` is set to its own URL's, so one copied from the call's headers names the host it goes to.
 
@@ -1507,8 +1541,10 @@ class CachedTokenAuth[TokenT = str](Auth):
     mint needs, so they travel through the owning client's own stack (its transport, rate budget, retries and error
     mapping, and a test's ``fake_network``), each a request of its own (:meth:`Auth.own_request`) the auth marks
     itself, and ends by yielding :class:`Minted`. A hop is trusted at the origin it is addressed to, for what the mint
-    put on it, and a redirect off that origin is refused, a trusted one's included, so a mint takes its token host from
-    configuration, never from the call's URL, which a server may have named (a next page on another origin). A mint
+    put on it, with no declaration (:attr:`Auth.own_request_origins` is for a flow's own requests), and a redirect off
+    that origin is refused, a trusted one's included, so a mint takes its token host from configuration, never from
+    the call's URL, which a server may have named (a next page on another origin). What a hop copied of the call's
+    credentials (its ``Authorization``, its ``Cookie``) is withheld at an untrusted token host. A mint
     that makes no request of its own (a vendor SDK's call) yields only the :class:`Minted`. Whatever a mint sends,
     its hops or a vendor SDK's request, a ``CassetteFilter`` keeps out of its cassettes. A subclass without one cannot
     be built.
@@ -1862,7 +1898,9 @@ class CachedTokenAuth[TokenT = str](Auth):
                             try:
                                 step = await self._mint_step(anext(mint))
                                 while not isinstance(step, Minted):
-                                    hop_response = yield _prepare_hop(step, request, type(self).__name__)
+                                    hop_response = yield _prepare_hop(
+                                        step, request, type(self).__name__, credentials=_the_calls_credentials(self)
+                                    )
                                     hop_response = await self._mint_step(_read_hop(hop_response, type(self).__name__))
                                     step = await self._mint_step(mint.asend(hop_response), hop_response.request)
                             except StopAsyncIteration:

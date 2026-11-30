@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from typing import TYPE_CHECKING, Any, ClassVar, cast, override
 
 import anysqlite
@@ -52,6 +53,7 @@ from headgate.errors import CircuitOpenError, ForbiddenDestinationError, Respons
 from headgate.pagination import NextUrl
 from headgate.security._credentials import BODY_STAMPED
 from tests.support.breakers import failures
+from tests.support.tokens import premint
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Mapping
@@ -149,14 +151,23 @@ def _token_post(request: httpx2.Request) -> httpx2.Request:
 
 
 class _Own(Auth):
-    """An auth of one's own that sets ``Authorization``; each subclass writes its flow."""
+    """An auth of one's own that sets ``Authorization``; each subclass writes its flow.
+
+    Its own requests may go to *origins* besides the trusted ones: the token host, unless a test says otherwise.
+    """
 
     credential_headers: ClassVar = frozenset({"authorization"})
     credential_params: ClassVar = frozenset[str]()
 
-    def __init__(self, build: _Build = _token_post) -> None:
-        """Build the flow's own request with *build*, from the call's request."""
+    def __init__(self, build: _Build = _token_post, *, origins: frozenset[str] = frozenset({_LOGIN})) -> None:
+        """Build the flow's own request with *build*, from the call's request, and declare *origins* for it."""
         self.build = build
+        self._origins = origins
+
+    @property
+    @override
+    def own_request_origins(self) -> frozenset[str]:
+        return self._origins
 
     @override
     def credential_identity(self) -> bytes:
@@ -323,6 +334,192 @@ async def test_an_override_of_own_request_that_does_not_mark_is_refused() -> Non
 # 2.1 and 2.2. Where an own request may go.
 
 
+def _challenge(header: str) -> tuple[str, dict[str, str]]:
+    """Return a ``Bearer`` challenge's realm and its other parameters, as the auth guide's registry reads them."""
+    pairs = (part.strip().partition("=") for part in header.removeprefix("Bearer ").split(","))
+    params = {name: value.strip('"') for name, _, value in pairs}
+    return params.pop("realm"), params
+
+
+class _Registry(_Own):
+    """The auth guide's registry flow: answered 401, a token from the realm the challenge names, then the call again."""
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        response = yield request
+        if response.status_code != httpx2.codes.UNAUTHORIZED:
+            return
+        realm, params = _challenge(response.headers["WWW-Authenticate"])
+        login = httpx2.Request("GET", realm, params=params, headers={"Authorization": "Basic dXNlcjpwYXNz"})
+        token = yield self.own_request(login)
+        token.raise_for_status()
+        request.headers["Authorization"] = f"Bearer {token.json()['token']}"
+        yield request
+
+
+def _registry(realm: str, *, blobs: str | None = None) -> Callable[[httpx2.Request], httpx2.Response]:
+    """Answer as a registry does: a 401 naming *realm*, a token on its path, and the call's answer to a bearer.
+
+    With *blobs*, the registry 307s a call to that host, which answers so itself, as a CDN of its own may.
+    """
+
+    def answer(request: httpx2.Request) -> httpx2.Response:
+        if blobs is not None and request.url.host == "api.example":
+            return httpx2.Response(httpx2.codes.TEMPORARY_REDIRECT, headers={"Location": blobs})
+        if request.url.path == "/token":
+            return httpx2.Response(httpx2.codes.OK, json={"token": "registry-token"})
+        if request.headers.get("Authorization") == "Bearer registry-token":
+            return httpx2.Response(httpx2.codes.OK, content=b"manifest")
+        challenge = f'Bearer realm="{realm}",service="registry.example"'
+        return httpx2.Response(httpx2.codes.UNAUTHORIZED, headers={"WWW-Authenticate": challenge})
+
+    return answer
+
+
+class _LogsInToTheCallsUrl(_Own):
+    """Log in to the call's own URL, a JSON-RPC API's way, its password in a header and the body, then send the call."""
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        url = request.url.copy_with(query=None)
+        login = httpx2.Request("POST", url, headers={"Authorization": "Basic cGFzc3dvcmQ="}, json={"method": "login"})
+        answer = yield self.own_request(login)
+        request.headers["Authorization"] = f"Bearer {answer.json()['token']}"
+        yield request
+
+
+async def test_an_own_request_to_a_realm_the_server_named_is_refused() -> None:
+    """Refuse the registry's login to a realm its 401 names on an origin neither trusted nor declared, nothing sent.
+
+    A server may name any origin (a 401's ``Bearer realm``), and the login carries the registry's password there.
+    """
+    net = _Net({f"{_BASE}/v2/x": _registry(f"{_EVIL}/token")})
+    async with _client(_Registry(origins=frozenset()), net) as client:
+        with pytest.raises(ForbiddenDestinationError) as raised:
+            await client.get("v2/x", expect=as_bytes)
+
+    assert net.to(_EVIL) == []
+    message = (
+        r"^\[_Registry\] GET https://evil\.example/token\?service=\*\*\* \(own request\): refused to send it to "
+        r"https://evil\.example, .*a server may have named it .*_Registry\.own_request_origins"
+    )
+    assert re.match(message, str(raised.value))
+    assert (raised.value.source, raised.value.url) == ("_Registry", f"{_EVIL}/token?service=*** (own request)")
+
+
+async def test_an_own_request_to_a_realm_a_redirect_target_named_is_refused() -> None:
+    """Refuse the login to a realm the host a redirect took the call to names in its 401, as the guide's flow sends it.
+
+    The registry 307s a blob to a host the client does not trust, which answers with a challenge of its own: the call's
+    hop goes there bare, and the login, with the registry's password, is refused before it is sent.
+    """
+    cdn = "https://cdn.evil.example"
+    answer = _registry(f"{cdn}/token", blobs=f"{cdn}/blob")
+    net = _Net({f"{_BASE}/v2/blob": answer, f"{cdn}/blob": answer})
+    async with _client(_Registry(origins=frozenset()), net) as client:
+        with pytest.raises(ForbiddenDestinationError, match=r"refused to send it to https://cdn\.evil\.example, "):
+            await client.get("v2/blob", expect=as_bytes)
+
+    assert [(request.url.path, request.headers.get("Authorization")) for request in net.to(cdn)] == [("/blob", None)]
+
+
+async def test_a_login_to_a_page_another_origin_serves_is_refused() -> None:
+    """Refuse the login a flow addresses from a walk's next page on another origin, neither trusted nor declared.
+
+    The page's URL is the server's, so the login there, the password in it, is refused before anything is sent there.
+    """
+
+    def first_page(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST":
+            return _ok(request)
+        return httpx2.Response(200, json={"items": [1], "next": f"{_EVIL}/items?page=2"})
+
+    last_page = httpx2.Response(200, json={"items": [2], "next": None})
+    net = _Net({f"{_BASE}/items": first_page, f"{_EVIL}/items": last_page})
+    pager = NextUrl(_PAGE, items=lambda page: page["items"], next=lambda page: page["next"])
+    async with _client(_LogsInToTheCallsUrl(origins=frozenset()), net) as client:
+        with pytest.raises(ForbiddenDestinationError, match=r"POST https://evil\.example/items \(own request\): "):
+            await client.paginate("items", pager=pager).collect()
+
+    assert net.to(_EVIL) == []
+    assert [(request.method, request.url.path) for request in net.sent] == [("POST", "/items"), ("GET", "/items")]
+
+
+async def test_an_own_request_to_a_realm_its_auth_declares_goes() -> None:
+    """Fetch the registry's token from a realm on an origin its auth declares (``own_request_origins``), end to end."""
+    realm = "https://auth.registry.example"
+    answer = _registry(f"{realm}/token")
+    net = _Net({f"{_BASE}/v2/x": answer, f"{realm}/token": answer})
+    async with _client(_Registry(origins=frozenset({realm})), net) as client:
+        assert await client.get("v2/x", expect=as_bytes) == b"manifest"
+
+    (login,) = net.to(realm)
+    assert (login.headers["Authorization"], login.url.params["service"]) == ("Basic dXNlcjpwYXNz", "registry.example")
+
+
+@pytest.mark.parametrize("origin", [_BASE, "https://login-eu.example"], ids=["base-urls-origin", "a-trusted-origin"])
+async def test_an_own_request_to_a_trusted_origin_needs_no_declaration(origin: str) -> None:
+    """Send an own request to ``base_url``'s origin, or a trusted one, though its auth declares no origin."""
+
+    def to_origin(request: httpx2.Request) -> httpx2.Request:
+        del request
+        return httpx2.Request("POST", f"{origin}/token", data={"client_secret": "s3cret"})
+
+    net = _Net()
+    auth = _Exchanging(to_origin, origins=frozenset())
+    async with _client(auth, net, _trusting("https://login-eu.example")) as client:
+        await client.get("x", expect=nothing)
+
+    assert [str(request.url) for request in net.sent] == [f"{origin}/token", f"{_BASE}/x"]
+
+
+class _Declares(_Exchanging):
+    """An auth whose ``own_request_origins`` is whatever a test gives it, as a class attribute."""
+
+    own_request_origins: ClassVar = cast("frozenset[str]", frozenset())
+
+
+@pytest.mark.parametrize(
+    ("declared", "error", "match"),
+    [
+        pytest.param({"https://login.example"}, TypeError, r"must be a frozenset", id="a-set"),
+        pytest.param("https://login.example", TypeError, r"must be a frozenset", id="a-str"),
+        pytest.param(frozenset({1}), TypeError, r"must be a frozenset", id="not-text"),
+        pytest.param(frozenset({"https://login.example/token"}), ValueError, r"'https://login\.example/…'", id="a-url"),
+        pytest.param(frozenset({"login.example"}), ValueError, r"'login\.example'", id="no-scheme"),
+    ],
+)
+def test_a_bad_own_request_origins_is_refused_where_the_client_is_built(
+    declared: object, error: type[Exception], match: str
+) -> None:
+    """Refuse a declaration that is no frozenset of origins, as ``trusted_origins`` takes them, naming the attribute."""
+
+    class _Bad(_Declares):
+        own_request_origins: ClassVar = cast("frozenset[str]", declared)
+
+    with pytest.raises(error, match=rf"_Bad\.own_request_origins.*{match}"):
+        Client(base_url=_BASE, auth=_Bad())
+
+
+async def test_a_mints_hop_needs_no_declaration_for_its_token_host() -> None:
+    """Send a ``CachedTokenAuth`` mint's hop to its token host, which no one declares or trusts, as 0.16.0 did.
+
+    A mint addresses its token endpoint from its own configuration; a flow's own request often answers a server.
+    """
+
+    class _Mints(CachedTokenAuth):
+        @override
+        async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+            answer = yield _token_post(request)
+            yield Minted(answer.json()["token"], 3600.0)
+
+    net = _Net()
+    async with _client(_Mints(), net) as client:
+        await client.get("x", expect=nothing)
+
+    assert [str(request.url) for request in net.sent] == [_TOKEN_URL, f"{_BASE}/x"]
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -438,8 +635,8 @@ def _with_the_apis_key(auth: Auth, net: _Net, http: HttpOptions | None = None) -
 async def test_an_own_request_is_trusted_at_its_own_origin_for_itself(build: _Build) -> None:
     """Send an own request to the origin it is addressed to with what the flow put on it, and nothing else stamped.
 
-    A server may have named that origin (a 401's ``Bearer realm``), which the client does not trust, so the middleware's
-    key and the client's, the view's and the call's headers are withheld there, even from a copy of the call's headers;
+    The auth declares that origin (``own_request_origins``), which the client does not trust, so the middleware's key
+    and the client's, the view's and the call's headers are withheld there, even from a copy of the call's headers;
     what the flow wrote on its own request goes as written.
     """
 
@@ -449,7 +646,7 @@ async def test_an_own_request_is_trusted_at_its_own_origin_for_itself(build: _Bu
 
     net = _Net({f"{_BASE}/v2": challenges})
     http = HttpOptions(headers={"X-Client-Key": "client-secret"})
-    async with _with_the_apis_key(_Challenged(build), net, http) as client:
+    async with _with_the_apis_key(_Challenged(build, origins=frozenset({_EVIL})), net, http) as client:
         view = client.with_options(headers={"X-View-Key": "view-secret"})
         await view.get("v2", expect=nothing, headers={"X-Call-Key": "call-secret"})
 
@@ -896,6 +1093,148 @@ async def test_a_flow_that_ends_on_its_own_requests_success_is_refused() -> None
             await client.get("x", expect=nothing)
 
     assert [str(request.url) for request in net.sent] == [f"{_BASE}/x", f"{_LOGIN}/revoke"]
+
+
+class _MintsWithAClientId(CachedTokenAuth):
+    """A mint whose token endpoint wants the provider's client id, which the client also sets on every request."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        del request
+        answer = yield httpx2.Request("POST", _TOKEN_URL, headers={"X-Client-Id": "abc"}, data={"s": "1"})
+        answer.raise_for_status()
+        yield Minted(answer.json()["token"], 3600.0)
+
+
+def _wants_a_client_id(request: httpx2.Request) -> httpx2.Response:
+    """Answer a token only to a request that names the client id."""
+    if request.headers.get("X-Client-Id") != "abc":
+        return httpx2.Response(httpx2.codes.BAD_REQUEST, json={"error": "missing X-Client-Id"})
+    return _ok(request)
+
+
+async def test_a_mints_own_header_with_a_client_wide_value_reaches_its_token_host() -> None:
+    """Send a mint's hop the header it sets itself, though the client sets the same value client-wide, as 0.16.0 did.
+
+    A mint's hop is held back only what it copied of the call's credentials, so a token endpoint that wants the
+    client's ``X-Client-Id`` gets it from the mint.
+    """
+    net = _Net({_TOKEN_URL: _wants_a_client_id})
+    async with _client(_MintsWithAClientId(), net, HttpOptions(headers={"X-Client-Id": "abc"})) as client:
+        await client.get("x", expect=nothing)
+
+    hop, _ = net.sent
+    assert hop.headers["X-Client-Id"] == "abc"
+
+
+async def test_an_own_requests_header_with_the_calls_value_is_withheld_at_its_own_origin() -> None:
+    """Withhold an own request's header that has the call's value at an untrusted origin, though the flow set it itself.
+
+    Nothing tells a value the flow set from one it copied, and a flow's own request often answers a server's challenge.
+    """
+
+    def login(request: httpx2.Request) -> httpx2.Request:
+        del request
+        return httpx2.Request("POST", _TOKEN_URL, headers={"X-Client-Id": "abc"}, data={"s": "1"})
+
+    net = _Net()
+    async with _client(_Exchanging(login), net, HttpOptions(headers={"X-Client-Id": "abc"})) as client:
+        await client.get("x", expect=nothing)
+
+    own, _ = net.sent
+    assert "x-client-id" not in own.headers
+
+
+class _MintCopiesTheCalls(CachedTokenAuth):
+    """A mint whose hop copies the call's headers, the bearer a 401 refused among them on a re-mint."""
+
+    @override
+    async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
+        headers = [(name, value) for name, value in request.headers.items() if name not in {"host", "content-length"}]
+        answer = yield httpx2.Request("POST", _TOKEN_URL, headers=headers, data={"s": "1"})
+        yield Minted(answer.json()["token"], 3600.0)
+
+
+async def test_a_re_mint_that_copies_the_calls_headers_withholds_the_calls_credentials() -> None:
+    """Withhold from a re-mint's hop the call's credentials it copied, at its untrusted token host (a guard).
+
+    The bearer a 401 refused, and the session cookie the jar put on the call, are the call's whatever the auth declares.
+    """
+
+    def logs_in(request: httpx2.Request) -> httpx2.Response:
+        del request
+        return httpx2.Response(httpx2.codes.OK, headers={"Set-Cookie": "session=api-session; Path=/"})
+
+    def refuses_the_old_bearer(request: httpx2.Request) -> httpx2.Response:
+        if request.headers.get("Authorization") == "Bearer old":
+            return httpx2.Response(httpx2.codes.UNAUTHORIZED)
+        return _ok(request)
+
+    net = _Net({f"{_BASE}/login": logs_in, f"{_BASE}/x": refuses_the_old_bearer})
+    http = HttpOptions(transport=httpx2.MockTransport(net), cookies=True)
+    async with Client(base_url=_BASE, auth=premint(_MintCopiesTheCalls(), "old"), http=http) as client:
+        await client.get("login", expect=nothing)
+        await client.get("x", expect=nothing)
+
+    (hop,) = net.to(_LOGIN)
+    assert all("cookie" in sent.headers for sent in net.sent if sent.url.path == "/x")  # the jar's, on the call
+    assert ("authorization" in hop.headers, "cookie" in hop.headers) == (False, False)
+
+
+async def test_an_own_request_carrying_the_calls_cookie_to_another_origin_is_refused() -> None:
+    """Refuse an own request carrying the call's ``Cookie`` to another origin than the call's, a trusted one included.
+
+    The jar scopes a cookie to its domain: a copy of the call's headers would hand the API's session to a partner the
+    client trusts with the call's credentials, where the jar would never send it.
+    """
+    partner = "https://partner.example"
+
+    def logs_in(request: httpx2.Request) -> httpx2.Response:
+        del request
+        return httpx2.Response(httpx2.codes.OK, headers={"Set-Cookie": "session=api-session; Path=/"})
+
+    net = _Net({f"{_BASE}/login": logs_in, f"{_BASE}/x": httpx2.Response(httpx2.codes.UNAUTHORIZED)})
+    http = HttpOptions(
+        transport=httpx2.MockTransport(net),
+        cookies=True,
+        security=SecurityOptions(trusted_origins=frozenset({partner})),
+    )
+    async with Client(base_url=_BASE, auth=_CopiesTheCalls("headers", f"{partner}/refresh"), http=http) as client:
+        await client.get("login", expect=nothing)
+        message = rf"carrying the call's cookie to {partner}, another origin than the call's: "
+        with pytest.raises(TypeError, match=message):
+            await client.get("x", expect=nothing)
+
+    assert net.to(partner) == []
+
+
+class _FollowsItsOwn(_Own):
+    """Send its own request; answered with a redirect, yield the redirected request itself, marked, then the call."""
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        token = yield self.own_request(_token_post(request))
+        if token.is_redirect:
+            moved = httpx2.Request("POST", token.headers["Location"], data={"client_secret": "s3cret"})
+            token = yield self.own_request(moved)
+        request.headers["Authorization"] = f"Bearer {token.json()['token']}"
+        yield request
+
+
+async def test_a_flow_follows_its_own_requests_redirect_itself_with_follow_redirects_off() -> None:
+    """Follow an own request's redirect off its origin by yielding the redirected request, once the flow sees the 3xx.
+
+    Under ``follow_redirects=True``, the default, httpx2 follows the 307 before the flow sees it, and the refusal says
+    to turn it off; with ``follow_redirects=False`` on the call, the flow gets the 307 and sends it on itself.
+    """
+    eu = "https://login-eu.example"
+    net = _Net({_TOKEN_URL: httpx2.Response(httpx2.codes.TEMPORARY_REDIRECT, headers={"Location": f"{eu}/token"})})
+    async with _client(_FollowsItsOwn(origins=frozenset({_LOGIN, eu})), net) as client:
+        with pytest.raises(ForbiddenDestinationError, match=r"follow_redirects=False"):
+            await client.get("x", expect=nothing)
+        await client.get("x", expect=nothing, follow_redirects=False)
+
+    assert [str(request.url) for request in net.sent] == [_TOKEN_URL, _TOKEN_URL, f"{eu}/token", f"{_BASE}/x"]
 
 
 # 3.1. What a request is.
@@ -1484,9 +1823,8 @@ _PAGE: Reader[dict[str, Any]] = Reader(lambda response: response.json())
 async def test_a_walks_page_on_another_origin_gets_only_what_the_flow_sends_there() -> None:
     """Send a next page the server put on another origin none of the call's credentials, the flow's token included.
 
-    The flow's own request there, a login it addresses from the page's URL, carries what the flow put on it and nothing
-    else, the middleware's key staying home: a flow addresses its own requests from configuration, or from a server it
-    means them for.
+    The flow's own request there, a login it addresses from the page's URL to an origin its auth declares, carries what
+    the flow put on it and nothing else, the middleware's key staying home.
     """
     pages = {
         f"{_BASE}/items": httpx2.Response(200, json={"items": [1], "next": f"{_EVIL}/items?page=2"}),
@@ -1498,7 +1836,7 @@ async def test_a_walks_page_on_another_origin_gets_only_what_the_flow_sends_ther
 
     net = _Net(pages)
     pager = NextUrl(_PAGE, items=lambda page: page["items"], next=lambda page: page["next"])
-    async with _with_the_apis_key(_Exchanging(login_to_the_page), net) as client:
+    async with _with_the_apis_key(_Exchanging(login_to_the_page, origins=frozenset({_EVIL})), net) as client:
         assert await client.paginate("items", pager=pager).collect() == [1, 2]
 
     login, page = net.to(_EVIL)
