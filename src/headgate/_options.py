@@ -19,9 +19,8 @@ import math
 import re
 import ssl
 import uuid
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
-from types import MemberDescriptorType
 from typing import ClassVar, Final, Unpack, cast, final, override
 
 import httpx2
@@ -44,7 +43,6 @@ from headgate._core import (
     check_not_letters,
     check_number,
     check_options,
-    named,
     origin_of,
     origin_text,
     path_has_fragment,
@@ -284,9 +282,6 @@ def _uuid4_text() -> str:
 #: The keys :class:`IdempotencyKeys` makes when given no factory: random UUIDs, as text.
 _RANDOM_UUIDS: Final = Described(_uuid4_text, "str(uuid.uuid4())")
 
-#: How a refusal of a key a factory made names the factory.
-_FACTORY: Final = "IdempotencyKeys(factory=...)"
-
 
 @final
 @sealed("set header and factory, which are all the client reads")
@@ -296,31 +291,23 @@ class IdempotencyKeys:
 
     The key is stamped before the retry layer, so every attempt of one call carries the same key and the upstream can
     recognize a re-send. A call can pass its own with ``idempotency_key=``, and a key the caller set in ``headers=``
-    is kept. ``factory`` makes each key, a random UUID's text by default; it is called once where the keys are built,
-    the one way to see what it makes, and the key it makes then is checked and dropped.
+    is kept. ``factory`` makes each key, a random UUID's text by default. It is called for each POST or PATCH that
+    needs one, never where the keys are built or copied, so it may read what only a call has (a request's
+    ``ContextVar``); a key it returns that is not a ``str``, is empty or blank, or is a value no header can carry fails
+    that call, before anything is sent, naming ``factory=`` and what it returned.
 
-    :raises TypeError: for a header that is not a ``str``, a factory that cannot be called, and one whose key is not a
-        ``str`` (``factory=uuid.uuid4``, whose ``UUID`` failed the first POST).
-    :raises ValueError: for a header that is not a name (an HTTP token), and a factory whose key is empty or blank, or
-        is a value no header can carry.
+    :raises TypeError: for a header that is not a ``str``, and a factory that cannot be called.
+    :raises ValueError: for a header that is not a name (an HTTP token).
     """
 
     header: str = "Idempotency-Key"
     factory: Callable[[], str] = field(default=_RANDOM_UUIDS)
 
     def __post_init__(self) -> None:
-        """Refuse a header that is not a name, and a factory that cannot be called or makes a key no request carries."""
+        """Refuse a header that is not a name (an HTTP token), and a factory that cannot be called."""
         check_kind("header", self.header, str, "a header name")
         check_callable("factory", self.factory, "a function returning a fresh key")
         check_header_name("header", self.header)
-        key: object = self.factory()
-        if not isinstance(key, str):
-            msg = f"{_FACTORY} must return a key, a str (got {named(key)}): return its text, such as str(uuid.uuid4())"
-            raise TypeError(msg)
-        if not key.strip():
-            msg = f"{_FACTORY} must return a key that is not empty or blank (got {key!r})"
-            raise ValueError(msg)
-        check_header_value(_FACTORY, key, self.header)
 
 
 #: The methods :class:`IdempotencyKeys` stamps: the ones RFC 9110 does not define as idempotent.
@@ -798,30 +785,34 @@ class SecurityOptions:
 
 
 @final
-class _HeaderLines:
-    """How :class:`HttpOptions` holds its ``headers``: the field's slot keeps their lines, and a read builds them anew.
+class _Headers(Mapping[str, str]):
+    """The headers an :class:`HttpOptions` holds: a read-only mapping that copies, deep-copies and pickles with it.
 
-    The lines are the name and value pairs, in a tuple, so the options copy, deep-copy and pickle, which a read-only
-    mapping does not, and ``dataclasses.asdict`` reads them. A read hands out a ``dict`` of them, its own, so an edit to
-    it changes nothing the client sends. This is how a ``headgate.testing.Respond`` holds its headers.
+    A ``mappingproxy`` is read-only too, but neither deep-copies nor pickles, and a ``dict`` would take an edit and drop
+    it unsaid, since the options hold a copy of what they were given. Its ``repr`` is the ``dict``'s.
     """
 
-    __slots__ = ("_slot",)
+    __slots__ = ("_headers",)
 
-    def __init__(self, slot: MemberDescriptorType) -> None:
-        """Keep the lines in *slot*, the one the dataclass made for the field."""
-        self._slot = slot
+    def __init__(self, headers: Mapping[str, str]) -> None:
+        """Hold a copy of *headers*."""
+        self._headers = dict(headers)
 
-    def __get__(self, options: object, owner: type | None = None) -> object:
-        """Return a new ``dict`` of *options*'s lines, or this when read off the class."""
-        if options is None:
-            return self
-        return dict(self._slot.__get__(options, owner))
+    @override
+    def __getitem__(self, name: str) -> str:
+        return self._headers[name]
 
-    def __set__(self, options: object, headers: Mapping[str, str]) -> None:
-        """Refuse *headers* no request can carry, or that name a header twice, and keep their lines in the slot."""
-        check_default_headers("headers", headers)
-        self._slot.__set__(options, tuple(dict(headers).items()))
+    @override
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._headers)
+
+    @override
+    def __len__(self) -> int:
+        return len(self._headers)
+
+    @override
+    def __repr__(self) -> str:
+        return repr(self._headers)
 
 
 @final
@@ -847,8 +838,8 @@ class HttpOptions:
       They are merged by name, so each is named once: one named twice, in any case, raises ``ValueError``, as does a
       name that is not an HTTP token and a value holding CR, LF or NUL, which no request can carry. ``Client()``
       raises ``ValueError`` for one its auth sets itself, since the auth would take it as the caller's credential.
-      They are held as the lines they were given, and read as a new ``dict`` of them each time, so the options copy,
-      deep-copy and pickle, and an edit to a read, or to what was given, changes nothing the client sends.
+      They are copied into a read-only mapping of the options' own, so an edit to what was given changes nothing the
+      client sends and one to the mapping raises ``TypeError``; it copies, deep-copies and pickles with the options.
     * ``follow_redirects`` and ``max_redirects``: the client's default, which a call can override, and the hop limit.
       httpx2 counts an auth flow's hops in the same history as redirects, so each request a
       :class:`~headgate.CachedTokenAuth` mint sends, and a 401 it re-mints after, uses one of ``max_redirects`` too.
@@ -914,6 +905,7 @@ class HttpOptions:
         if not all(names):
             msg = "request_id_headers must name headers"
             raise ValueError(msg)
+        object.__setattr__(self, "headers", _Headers(self.headers))
         object.__setattr__(self, "request_id_headers", names)
 
     @override
@@ -929,6 +921,7 @@ class HttpOptions:
         if self.transport is not None and not isinstance(self.transport, httpx2.AsyncBaseTransport):
             reject_upstream_httpx(self.transport, what="transport")
             check_kind("transport", self.transport, (), "an httpx2.AsyncBaseTransport, or None")
+        check_default_headers("headers", self.headers)
         check_kind("follow_redirects", self.follow_redirects, bool, "a bool")
         check_int("max_redirects", self.max_redirects, "a number of hops, an int")
         check_int("max_response_bytes", self.max_response_bytes, "a number of bytes, an int")
@@ -975,7 +968,3 @@ class HttpOptions:
         if configured:
             msg = f"{', '.join(configured)} configure the default transport, so they cannot be combined with transport="
             raise ValueError(msg)
-
-
-# Set past the type checker, which sees the slot there: __init__, replace() and an unpickling all write through it.
-type.__setattr__(HttpOptions, "headers", _HeaderLines(vars(HttpOptions)["headers"]))

@@ -643,8 +643,8 @@ class Client:
         check_overrides(options)
         methods = f"one of {', '.join(map(repr, _METHODS))}"
         check_kind("method", method, str, methods)
-        # In any case, upper-cased, as a RetryPolicy, an HttpCache and a FakeTransport route hold their methods.
-        if method.upper() not in _METHODS:
+        # In any case, upper-cased, as a RetryPolicy holds its methods; in ASCII alone: str.upper() makes S of U+017F.
+        if not method.isascii() or method.upper() not in _METHODS:
             msg = f"method= takes {methods} (got {method!r})"
             raise ValueError(msg)
         method = cast("Method", method.upper())

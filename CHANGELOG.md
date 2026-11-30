@@ -64,7 +64,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
   work is not done, declare it: `Expect(reader(Done)).on(202, reader(Pending))`.
 - `RetryPolicy(methods=)` kept a method no client sends, so `RetryPolicy(methods={"GTE"})` built a policy that retried
   no GET. A method that is not one `headgate.Method` names (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`,
-  `QUERY`), in any case, now raises `ValueError` naming it and those seven; lower case is upper-cased, as before.
+  `QUERY`), in any case, now raises `ValueError` naming it and those seven; lower case is upper-cased, as before, but
+  a letter outside ASCII is not, so a `post` spelt with a long s (U+017F), which `str.upper()` made `POST`, is refused
+  too: write the method in ASCII.
   `OPTIONS`, which RFC 9110 calls idempotent but no verb or `stream(method=)` sends, left `IDEMPOTENT_METHODS` and the
   default `RetryPolicy().methods`, which are now `{"GET", "HEAD", "PUT", "DELETE", "QUERY"}`, and
   `RetryPolicy(methods={"OPTIONS", ...})` raises `ValueError`: drop `"OPTIONS"`.
@@ -81,23 +83,14 @@ change the public API; such changes are listed under **Changed** and **Removed**
   failed far from it with `unsupported operand type(s) for +: 'coroutine' and 'float'`. Each now raises `TypeError`
   where the `Timing` is built, as a sleep that is not async does: write `def clock()`. A plain wrapper of an async
   function is taken, as an observer's `notify` is.
-- `IdempotencyKeys(factory=uuid.uuid4)` was taken, and its `UUID` failed only at the first POST, as an empty key or one
-  no header can carry did. The factory is now called once where `IdempotencyKeys` is built, the one way to see what it
-  makes, and that key is checked and dropped: a key that is not a `str` raises `TypeError` there, and one that is
-  empty, blank, or holds a line break or a character outside ASCII raises `ValueError`, in the words the call used.
-  Write `factory=lambda: str(uuid.uuid4())`, or leave `factory` out, which makes those. A factory that counts its keys
-  gives its calls the keys after the first.
 - `stream(method=)` refused `"get"` and `"Post"`, which `RetryPolicy(methods=)`, `HttpCache(methods=)` and
-  `FakeTransport.reply` take upper-cased. It now takes a method in any case, upper-cased before anything reads it, so a
-  `body=` on `stream(method="get")` is refused as on a GET; an unknown method still raises `ValueError`. ty still
-  takes only the `Method` type's upper-case spelling.
+  `FakeTransport.reply` take upper-cased. It now takes a method in any case of ASCII letters, upper-cased before
+  anything reads it, so a `body=` on `stream(method="get")` is refused as on a GET; an unknown method, one with a
+  letter outside ASCII included (a `post` spelt with a long s, U+017F, which `str.upper()` makes `POST`), still raises
+  `ValueError`. ty still takes only the `Method` type's upper-case spelling.
 - `AsyncCurlTransport(curl_options=)` was typed `Mapping[CurlOpt, Any] | None = None`, the one `Any` in the surface and
   the one mapping whose default was `None` rather than empty. It is now `Mapping[CurlOpt, object]`, empty by default,
   and `curl_options=None` raises `TypeError`, as `HttpOptions(headers=None)` does: leave it out for none.
-- `HttpOptions.headers` read as a read-only `mappingproxy`, which neither deep-copies nor pickles. The options now hold
-  the headers' lines, as `headgate.testing.Respond` holds its headers, and each read is a new `dict` of them, so an
-  edit to one changes nothing the client sends, where it raised `TypeError`. Change the headers with
-  `dataclasses.replace(options, headers={...})`.
 - A signature showed private functions no import reaches as the defaults: `Timing(sleep=<function asyncio_sleep at
   0x…>)`, which looked like `asyncio.sleep`, `random=<bound method SystemRandom.random of <random.SystemRandom object
   at 0x…>>` (`TestClock(random=)`'s too), and `IdempotencyKeys(factory=<function _uuid4_text at 0x…>)`. Each now shows
@@ -108,10 +101,6 @@ change the public API; such changes are listed under **Changed** and **Removed**
   with: `RateBudget(Rate(requests=5, period=1.0), effective=..., in_flight=0, pause_remaining=0)`. It now shows the
   constructor's arguments, then the state under the names it is read by: `RateBudget(Rate(requests=5, period=1.0),
   max_in_flight=3, adaptive=Adaptive(...), effective_rate=Rate(...), in_flight=0, pause_remaining=0)`.
-- `Expect`'s `repr` showed every header's value as `'***'`, `'Accept-Language': '***'` and a conditional read's ETag
-  included. It now hides only a header whose name says it may carry a credential: `Authorization`,
-  `Proxy-Authorization`, `Cookie`, and a name with a word a secret query parameter is named by (`X-Api-Key`,
-  `X-Auth-Token`). Every other shows the value it sends.
 - An auth flow that yielded a request that was neither the call's nor an exchange, one it built beside the call or in
   the call's place without `request.extensions`, or a copy of `response.request` without its, had it sent as one no
   call had made, since the layers below read the call from those extensions: two views with different `X-Tenant-Key`
@@ -209,8 +198,9 @@ change the public API; such changes are listed under **Changed** and **Removed**
   `Codec.media_type`; parameters may follow, as in `"application/json; charset=utf-8"`.
 - `copy.deepcopy`, `pickle` and `dataclasses.asdict` of `HttpOptions()`, and of any settings holding one, raised
   `cannot pickle 'mappingproxy' object`, and so did `copy.deepcopy` and `pickle` of an `Expect`. Each now copies,
-  deep-copies and pickles to an equal value, as the other option objects do; an `Expect` holds its headers and answers
-  as tuples, and reads each as a new read-only mapping, as before.
+  deep-copies and pickles to an equal value, as the other option objects do. `HttpOptions.headers` is a read-only
+  mapping of headgate's own where it was a `mappingproxy`, so an edit to it still raises `TypeError`; an `Expect` holds
+  its headers and answers as tuples, and reads each as a new read-only mapping, as before.
 - `copy.deepcopy` and `pickle` of `Timing()` raised `NotImplementedError: System entropy source does not have state`,
   from its default random draw. The draw is now a function `pickle` names, so a timing copies, deep-copies and pickles.
   A `TestClock` is shared as a budget is: `copy.copy` and `copy.deepcopy` of it, and of its `timing`, give the clock

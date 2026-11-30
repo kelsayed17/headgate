@@ -63,9 +63,13 @@ def test_the_methods_are_upper_cased_and_the_collections_frozen() -> None:
     assert isinstance(policy.statuses, frozenset)
 
 
-@pytest.mark.parametrize("method", ["GTE", "gte", "OPTIONS", "TRACE", "FETCH", ""])
+@pytest.mark.parametrize("method", ["GTE", "gte", "OPTIONS", "TRACE", "FETCH", "", "po\u017ft", "po\ufb05"])
 def test_a_method_no_client_sends_is_refused(method: str) -> None:
-    """Refuse a method no client sends, which no request would match: ``{"GTE"}`` was kept, and no GET was retried."""
+    """Refuse a method no client sends, which no request would match: ``{"GTE"}`` was kept, and no GET was retried.
+
+    Only ASCII letters change case, as for ``stream(method=)``: ``str.upper()`` makes ``POST`` of a ``post`` spelt
+    with U+017F, a long s.
+    """
     message = (
         r"^methods= takes the methods a client sends: DELETE, GET, HEAD, PATCH, POST, PUT and QUERY "
         rf"\(got '{method}'\), which no request it sends would match$"

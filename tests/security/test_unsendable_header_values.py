@@ -133,13 +133,9 @@ async def test_a_signature_no_header_can_carry_fails_the_call_without_it() -> No
 
 
 async def test_an_idempotency_key_no_header_can_carry_is_refused_before_it_is_sent() -> None:
-    """Refuse a key from ``IdempotencyKeys(factory=)`` outside ASCII with ``ValueError`` naming the factory.
-
-    The factory's first key, which ``IdempotencyKeys`` makes to check it where it is built, is sound; the call's is not.
-    """
+    """Refuse a key from ``IdempotencyKeys(factory=)`` outside ASCII with ``ValueError`` naming the factory."""
     fake = FakeTransport().reply("POST", "/v1/x", 200)
-    keys = iter(["checked", "cl\u00e9-1"])
-    policy = CallPolicy(idempotency=IdempotencyKeys(factory=lambda: next(keys)))
+    policy = CallPolicy(idempotency=IdempotencyKeys(factory=lambda: "cl\u00e9-1"))
     built = Client(base_url=_BASE, policy=policy, http=HttpOptions(transport=fake))
 
     with pytest.raises(ValueError, match=r"^IdempotencyKeys\(factory=\.\.\.\) takes header values in ASCII"):

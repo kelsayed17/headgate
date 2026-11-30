@@ -11,10 +11,10 @@ else is observed on the requests a scripted network receives.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import dataclasses
 import importlib.metadata
-import inspect
 import math
 import pickle
 import re
@@ -22,6 +22,7 @@ import ssl
 import sys
 import time
 import uuid
+from collections.abc import MutableMapping
 from dataclasses import replace
 from textwrap import dedent
 from types import MethodType
@@ -242,9 +243,9 @@ def test_default_transport_settings_cannot_ride_a_custom_transport(build: Callab
 
 
 def test_options_freeze_and_normalize_what_they_are_given() -> None:
-    """Keep the headers' lines, normalize origins and request-id names, and make sequences tuples.
+    """Copy headers into a read-only mapping, normalize origins and request-id names, and make sequences tuples.
 
-    Each read of the headers is a new ``dict`` of the lines, so an edit to it, or to what was given, changes nothing.
+    An edit to the headers read raises ``TypeError``: a read that was a new ``dict`` took one, and dropped it unsaid.
     """
     headers = {"X-A": "1"}
     routes = [Route("/r", rate=_RATE), Route("/reports")]
@@ -254,9 +255,12 @@ def test_options_freeze_and_normalize_what_they_are_given() -> None:
     )
     policy = CallPolicy(routes=tuple(routes))
     headers["X-A"] = "changed"
-    cast("dict[str, str]", options.headers)["X-A"] = "edited"
 
-    assert options.headers == {"X-A": "1"}
+    with pytest.raises(TypeError, match="does not support item assignment"):
+        cast("dict[str, str]", options.headers)["X-A"] = "edited"
+    assert not isinstance(options.headers, MutableMapping)
+    assert (options.headers, len(options.headers), options.headers["X-A"]) == ({"X-A": "1"}, 1, "1")
+    assert options.headers is options.headers
     assert options.security.trusted_origins == {"https://cdn.example.test", "http://files.example.test:8080"}
     assert options.request_id_headers == ("x-trace-id",)
     assert policy.routes == tuple(routes)
@@ -278,17 +282,11 @@ def test_http_options_copy_deep_copy_and_pickle_with_their_headers(headers: Mapp
 
     assert (copied, copy.copy(options)) == (options, options)
     assert copied.headers == dict(headers)
+    assert not isinstance(copied.headers, MutableMapping)
     assert b"HttpOptions" in pickle.dumps(options)
     assert dataclasses.asdict(options)["headers"] == dict(headers)
     assert dataclasses.replace(options, max_redirects=2).headers == dict(headers)
-
-
-def test_http_options_are_read_off_their_class_as_their_own_attribute() -> None:
-    """Read ``headers`` off the class, as ``inspect.getmembers`` and documentation tools do, as the class's attribute.
-
-    No options' lines are there to build headers from, so the read gives what the class holds, not a ``dict``.
-    """
-    assert dict(inspect.getmembers(HttpOptions))["headers"] is vars(HttpOptions)["headers"]
+    assert repr(options.headers) == repr(dict(headers))
 
 
 # --- What reaches httpx2 ---
@@ -441,7 +439,7 @@ def test_an_uninstalled_copy_reports_an_unknown_version(monkeypatch: pytest.Monk
 
 async def test_idempotency_keys_are_stamped_once_per_call_on_post_and_patch() -> None:
     """Stamp one key per POST or PATCH call, the same on every attempt, and none on a GET."""
-    keys = iter(["checked where the keys are built", "k1", "k2"])
+    keys = iter(["k1", "k2"])
     script = Script(503, 200)
     client = _client(script, policy=CallPolicy(idempotency=IdempotencyKeys(factory=lambda: next(keys))))
     await client.post("orders", expect=nothing)
@@ -483,33 +481,13 @@ async def test_the_default_idempotency_keys_are_random_uuids() -> None:
     assert keys[0] != keys[1]
 
 
-@pytest.mark.parametrize(
-    ("factory", "error", "message"),
-    [
-        (
-            uuid.uuid4,
-            TypeError,
-            r"must return a key, a str \(got UUID\): return its text, such as str\(uuid\.uuid4\(\)\)$",
-        ),
-        (lambda: "", ValueError, r"must return a key that is not empty or blank \(got ''\)$"),
-        (lambda: "clé-1", ValueError, r"takes header values in ASCII"),
-        (lambda: "k1\r\nX-Injected: 1", ValueError, r"takes header values with no CR, LF or NUL"),
-    ],
-    ids=["uuid", "empty", "outside-ascii", "line-break"],
-)
-def test_a_factory_of_keys_no_request_can_carry_is_refused_where_the_keys_are_built(
-    factory: Callable[[], object], error: type[Exception], message: str
-) -> None:
-    """Call the factory once where the keys are built, the one way to see what it makes, and refuse a key no POST sends.
+def test_a_factory_is_called_for_a_call_alone() -> None:
+    """Call the factory for each POST or PATCH a client sends, never where the keys are built or copied.
 
-    ``IdempotencyKeys(factory=uuid.uuid4)`` was taken, and failed only at the first POST.
+    It was called once where ``IdempotencyKeys`` was built, and again at each ``dataclasses.replace``: a counting
+    factory lost its first key, and one that reads request scope (a ``ContextVar``) failed at import with its own
+    ``LookupError``. What it returns is checked at the call, naming ``factory=``.
     """
-    with pytest.raises(error, match=rf"^IdempotencyKeys\(factory=\.\.\.\) {message}"):
-        IdempotencyKeys(factory=cast("Callable[[], str]", factory))
-
-
-def test_the_factory_is_called_once_where_the_keys_are_built() -> None:
-    """Make one key to check the factory, and no other: the keys a client stamps are made per call."""
     made: list[str] = []
 
     def key() -> str:
@@ -517,9 +495,11 @@ def test_the_factory_is_called_once_where_the_keys_are_built() -> None:
         return made[-1]
 
     keys = IdempotencyKeys(factory=key)
+    dataclasses.replace(keys, header="X-Request-Key")
+    copy.replace(keys, header="X-Request-Key")
+    IdempotencyKeys(factory=contextvars.ContextVar[str]("inbound_request_key").get)
 
-    assert made == ["k0"]
-    assert keys.factory() == "k1"
+    assert made == []
     assert repr(IdempotencyKeys().factory) == "<str(uuid.uuid4())>"
 
 

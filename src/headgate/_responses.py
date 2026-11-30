@@ -48,7 +48,6 @@ from headgate._core import (
 )
 from headgate._failures import reader_misuse
 from headgate._sse import EventParser, text_decoder
-from headgate._url import is_secret_param
 from headgate.errors import DecodeError, RefusedError
 
 __all__ = [
@@ -464,11 +463,9 @@ class Expect[T]:
     def __repr__(self) -> str:
         """Return the ``Expect`` as it is built: its constructor, then an ``.on()`` per answer, by status.
 
-        A header whose name says it may carry a credential shows its value as ``'***'``: ``Authorization``,
-        ``Proxy-Authorization`` and ``Cookie``, and a name with a word a secret query parameter is named by, such as
-        ``X-Api-Key``'s ``key`` or ``X-Auth-Token``'s ``auth`` and ``token``. Every other header shows its value.
+        Each header's value shows as ``'***'``, since it may be a credential, under a name no list foresees.
         """
-        headers = {name: "***" if _names_a_credential(name) else value for name, value in self._headers}
+        headers = dict.fromkeys((name for name, _ in self._headers), "***")
         built = f"Expect({self._ok!r}, headers={headers!r}, accept={self._accept!r})"
         return built + "".join(f".on({status}, {read!r})" for status, read in self._answers)
 
@@ -482,23 +479,6 @@ def with_answers[T](expect: Expect[T], answers: Mapping[int, Reader[T]]) -> Expe
     # The answers are set once, here, on an Expect no one else holds yet, by status; the class has no setter for them.
     object.__setattr__(expect, "_answers", tuple(sorted(answers.items())))
     return expect
-
-
-#: The words of a header's name that say it carries a credential, beside a secret query parameter's names (``key``,
-#: ``token``, ``auth``): the RFC 9110 authorization fields' and a cookie's.
-_CREDENTIAL_WORDS: Final = frozenset({"authorization", "cookie"})
-
-#: What separates the words of a header's name.
-_NAME_WORDS: Final = re.compile(r"[-_]")
-
-
-def _names_a_credential(name: str) -> bool:
-    """Return whether the header *name* may carry a credential: a word of it names one (``X-Api-Key``, ``Cookie``).
-
-    A word names one when it is a secret query parameter's name, compared as those are, or an authorization's or a
-    cookie's.
-    """
-    return any(word.lower() in _CREDENTIAL_WORDS or is_secret_param(word) for word in _NAME_WORDS.split(name))
 
 
 def accepts[T](expect: Expect[T], resp: httpx2.Response) -> bool:

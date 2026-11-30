@@ -308,20 +308,10 @@ async def test_an_empty_idempotency_key_is_refused(key: str) -> None:
     assert not fake.calls
 
 
-def _keys_then(later: object) -> Callable[[], str]:
-    """Return a factory whose first key, the one ``IdempotencyKeys`` checks where it is built, is sound, then *later*.
-
-    A factory that makes no sound key is refused where the keys are built; one that changes its mind is refused at the
-    call that gets the key.
-    """
-    keys = iter(["checked", later])
-    return cast("Callable[[], str]", lambda: next(keys))
-
-
 async def test_an_empty_key_from_the_factory_is_refused() -> None:
     """Refuse a key the policy's ``IdempotencyKeys`` factory made empty, before anything is sent."""
     fake = FakeTransport().reply("POST", "/v1/x", 201)
-    built = client(fake, policy=CallPolicy(idempotency=IdempotencyKeys(factory=_keys_then(""))))
+    built = client(fake, policy=CallPolicy(idempotency=IdempotencyKeys(factory=lambda: "")))
 
     with pytest.raises(ValueError, match=r"^IdempotencyKeys\(factory=\.\.\.\) must return a key that is not empty"):
         await built.post("x", body=Raw(_BODY), expect=nothing)
@@ -336,7 +326,7 @@ async def test_a_key_from_the_factory_that_is_no_text_is_refused(key: object) ->
     It failed deep in the client with a bare ``AttributeError`` (``'object' object has no attribute 'strip'``).
     """
     fake = FakeTransport().reply("POST", "/v1/x", 201)
-    built = client(fake, policy=CallPolicy(idempotency=IdempotencyKeys(factory=_keys_then(key))))
+    built = client(fake, policy=CallPolicy(idempotency=IdempotencyKeys(factory=cast("Callable[[], str]", lambda: key))))
 
     message = rf"^IdempotencyKeys\(factory=\.\.\.\) must return a key, a str \(got {type(key).__name__}\)$"
     with pytest.raises(TypeError, match=message):

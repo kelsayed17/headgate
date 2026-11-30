@@ -88,9 +88,13 @@ async def test_a_line_break_in_an_idempotency_key_or_an_event_id_is_refused_nami
         client.events("x", last_event_id="e1\nX-Injected: yes")
 
 
-@pytest.mark.parametrize("method", ["BREW", "OPTIONS", "gte"])
+@pytest.mark.parametrize("method", ["BREW", "OPTIONS", "gte", "po\u017ft", "po\ufb05"])
 def test_stream_refuses_a_method_it_does_not_send(method: str) -> None:
-    """Refuse a method that is not one of the seven a client sends, in any case, before anything is sent."""
+    """Refuse a method that is not one of the seven a client sends, in any case, before anything is sent.
+
+    Only ASCII letters change case: ``str.upper()`` makes ``POST`` of a ``post`` spelt with U+017F (a long s) or
+    U+FB05 (a ligature of it and t), each of which went out as a POST.
+    """
     client = _client()
     with pytest.raises(ValueError, match=rf"^method= takes one of 'GET', 'POST', .*'QUERY' \(got '{method}'\)$"):
         client.stream("x", method=cast("Any", method))

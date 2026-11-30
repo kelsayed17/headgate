@@ -423,39 +423,39 @@ def test_an_accept_given_twice_is_refused(name: str) -> None:
 def test_an_expects_repr_reads_as_it_is_built() -> None:
     """Show the constructor's arguments, then each answer as the ``.on()`` that declared it, by status.
 
-    The constructor takes no ``answers=``, so a repr naming them would show a spelling it refuses. A header whose name
-    says it may carry a credential shows its value as ``'***'``; every other shows the value it sends.
+    The constructor takes no ``answers=``, so a repr naming them would show a spelling it refuses. A header's value is
+    shown as ``'***'``, since it may be a credential.
     """
     expect = Expect(nothing, headers={"If-Match": '"v1"', "X-Api-Key": "s3cret"}).on(409, as_text).on(404, nothing)
 
     assert repr(expect) == (
-        "Expect(Reader(nothing), headers={'If-Match': '\"v1\"', 'X-Api-Key': '***'}, accept=None)"
+        "Expect(Reader(nothing), headers={'If-Match': '***', 'X-Api-Key': '***'}, accept=None)"
         ".on(404, Reader(nothing)).on(409, Reader(as_text))"
     )
 
 
-@pytest.mark.parametrize(
-    "name",
-    ["Authorization", "Proxy-Authorization", "Cookie", "X-Auth-Token", "X-Api-Key", "apikey", "X-Amz-Security-Token"],
-)
-def test_an_expects_repr_hides_a_credential(name: str) -> None:
-    """Show ``'***'`` for a header a credential's name names: one of the two authorizations, a cookie, or a key's.
+#: Credentials under names no list of secret names foresees, each its own value, and a header that carries none.
+_UNFORESEEN: Final = {
+    "Authentication": "Bearer s3cret-1",
+    "DPoP": "eyJhbGciOi.s3cret-2",
+    "CB-ACCESS-SIGN": "s3cret-3",
+    "X-Passphrase": "s3cret-4",
+    "X-Credential": "s3cret-5",
+    "X-Bearer": "s3cret-6",
+    "X-Ticket": "s3cret-7",
+    "If-None-Match": '"v1"',
+}
 
-    A word of the name that names a secret query parameter (``key``, ``token``, ``auth``) marks it, as it marks a query.
+
+def test_an_expects_repr_shows_no_header_value() -> None:
+    """Show every header's value as ``'***'``, whatever its name: a credential travels under names no list foresees.
+
+    A repr that hid only the names a secret query parameter's words make up showed ``Authentication: Bearer ...``,
+    ``DPoP``, ``CB-ACCESS-SIGN`` and ``X-Passphrase`` in clear.
     """
-    assert (
-        repr(Expect(nothing, headers={name: "s3cret"}))
-        == f"Expect(Reader(nothing), headers={{{name!r}: '***'}}, accept=None)"
-    )
+    shown = repr(Expect(nothing, headers=_UNFORESEEN))
 
-
-@pytest.mark.parametrize("name", ["Accept-Language", "If-None-Match", "X-Api-Version", "Prefer", "X-Request-Id"])
-def test_an_expects_repr_shows_a_header_that_names_no_credential(name: str) -> None:
-    """Show the value of a header that names no credential: every one showed ``'***'``, ``Accept-Language`` included."""
-    assert (
-        repr(Expect(nothing, headers={name: "en"}))
-        == f"Expect(Reader(nothing), headers={{{name!r}: 'en'}}, accept=None)"
-    )
+    assert shown == f"Expect(Reader(nothing), headers={dict.fromkeys(_UNFORESEEN, '***')!r}, accept=None)"
 
 
 def test_an_expect_copies_deep_copies_and_pickles_with_its_headers_and_answers() -> None:

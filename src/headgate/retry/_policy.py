@@ -357,9 +357,12 @@ def _refuse_unmeant(statuses: Collection[int]) -> None:
 def _refuse_unsent(methods: Collection[str]) -> None:
     """Refuse a method among *methods*, in any case, that no client sends (:data:`_SENT_METHODS`), so none matches.
 
+    Case is ASCII's alone: ``str.upper()`` makes ``POST`` of a ``post`` spelt with U+017F, a long s, which no client
+    sends.
+
     :raises ValueError: naming the method as given, and the methods a client sends.
     """
-    unsent = next((method for method in sorted(methods) if method.upper() not in _SENT_METHODS), None)
+    unsent = next((method for method in sorted(methods) if not _sent(method)), None)
     if unsent is not None:  # an empty name is one no client sends too
         names = sorted(_SENT_METHODS)
         msg = (
@@ -367,6 +370,11 @@ def _refuse_unsent(methods: Collection[str]) -> None:
             "which no request it sends would match"
         )
         raise ValueError(msg)
+
+
+def _sent(method: str) -> bool:
+    """Return whether *method*, in ASCII and any case, is one a client sends (:data:`_SENT_METHODS`)."""
+    return method.isascii() and method.upper() in _SENT_METHODS
 
 
 def backoff_delay(backoff: Backoff, retry: int, draw: float) -> float:
