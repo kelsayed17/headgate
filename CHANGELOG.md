@@ -25,6 +25,70 @@ change the public API; such changes are listed under **Changed** and **Removed**
   without a read timeout it waits until it is cancelled, as `Slow(math.inf)` does. It is given by keyword, as
   `ConnectFail(timeout=True)` is the connect that times out.
 
+### Changed
+
+- `Timeouts.DEFAULT` could be reassigned for the whole process: after `Timeouts.DEFAULT = Timeouts(connect=1.0,
+  read=2.0, write=3.0, pool=4.0)`, every client built later sent those, a hidden global, and ty accepted the
+  assignment. The attribute is now `ClassVar[Final[Timeouts]]`, so ty reports `invalid-assignment`, and assigning or
+  deleting it raises `AttributeError` saying so. Set a client's own with `CallPolicy(timeout=Timeouts(read=...))`, and
+  a call's with `timeout=`.
+- `RetryPolicy(statuses=)` took any status from 200 to 599, so `RetryPolicy(statuses={200})` sent every successful GET
+  three times, and a 3xx named there was re-sent, though the same request gets the same answer. A 2xx other than 202
+  and a 3xx now raise `ValueError` where the policy is built, as a 1xx did, naming each and why: `statuses= may not
+  name a 2xx but 202 (got 200): it is the answer, ...`. Name the 4xx and 5xx failures to re-send after, and `202`,
+  which a polling API answers while its job runs (GitHub's statistics), as before. To read a success that says the
+  work is not done, declare it: `Expect(reader(Done)).on(202, reader(Pending))`.
+- `RetryPolicy(methods=)` kept a method no client sends, so `RetryPolicy(methods={"GTE"})` built a policy that retried
+  no GET. A method that is not one `headgate.Method` names (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`,
+  `QUERY`), in any case, now raises `ValueError` naming it and those seven; lower case is upper-cased, as before.
+  `OPTIONS`, which RFC 9110 calls idempotent but no verb or `stream(method=)` sends, left `IDEMPOTENT_METHODS` and the
+  default `RetryPolicy().methods`, which are now `{"GET", "HEAD", "PUT", "DELETE", "QUERY"}`, and
+  `RetryPolicy(methods={"OPTIONS", ...})` raises `ValueError`: drop `"OPTIONS"`.
+- `Route("search?kind=full")` was taken and matched no call, since a call's path is matched without its query. A
+  fragment holding a `?` or a `#` now raises `ValueError`, as `FakeTransport.reply` does, saying what to write:
+  `Route(fragment) takes path segments, such as '/exports' (got 'search?kind=full'): a route matches a call's path,
+  never its query or fragment, so write 'search'`. A `?` escaped inside a segment is `%3F`, which is taken.
+- `CallPolicy(routes=)` kept a route no call could take: a repeat (`[Route("x"), Route("x")]`), or `Route("/a/b")` after
+  `Route("/a")`, which matches every path it does, so a call always took the earlier one. Such a route now raises
+  `ValueError` naming both by place and fragment: `routes[1], Route('/a/b'), never applies: routes[0], Route('/a'),
+  matches every path it does, ...; put Route('/a/b') first`. Put the longer fragment first, and give a path one
+  `Route` with all its options.
+- `Timing(clock=, wall_clock=, random=)` took an `async def`, or an object whose `__call__` is one, and the first call
+  failed far from it with `unsupported operand type(s) for +: 'coroutine' and 'float'`. Each now raises `TypeError`
+  where the `Timing` is built, as a sleep that is not async does: write `def clock()`. A plain wrapper of an async
+  function is taken, as an observer's `notify` is.
+- `IdempotencyKeys(factory=uuid.uuid4)` was taken, and its `UUID` failed only at the first POST, as an empty key or one
+  no header can carry did. The factory is now called once where `IdempotencyKeys` is built, the one way to see what it
+  makes, and that key is checked and dropped: a key that is not a `str` raises `TypeError` there, and one that is
+  empty, blank, or holds a line break or a character outside ASCII raises `ValueError`, in the words the call used.
+  Write `factory=lambda: str(uuid.uuid4())`, or leave `factory` out, which makes those. A factory that counts its keys
+  gives its calls the keys after the first.
+- `stream(method=)` refused `"get"` and `"Post"`, which `RetryPolicy(methods=)`, `HttpCache(methods=)` and
+  `FakeTransport.reply` take upper-cased. It now takes a method in any case, upper-cased before anything reads it, so a
+  `body=` on `stream(method="get")` is refused as on a GET; an unknown method still raises `ValueError`. ty still
+  takes only the `Method` type's upper-case spelling.
+- `AsyncCurlTransport(curl_options=)` was typed `Mapping[CurlOpt, Any] | None = None`, the one `Any` in the surface and
+  the one mapping whose default was `None` rather than empty. It is now `Mapping[CurlOpt, object]`, empty by default,
+  and `curl_options=None` raises `TypeError`, as `HttpOptions(headers=None)` does: leave it out for none.
+- `HttpOptions.headers` read as a read-only `mappingproxy`, which neither deep-copies nor pickles. The options now hold
+  the headers' lines, as `headgate.testing.Respond` holds its headers, and each read is a new `dict` of them, so an
+  edit to one changes nothing the client sends, where it raised `TypeError`. Change the headers with
+  `dataclasses.replace(options, headers={...})`.
+- A signature showed private functions no import reaches as the defaults: `Timing(sleep=<function asyncio_sleep at
+  0x…>)`, which looked like `asyncio.sleep`, `random=<bound method SystemRandom.random of <random.SystemRandom object
+  at 0x…>>` (`TestClock(random=)`'s too), and `IdempotencyKeys(factory=<function _uuid4_text at 0x…>)`. Each now shows
+  what it does: `sleep=<asyncio.sleep>` (still looked up at each wait, so a patch of `asyncio.sleep` applies),
+  `random=<random.SystemRandom().random>` and `factory=<str(uuid.uuid4())>`, in `inspect.signature`, `help()` and the
+  API snapshot.
+- `RateBudget`'s `repr` showed `effective=`, which no keyword or attribute is named, and left out what it was built
+  with: `RateBudget(Rate(requests=5, period=1.0), effective=..., in_flight=0, pause_remaining=0)`. It now shows the
+  constructor's arguments, then the state under the names it is read by: `RateBudget(Rate(requests=5, period=1.0),
+  max_in_flight=3, adaptive=Adaptive(...), effective_rate=Rate(...), in_flight=0, pause_remaining=0)`.
+- `Expect`'s `repr` showed every header's value as `'***'`, `'Accept-Language': '***'` and a conditional read's ETag
+  included. It now hides only a header whose name says it may carry a credential: `Authorization`,
+  `Proxy-Authorization`, `Cookie`, and a name with a word a secret query parameter is named by (`X-Api-Key`,
+  `X-Auth-Token`). Every other shows the value it sends.
+
 ### Fixed
 
 - `DropMidResponse` on a HEAD, or with a 204 or a 304, raised `httpx2.ReadError` (`TransportError` from a call) when
@@ -60,6 +124,20 @@ change the public API; such changes are listed under **Changed** and **Removed**
 - `writer_for` took a codec's `media_type` that is not `type/subtype`, such as `"json"`, though `check_codec` fails
   it, and every call sent it as its `Content-Type`. It now raises `ValueError` where the writer is built, naming
   `Codec.media_type`; parameters may follow, as in `"application/json; charset=utf-8"`.
+- `copy.deepcopy`, `pickle` and `dataclasses.asdict` of `HttpOptions()`, and of any settings holding one, raised
+  `cannot pickle 'mappingproxy' object`, and so did `copy.deepcopy` and `pickle` of an `Expect`. Each now copies,
+  deep-copies and pickles to an equal value, as the other option objects do; an `Expect` holds its headers and answers
+  as tuples, and reads each as a new read-only mapping, as before.
+- `copy.deepcopy` and `pickle` of `Timing()` raised `NotImplementedError: System entropy source does not have state`,
+  from its default random draw. The draw is now a function `pickle` names, so a timing copies, deep-copies and pickles.
+  A `TestClock` is shared as a budget is: `copy.copy` and `copy.deepcopy` of it, and of its `timing`, give the clock
+  itself, where a copy was another clock over the same sleepers, and pickling it raises `TypeError` saying so.
+- `copy.copy(reader) != reader` held of every reader, so a deep copy of an `Expect` or a pager was not equal to it, and
+  `as_json`, a local function's reader, could not be pickled. A copy or a deep copy of a reader is now the reader
+  itself; two readers of one function under one name are equal; and every reader headgate ships pickles, as does a
+  `body_reader` or a `Reader` of a function `pickle` names.
+- `copy.replace(Route("/x"), fragment="/y")` raised `TypeError`, since a route is no dataclass. A `Route` now takes
+  `copy.replace(route, fragment=..., deadline=...)`, building a route of the changes that is checked as a new one is.
 
 ## [0.16.0] - 2026-11-29
 

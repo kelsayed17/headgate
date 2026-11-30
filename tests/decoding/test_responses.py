@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import pickle
 import traceback
 from collections.abc import MutableMapping
 from typing import Any, Final, NoReturn, Protocol, cast
@@ -422,15 +423,57 @@ def test_an_accept_given_twice_is_refused(name: str) -> None:
 def test_an_expects_repr_reads_as_it_is_built() -> None:
     """Show the constructor's arguments, then each answer as the ``.on()`` that declared it, by status.
 
-    The constructor takes no ``answers=``, so a repr naming them would show a spelling it refuses. A header's value is
-    shown as ``'***'``, since it may be a credential.
+    The constructor takes no ``answers=``, so a repr naming them would show a spelling it refuses. A header whose name
+    says it may carry a credential shows its value as ``'***'``; every other shows the value it sends.
     """
     expect = Expect(nothing, headers={"If-Match": '"v1"', "X-Api-Key": "s3cret"}).on(409, as_text).on(404, nothing)
 
     assert repr(expect) == (
-        "Expect(Reader(nothing), headers={'If-Match': '***', 'X-Api-Key': '***'}, accept=None)"
+        "Expect(Reader(nothing), headers={'If-Match': '\"v1\"', 'X-Api-Key': '***'}, accept=None)"
         ".on(404, Reader(nothing)).on(409, Reader(as_text))"
     )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Authorization", "Proxy-Authorization", "Cookie", "X-Auth-Token", "X-Api-Key", "apikey", "X-Amz-Security-Token"],
+)
+def test_an_expects_repr_hides_a_credential(name: str) -> None:
+    """Show ``'***'`` for a header a credential's name names: one of the two authorizations, a cookie, or a key's.
+
+    A word of the name that names a secret query parameter (``key``, ``token``, ``auth``) marks it, as it marks a query.
+    """
+    assert (
+        repr(Expect(nothing, headers={name: "s3cret"}))
+        == f"Expect(Reader(nothing), headers={{{name!r}: '***'}}, accept=None)"
+    )
+
+
+@pytest.mark.parametrize("name", ["Accept-Language", "If-None-Match", "X-Api-Version", "Prefer", "X-Request-Id"])
+def test_an_expects_repr_shows_a_header_that_names_no_credential(name: str) -> None:
+    """Show the value of a header that names no credential: every one showed ``'***'``, ``Accept-Language`` included."""
+    assert (
+        repr(Expect(nothing, headers={name: "en"}))
+        == f"Expect(Reader(nothing), headers={{{name!r}: 'en'}}, accept=None)"
+    )
+
+
+def test_an_expect_copies_deep_copies_and_pickles_with_its_headers_and_answers() -> None:
+    """Copy, deep-copy and pickle an ``Expect``, its headers and answers held: a ``mappingproxy`` of them did neither.
+
+    ``copy.deepcopy`` replays the reduce protocol as ``pickle.loads`` would; a reader is its own copy.
+    """
+    expect = Expect(as_json, headers={"Accept-Language": "en"}, accept="application/json").on(404, nothing)
+    copied = copy.deepcopy(expect)
+
+    assert (copied, copy.copy(expect)) == (expect, expect)
+    assert (dict(copied.answers), dict(copied.headers), copied.ok) == (
+        {404: nothing},
+        {"Accept-Language": "en"},
+        as_json,
+    )
+    assert b"Expect" in pickle.dumps(expect)
+    assert not isinstance(copied.headers, MutableMapping)
 
 
 def test_an_expect_is_not_a_reader() -> None:

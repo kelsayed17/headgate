@@ -21,8 +21,8 @@ import ssl
 import uuid
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
-from types import MappingProxyType
-from typing import ClassVar, Final, Unpack, final, override
+from types import MemberDescriptorType
+from typing import ClassVar, Final, Unpack, cast, final, override
 
 import httpx2
 
@@ -44,13 +44,16 @@ from headgate._core import (
     check_not_letters,
     check_number,
     check_options,
+    named,
     origin_of,
     origin_text,
     path_has_fragment,
+    path_segments,
     refuse_undeclarable,
     sealed,
+    segments_hold,
 )
-from headgate._core._time import check_async, is_async
+from headgate._core._time import Described, check_async, is_async
 from headgate._failures import DEFAULT_REQUEST_ID_HEADERS, shorten
 from headgate._responses import ResponseCheck
 from headgate._url import hide_userinfo
@@ -137,10 +140,38 @@ def check_deadline(deadline: float | None) -> None:
 _PHASES: Final = ("connect", "read", "write", "pool")
 
 
+class _FixedDefault(type):
+    """The class of :class:`Timeouts`, which keeps ``Timeouts.DEFAULT`` as it was set: no assignment, no deletion.
+
+    A new default would reach every client the process builds after it, a hidden global; ty refuses the assignment
+    too, since the attribute is final.
+    """
+
+    @override
+    def __setattr__(cls, name: str, value: object) -> None:
+        _refuse_new_default(name)
+        super().__setattr__(name, value)
+
+    @override
+    def __delattr__(cls, name: str) -> None:
+        _refuse_new_default(name)
+        super().__delattr__(name)
+
+
+def _refuse_new_default(name: str) -> None:
+    """Raise ``AttributeError`` when *name*, an attribute of :class:`Timeouts` being set or deleted, is ``DEFAULT``."""
+    if name == "DEFAULT":
+        msg = (
+            "Timeouts.DEFAULT is fixed: every client the process builds would take a new one, so set a client's own "
+            "with CallPolicy(timeout=Timeouts(...)), and a call's with timeout="
+        )
+        raise AttributeError(msg)
+
+
 @final
 @sealed("set connect, read, write and pool, which are all the client reads")
 @dataclass(frozen=True, slots=True, kw_only=True)
-class Timeouts:
+class Timeouts(metaclass=_FixedDefault):
     """Per-phase timeouts in seconds: obtaining a connection from the pool, connecting, writing, reading.
 
     A phase left ``None`` takes its value from the layer beneath: a call's from its view's or its client's, and a
@@ -152,8 +183,8 @@ class Timeouts:
 
     #: The timeouts of every phase a client leaves unset. ``timeout.over(Timeouts.DEFAULT)`` is what *timeout*
     #: resolves to on a client, every phase set: what a deadline computed from the timeouts reads. A class attribute,
-    #: not a field.
-    DEFAULT: ClassVar[Timeouts]
+    #: not a field, and fixed: assigning or deleting it raises ``AttributeError``.
+    DEFAULT: ClassVar[Final[Timeouts]]
 
     connect: float | None = None
     read: float | None = None
@@ -177,7 +208,8 @@ def _set_phases(timeouts: Timeouts) -> list[tuple[str, float]]:
     return [(name, value) for name in _PHASES if (value := getattr(timeouts, name)) is not None]
 
 
-Timeouts.DEFAULT = Timeouts(connect=10.0, read=30.0, write=10.0, pool=15.0)
+# Set past the class's refusal, and the type checker's: an instance cannot be built in its own class body.
+type.__setattr__(Timeouts, "DEFAULT", Timeouts(connect=10.0, read=30.0, write=10.0, pool=15.0))
 
 
 #: What a ``timeout=`` takes, for :func:`check_kind`'s message.
@@ -249,6 +281,13 @@ def _uuid4_text() -> str:
     return str(uuid.uuid4())
 
 
+#: The keys :class:`IdempotencyKeys` makes when given no factory: random UUIDs, as text.
+_RANDOM_UUIDS: Final = Described(_uuid4_text, "str(uuid.uuid4())")
+
+#: How a refusal of a key a factory made names the factory.
+_FACTORY: Final = "IdempotencyKeys(factory=...)"
+
+
 @final
 @sealed("set header and factory, which are all the client reads")
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -257,17 +296,31 @@ class IdempotencyKeys:
 
     The key is stamped before the retry layer, so every attempt of one call carries the same key and the upstream can
     recognize a re-send. A call can pass its own with ``idempotency_key=``, and a key the caller set in ``headers=``
-    is kept.
+    is kept. ``factory`` makes each key, a random UUID's text by default; it is called once where the keys are built,
+    the one way to see what it makes, and the key it makes then is checked and dropped.
+
+    :raises TypeError: for a header that is not a ``str``, a factory that cannot be called, and one whose key is not a
+        ``str`` (``factory=uuid.uuid4``, whose ``UUID`` failed the first POST).
+    :raises ValueError: for a header that is not a name (an HTTP token), and a factory whose key is empty or blank, or
+        is a value no header can carry.
     """
 
     header: str = "Idempotency-Key"
-    factory: Callable[[], str] = field(default=_uuid4_text)
+    factory: Callable[[], str] = field(default=_RANDOM_UUIDS)
 
     def __post_init__(self) -> None:
-        """Refuse a header that is not a name (an HTTP token), and a factory that cannot be called."""
+        """Refuse a header that is not a name, and a factory that cannot be called or makes a key no request carries."""
         check_kind("header", self.header, str, "a header name")
         check_callable("factory", self.factory, "a function returning a fresh key")
         check_header_name("header", self.header)
+        key: object = self.factory()
+        if not isinstance(key, str):
+            msg = f"{_FACTORY} must return a key, a str (got {named(key)}): return its text, such as str(uuid.uuid4())"
+            raise TypeError(msg)
+        if not key.strip():
+            msg = f"{_FACTORY} must return a key that is not empty or blank (got {key!r})"
+            raise ValueError(msg)
+        check_header_value(_FACTORY, key, self.header)
 
 
 #: The methods :class:`IdempotencyKeys` stamps: the ones RFC 9110 does not define as idempotent.
@@ -298,6 +351,27 @@ class RouteOptions(TypedDict, total=False, closed=True):
 #: The keywords :class:`RouteOptions` names, read once.
 _ROUTE_KEYS: Final = frozenset(RouteOptions.__optional_keys__)
 
+#: What ``Route(fragment)`` takes, for its refusals.
+_FRAGMENT_WANTED: Final = "path segments, such as '/exports'"
+
+
+def _refuse_query(fragment: str) -> None:
+    """Refuse a *fragment* holding a ``?`` or a ``#``, as ``FakeTransport.reply`` refuses a path that does.
+
+    A call's path is matched as it is sent, percent-encoded, so it holds neither: what follows one is the query or the
+    fragment, which no route matches.
+
+    :raises ValueError: naming the fragment, and what precedes the first one when that names a segment.
+    """
+    if (cut := next((index for index, char in enumerate(fragment) if char in "?#"), None)) is not None:
+        head = fragment[:cut]
+        instead = f", so write {head!r}" if head.strip("/") else ""
+        msg = (
+            f"Route(fragment) takes {_FRAGMENT_WANTED} (got {fragment!r}): a route matches a call's path, never its "
+            f"query or fragment{instead}"
+        )
+        raise ValueError(msg)
+
 
 @final
 @sealed("build a Route of the fragment and the options its paths take")
@@ -312,19 +386,21 @@ class Route:
     call's route.
 
     A route is a value: two with the same fragment and options are equal, a shared ``RateBudget`` compared by
-    identity.
+    identity. ``copy.replace(route, fragment=..., deadline=...)`` builds a changed copy, checked as a new route is.
 
     :raises TypeError: for an option :class:`RouteOptions` does not name, and for a value of the wrong kind, such as
         ``retry=False`` (write ``retry=None``).
-    :raises ValueError: for a fragment naming no segment, which would match every path, for a deadline that is not
-        positive and finite, and for a timeout longer than the route's own deadline.
+    :raises ValueError: for a fragment naming no segment, which would match every path, or holding a ``?`` or a
+        ``#``, a query's or a fragment's, which no path holds (``%3F`` is a ``?`` inside a segment); for a deadline that
+        is not positive and finite; and for a timeout longer than the route's own deadline.
     """
 
     __slots__ = ("_fragment", "_options")
 
     def __init__(self, fragment: str, /, **options: Unpack[RouteOptions]) -> None:
         """Hold *fragment* and the *options* its paths take."""
-        check_kind("Route(fragment)", fragment, str, "path segments, such as '/exports'")
+        check_kind("Route(fragment)", fragment, str, _FRAGMENT_WANTED)
+        _refuse_query(fragment)
         check_fragment(fragment)
         check_options("Route", options, _ROUTE_KEYS)
         if "retry" in options:
@@ -353,6 +429,14 @@ class Route:
     def options(self) -> RouteOptions:
         """A copy of what the route sets: an option it leaves out is not a key."""
         return self._options.copy()
+
+    def __replace__(self, **changes: object) -> Route:
+        """Return a route of *changes* to the fragment or the options, built anew, so each is checked; for ``copy``.
+
+        :raises TypeError: and ``ValueError``, as the constructor raises them.
+        """
+        fragment = cast("str", changes.pop("fragment", self._fragment))
+        return Route(fragment, **cast("RouteOptions", {**self._options, **changes}))
 
     @override
     def __eq__(self, other: object) -> bool:
@@ -396,7 +480,9 @@ class CallPolicy:
     * ``cache``: an opt-in :class:`~headgate.HttpCache`.
     * ``idempotency``: stamp idempotency keys on POST and PATCH (:class:`IdempotencyKeys`), or ``None``.
     * ``routes``: the per-path rules (:class:`Route`), in order, held as a ``tuple``: a call's first matching route
-      sets its retry, timeout, deadline, rate and cache, and what it leaves out comes from here.
+      sets its retry, timeout, deadline, rate and cache, and what it leaves out comes from here. A route after one that
+      matches every path it does, one of the same paths included, could never apply, and raises ``ValueError``: put
+      ``Route("/a/b")`` before ``Route("/a")``.
     """
 
     rate: Rate | RateBudget | None = None
@@ -446,7 +532,33 @@ class CallPolicy:
             options = route.options
             if "timeout" in options and "deadline" not in options:
                 check_timeout_fits(options["timeout"], self.deadline)
+        _refuse_shadowed(routes)
         object.__setattr__(self, "routes", routes)
+
+
+def _refuse_shadowed(routes: tuple[Route, ...]) -> None:
+    """Refuse a route that an earlier one shadows: one whose fragment's segments it holds matches every path it does.
+
+    A call takes the first route its path holds, so such a route never applies: a repeat, or ``Route("/a/b")`` after
+    ``Route("/a")``.
+
+    :raises ValueError: naming both routes by their place and fragment, and what to write instead.
+    """
+    for later, route in enumerate(routes):
+        segments = path_segments(route.fragment)
+        for earlier, before in enumerate(routes[:later]):
+            if segments_hold(segments, before.fragment):
+                same = path_segments(before.fragment) == segments
+                why = "matches the same paths" if same else "matches every path it does"
+                instead = (
+                    "give each path one Route, with all its options" if same else f"put Route({route.fragment!r}) first"
+                )
+                msg = (
+                    f"routes[{later}], Route({route.fragment!r}), never applies: routes[{earlier}], "
+                    f"Route({before.fragment!r}), {why}, and a call takes the first route that matches its path; "
+                    f"{instead}"
+                )
+                raise ValueError(msg)
 
 
 def _is_bare_origin(url: httpx2.URL) -> bool:
@@ -686,6 +798,33 @@ class SecurityOptions:
 
 
 @final
+class _HeaderLines:
+    """How :class:`HttpOptions` holds its ``headers``: the field's slot keeps their lines, and a read builds them anew.
+
+    The lines are the name and value pairs, in a tuple, so the options copy, deep-copy and pickle, which a read-only
+    mapping does not, and ``dataclasses.asdict`` reads them. A read hands out a ``dict`` of them, its own, so an edit to
+    it changes nothing the client sends. This is how a ``headgate.testing.Respond`` holds its headers.
+    """
+
+    __slots__ = ("_slot",)
+
+    def __init__(self, slot: MemberDescriptorType) -> None:
+        """Keep the lines in *slot*, the one the dataclass made for the field."""
+        self._slot = slot
+
+    def __get__(self, options: object, owner: type | None = None) -> object:
+        """Return a new ``dict`` of *options*'s lines, or this when read off the class."""
+        if options is None:
+            return self
+        return dict(self._slot.__get__(options, owner))
+
+    def __set__(self, options: object, headers: Mapping[str, str]) -> None:
+        """Refuse *headers* no request can carry, or that name a header twice, and keep their lines in the slot."""
+        check_default_headers("headers", headers)
+        self._slot.__set__(options, tuple(dict(headers).items()))
+
+
+@final
 @sealed("set its fields, which are all the client reads")
 @dataclass(frozen=True, slots=True, kw_only=True)
 class HttpOptions:
@@ -708,6 +847,8 @@ class HttpOptions:
       They are merged by name, so each is named once: one named twice, in any case, raises ``ValueError``, as does a
       name that is not an HTTP token and a value holding CR, LF or NUL, which no request can carry. ``Client()``
       raises ``ValueError`` for one its auth sets itself, since the auth would take it as the caller's credential.
+      They are held as the lines they were given, and read as a new ``dict`` of them each time, so the options copy,
+      deep-copy and pickle, and an edit to a read, or to what was given, changes nothing the client sends.
     * ``follow_redirects`` and ``max_redirects``: the client's default, which a call can override, and the hop limit.
       httpx2 counts an auth flow's hops in the same history as redirects, so each request a
       :class:`~headgate.CachedTokenAuth` mint sends, and a 401 it re-mints after, uses one of ``max_redirects`` too.
@@ -773,7 +914,6 @@ class HttpOptions:
         if not all(names):
             msg = "request_id_headers must name headers"
             raise ValueError(msg)
-        object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
         object.__setattr__(self, "request_id_headers", names)
 
     @override
@@ -789,7 +929,6 @@ class HttpOptions:
         if self.transport is not None and not isinstance(self.transport, httpx2.AsyncBaseTransport):
             reject_upstream_httpx(self.transport, what="transport")
             check_kind("transport", self.transport, (), "an httpx2.AsyncBaseTransport, or None")
-        check_default_headers("headers", self.headers)
         check_kind("follow_redirects", self.follow_redirects, bool, "a bool")
         check_int("max_redirects", self.max_redirects, "a number of hops, an int")
         check_int("max_response_bytes", self.max_response_bytes, "a number of bytes, an int")
@@ -836,3 +975,7 @@ class HttpOptions:
         if configured:
             msg = f"{', '.join(configured)} configure the default transport, so they cannot be combined with transport="
             raise ValueError(msg)
+
+
+# Set past the type checker, which sees the slot there: __init__, replace() and an unpickling all write through it.
+type.__setattr__(HttpOptions, "headers", _HeaderLines(vars(HttpOptions)["headers"]))

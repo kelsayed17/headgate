@@ -11,9 +11,12 @@ else is observed on the requests a scripted network receives.
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import importlib.metadata
+import inspect
 import math
+import pickle
 import re
 import ssl
 import sys
@@ -21,7 +24,7 @@ import time
 import uuid
 from dataclasses import replace
 from textwrap import dedent
-from types import MappingProxyType, MethodType
+from types import MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, cast, override
 
 import httpx2
@@ -48,7 +51,7 @@ from headgate.testing import budget_for
 from tests.support.wire import Script
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterator
+    from collections.abc import Callable, Coroutine, Iterator, Mapping
     from pathlib import Path
     from types import CoroutineType
 
@@ -239,7 +242,10 @@ def test_default_transport_settings_cannot_ride_a_custom_transport(build: Callab
 
 
 def test_options_freeze_and_normalize_what_they_are_given() -> None:
-    """Copy headers into a read-only mapping, normalize origins and request-id names, and make sequences tuples."""
+    """Keep the headers' lines, normalize origins and request-id names, and make sequences tuples.
+
+    Each read of the headers is a new ``dict`` of the lines, so an edit to it, or to what was given, changes nothing.
+    """
     headers = {"X-A": "1"}
     routes = [Route("/r", rate=_RATE), Route("/reports")]
     origins = frozenset({"HTTPS://CDN.example.test:443/", "http://files.example.test:8080"})
@@ -248,12 +254,41 @@ def test_options_freeze_and_normalize_what_they_are_given() -> None:
     )
     policy = CallPolicy(routes=tuple(routes))
     headers["X-A"] = "changed"
+    cast("dict[str, str]", options.headers)["X-A"] = "edited"
 
-    assert isinstance(options.headers, MappingProxyType)
     assert options.headers == {"X-A": "1"}
     assert options.security.trusted_origins == {"https://cdn.example.test", "http://files.example.test:8080"}
     assert options.request_id_headers == ("x-trace-id",)
     assert policy.routes == tuple(routes)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"X-Tenant": "7", "Accept-Language": "en"}, httpx2.Headers({"X-Tenant": "7"})],
+    ids=["none", "mapping", "httpx2-headers"],
+)
+def test_http_options_copy_deep_copy_and_pickle_with_their_headers(headers: Mapping[str, str]) -> None:
+    """Copy, deep-copy, pickle and turn into a dict the options, whatever headers they hold, none at all included.
+
+    They held the headers as a ``mappingproxy``, which neither pickles nor deep-copies, so ``HttpOptions()`` failed all
+    three, and ``copy.deepcopy`` of any settings holding it. ``copy.deepcopy`` replays what ``pickle.loads`` would.
+    """
+    options = HttpOptions(headers=headers)
+    copied = copy.deepcopy(options)
+
+    assert (copied, copy.copy(options)) == (options, options)
+    assert copied.headers == dict(headers)
+    assert b"HttpOptions" in pickle.dumps(options)
+    assert dataclasses.asdict(options)["headers"] == dict(headers)
+    assert dataclasses.replace(options, max_redirects=2).headers == dict(headers)
+
+
+def test_http_options_are_read_off_their_class_as_their_own_attribute() -> None:
+    """Read ``headers`` off the class, as ``inspect.getmembers`` and documentation tools do, as the class's attribute.
+
+    No options' lines are there to build headers from, so the read gives what the class holds, not a ``dict``.
+    """
+    assert dict(inspect.getmembers(HttpOptions))["headers"] is vars(HttpOptions)["headers"]
 
 
 # --- What reaches httpx2 ---
@@ -406,7 +441,7 @@ def test_an_uninstalled_copy_reports_an_unknown_version(monkeypatch: pytest.Monk
 
 async def test_idempotency_keys_are_stamped_once_per_call_on_post_and_patch() -> None:
     """Stamp one key per POST or PATCH call, the same on every attempt, and none on a GET."""
-    keys = iter(["k1", "k2"])
+    keys = iter(["checked where the keys are built", "k1", "k2"])
     script = Script(503, 200)
     client = _client(script, policy=CallPolicy(idempotency=IdempotencyKeys(factory=lambda: next(keys))))
     await client.post("orders", expect=nothing)
@@ -446,6 +481,46 @@ async def test_the_default_idempotency_keys_are_random_uuids() -> None:
 
     keys = [uuid.UUID(request.headers["idempotency-key"]) for request in script.sent]
     assert keys[0] != keys[1]
+
+
+@pytest.mark.parametrize(
+    ("factory", "error", "message"),
+    [
+        (
+            uuid.uuid4,
+            TypeError,
+            r"must return a key, a str \(got UUID\): return its text, such as str\(uuid\.uuid4\(\)\)$",
+        ),
+        (lambda: "", ValueError, r"must return a key that is not empty or blank \(got ''\)$"),
+        (lambda: "clé-1", ValueError, r"takes header values in ASCII"),
+        (lambda: "k1\r\nX-Injected: 1", ValueError, r"takes header values with no CR, LF or NUL"),
+    ],
+    ids=["uuid", "empty", "outside-ascii", "line-break"],
+)
+def test_a_factory_of_keys_no_request_can_carry_is_refused_where_the_keys_are_built(
+    factory: Callable[[], object], error: type[Exception], message: str
+) -> None:
+    """Call the factory once where the keys are built, the one way to see what it makes, and refuse a key no POST sends.
+
+    ``IdempotencyKeys(factory=uuid.uuid4)`` was taken, and failed only at the first POST.
+    """
+    with pytest.raises(error, match=rf"^IdempotencyKeys\(factory=\.\.\.\) {message}"):
+        IdempotencyKeys(factory=cast("Callable[[], str]", factory))
+
+
+def test_the_factory_is_called_once_where_the_keys_are_built() -> None:
+    """Make one key to check the factory, and no other: the keys a client stamps are made per call."""
+    made: list[str] = []
+
+    def key() -> str:
+        made.append(f"k{len(made)}")
+        return made[-1]
+
+    keys = IdempotencyKeys(factory=key)
+
+    assert made == ["k0"]
+    assert keys.factory() == "k1"
+    assert repr(IdempotencyKeys().factory) == "<str(uuid.uuid4())>"
 
 
 # --- Routes ---
@@ -712,6 +787,35 @@ def test_a_timeout_is_checked_against_the_deadline_of_its_policy() -> None:
     with pytest.raises(ValueError, match=r"^read timeout 120s is longer than the 60s deadline"):
         CallPolicy(timeout=Timeouts(read=120.0), deadline=60.0)
     assert CallPolicy(timeout=Timeouts(read=120.0), deadline=None).timeout == Timeouts(read=120.0)
+
+
+def test_the_default_timeouts_are_fixed() -> None:
+    """Refuse a new ``Timeouts.DEFAULT``, or its deletion: every client the process builds after it would send it."""
+    before = Timeouts.DEFAULT
+    message = r"^Timeouts\.DEFAULT is fixed: .* set a client's own with CallPolicy\(timeout=Timeouts\(\.\.\.\)\)"
+
+    with pytest.raises(AttributeError, match=message):
+        cast("Any", Timeouts).DEFAULT = Timeouts(connect=1.0, read=2.0, write=3.0, pool=4.0)
+    with pytest.raises(AttributeError, match=message):
+        del cast("Any", Timeouts).DEFAULT
+
+    assert Timeouts.DEFAULT is before
+    assert before == Timeouts(connect=10.0, read=30.0, write=10.0, pool=15.0)
+
+
+async def test_the_type_checker_refuses_a_new_default_timeouts(tmp_path: Path) -> None:
+    """Report an assignment to ``Timeouts.DEFAULT``, a final class attribute, as the type error it is."""
+    code, out = await _type_errors(
+        tmp_path,
+        """
+        from headgate import Timeouts
+
+        Timeouts.DEFAULT = Timeouts(read=1.0)
+        """,
+    )
+
+    assert code != 0, out
+    assert "invalid-assignment" in out, out
 
 
 @pytest.mark.parametrize("name", ["timeout", "observers", "middleware"])

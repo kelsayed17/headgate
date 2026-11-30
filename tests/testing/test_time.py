@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 import email.utils
 import functools
 import math
+import pickle
 import re
 import time
 from types import MethodType
@@ -516,6 +518,104 @@ def test_a_sleep_that_is_not_async_is_refused_where_the_timing_is_built(sleep: o
     )
     with pytest.raises(TypeError, match=message):
         Timing(sleep=cast("Any", sleep))
+
+
+async def _async_reading() -> float:
+    """Read nothing, as an async function, where a clock or a random draw goes."""
+    return 0.0
+
+
+class _AsyncReading:
+    """A clock object whose ``__call__`` is async."""
+
+    async def __call__(self) -> float:
+        """Read nothing, as an async method."""
+        return 0.0
+
+
+@pytest.mark.parametrize(
+    ("option", "wanted"),
+    [
+        ("clock", "a function returning monotonic seconds, such as time.monotonic"),
+        ("wall_clock", "a function returning Unix seconds, such as time.time"),
+        ("random", r"a function returning a draw in \[0, 1\), such as random.random"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("reading", "name"), [(_async_reading, "_async_reading"), (_AsyncReading(), "_AsyncReading")], ids=["def", "object"]
+)
+def test_an_async_clock_or_random_source_is_refused_where_the_timing_is_built(
+    option: str, wanted: str, reading: object, name: str
+) -> None:
+    """Refuse an async clock, wall clock or random source, which every layer reads without awaiting.
+
+    Each was taken, and the first call failed far from it: ``unsupported operand type(s) for +: 'coroutine' and
+    'float'``.
+    """
+    message = rf"^{option}= takes {wanted} \(got {name}, which is async\): it is read without awaiting, so write def$"
+    with pytest.raises(TypeError, match=message):
+        Timing(**cast("Any", {option: reading}))
+
+
+def test_a_timing_copies_deep_copies_and_pickles_as_itself() -> None:
+    """Copy, deep-copy and pickle the system's timing, its random draw included, which failed to.
+
+    The draw was a bound method of a ``random.SystemRandom``, which raised ``NotImplementedError: System entropy source
+    does not have state`` from both.
+    """
+    timing = Timing()
+    copied = copy.deepcopy(timing)
+
+    assert (copy.copy(timing), copied) == (timing, timing)
+    assert hash(copied) == hash(timing)
+    assert copied.sleep != asyncio.sleep
+    assert b"Timing" in pickle.dumps(timing)
+
+
+def test_the_default_seams_read_as_what_they_do() -> None:
+    """Show each default by what it does, not by a private function's name no import reaches."""
+    timing = Timing()
+
+    assert (repr(timing.sleep), repr(timing.random)) == ("<asyncio.sleep>", "<random.SystemRandom().random>")
+    assert repr(timing) == (
+        "Timing(clock=<built-in function monotonic>, sleep=<asyncio.sleep>, wall_clock=<built-in function time>, "
+        "random=<random.SystemRandom().random>)"
+    )
+    assert 0.0 <= timing.random() < 1.0
+
+
+async def test_the_default_sleep_looks_up_asyncio_sleep_at_each_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sleep through ``asyncio.sleep`` as it is at the wait, so a process-wide patch of it applies."""
+    waits: list[float] = []
+
+    async def patched(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", patched)
+    await Timing().sleep(2.5)
+
+    assert waits == [2.5]
+
+
+def test_a_test_clock_is_a_handle_its_copies_share() -> None:
+    """Copy and deep-copy a clock as itself, and its timing onto it, and refuse to pickle it: it is a test's live time.
+
+    A deep copy failed on its random draw, and a copy was another clock over the same sleepers.
+    """
+    clock = TestClock(_START)
+    copied = copy.deepcopy(clock.timing)
+
+    assert (copy.copy(clock), copy.deepcopy(clock)) == (clock, clock)
+    assert copy.copy(clock) is clock
+    assert copy.deepcopy(clock) is clock
+    assert copied == clock.timing
+    assert copied.clock is clock
+    message = (
+        r"^a TestClock is live state its clients share within one process, so it cannot be pickled: build one in each "
+        r"process that uses it$"
+    )
+    with pytest.raises(TypeError, match=message):
+        pickle.dumps(clock)
 
 
 async def _waits_no_time(_self: object, seconds: float, /) -> None:

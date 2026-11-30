@@ -26,7 +26,7 @@ policy = CallPolicy(
 | `RetryPolicy` field | Default | Meaning |
 | --- | --- | --- |
 | `attempts` | `3` | sends per request, the first included (`1` never retries); hedges count |
-| `methods` | `GET HEAD OPTIONS PUT DELETE QUERY` | the methods treated as idempotent |
+| `methods` | `GET HEAD PUT DELETE QUERY` | the methods treated as idempotent |
 | `statuses` | `408 425 429 500 502 503 504` | the statuses that are retryable failures |
 | `backoff` | `Backoff(factor=0.5, max_wait=5.0)` | the wait when the response names none |
 | `max_retry_after` | `30.0` | the longest `Retry-After` that is waited |
@@ -38,7 +38,13 @@ policy = CallPolicy(
 `retry=None` sends once, on the policy, a route, a view or a call: it is `RetryPolicy(attempts=1)`.
 `headgate.retry.RETRY_STATUSES` is the default `statuses`, to extend rather than restate:
 `RetryPolicy(statuses=RETRY_STATUSES | {520})`. `methods` and `statuses` are frozensets: a bare `str`
-(`methods="GET"`, which would name the methods `G`, `E` and `T`) or a number raises `TypeError`.
+(`methods="GET"`, which would name the methods `G`, `E` and `T`) or a number raises `TypeError`. Each method is one a
+client sends (`headgate.Method`: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` and `QUERY`), in any case, and held
+upper-cased; any other (`"GTE"`, `"OPTIONS"`) would never match, and raises `ValueError`. RFC 9110 calls `OPTIONS`
+idempotent too, but no verb sends it, so the default leaves it out. Each status is a failure to re-send after, a 4xx or
+a 5xx, or `202`, which an API that polls answers while its job runs and asks to be sent again. Any other 2xx, a 1xx or
+a 3xx answers the call, so re-sending it would send every call it answers again, and raises `ValueError`:
+`statuses={200}` sent each successful GET three times.
 
 ## What is re-sent
 
@@ -149,7 +155,11 @@ A POST is safe to retry once the server can recognize a re-send. `CallPolicy(ide
 stamps a fresh key on every POST and PATCH, under `Idempotency-Key` by default (`IdempotencyKeys(header=...,
 factory=...)` changes either). A call can pass its own with `idempotency_key=`, and a key set in `headers=` is kept.
 An empty or blank key is no key: `idempotency_key=` or a factory giving one raises `ValueError`, and one in `headers=`
-does not make the request retryable. A factory returns the key as a `str`; anything else raises `TypeError`.
+does not make the request retryable. A factory returns the key as a `str`; anything else raises `TypeError`. The
+factory is called once where `IdempotencyKeys` is built, the one way to see what it makes, and that key is checked and
+dropped, so `IdempotencyKeys(factory=uuid.uuid4)`, whose `UUID` is no `str`, raises `TypeError` there rather than at the
+first POST: write `factory=lambda: str(uuid.uuid4())`, or leave `factory` out, whose keys are that. A factory that
+counts its keys starts its calls' keys at its second.
 The key is stamped once per call, before the retry layer, so every attempt carries the same one, and a keyed request is
 retried like an idempotent one. A key `IdempotencyKeys()` makes keeps that call's own retries safe, and no more: a
 later call is given another, so a call's error counts a key as making it [retryable](#what-retryable-means) only when

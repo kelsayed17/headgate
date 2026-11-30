@@ -29,8 +29,9 @@ import json
 import math
 import re
 from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, NoReturn, cast, final, override
+from typing import Final, NoReturn, Self, cast, final, override
 
 import httpx2
 
@@ -47,6 +48,7 @@ from headgate._core import (
 )
 from headgate._failures import reader_misuse
 from headgate._sse import EventParser, text_decoder
+from headgate._url import is_secret_param
 from headgate.errors import DecodeError, RefusedError
 
 __all__ = [
@@ -85,6 +87,10 @@ class Reader[T]:
 
     Its ``repr`` is ``Reader(<name>)``: *name* when given, else the function's ``__name__`` (a ``functools.partial``'s
     function's), else its type's.
+
+    A reader is a value of its function and its name: two of one function under one name are equal, so one ``pickle``
+    rebuilt equals the original, and a copy or a deep copy of a reader is the reader itself, since it never changes
+    what it holds. Every reader headgate ships pickles, and so does one of a function ``pickle`` can name.
     """
 
     __slots__ = ("_name", "_read")
@@ -123,6 +129,26 @@ class Reader[T]:
             raises as it is, never as a body of the wrong shape.
         """
         return _not_a_coroutine(self._name, self._read(response))
+
+    def __copy__(self) -> Self:
+        """Return this reader itself: it holds a function and a name, and never changes either."""
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Self:
+        """Return this reader itself, as :meth:`__copy__` does, so a deep copy of what holds it equals it."""
+        del memo
+        return self
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Reader):
+            return NotImplemented
+        return (self._name, self._read) == (other._name, other._read)
+
+    @override
+    def __hash__(self) -> int:
+        # By the name alone, which equal readers share, so a reader of a function that does not hash still hashes.
+        return hash(self._name)
 
     @override
     def __repr__(self) -> str:
@@ -328,8 +354,8 @@ class Expect[T]:
 
     ``ok`` must be a :class:`Reader`. ``answers`` is filled only by :meth:`on`, which widens the result type with each
     answer it declares, and is a read-only mapping. An ``Expect`` is a frozen value: ``copy.replace`` (and
-    ``copy.copy``) keep its answers, and since it is not a dataclass, ``dataclasses.replace``, which would drop them,
-    raises ``TypeError``.
+    ``copy.copy``, ``copy.deepcopy`` and ``pickle``) keep its answers, and since it is not a dataclass,
+    ``dataclasses.replace``, which would drop them, raises ``TypeError``.
 
     ``headers`` are request headers the declaration needs sent (a conditional read's preconditions, see
     :func:`headgate.cache.conditional`); a header the call sets itself wins.
@@ -364,8 +390,9 @@ class Expect[T]:
                 )
                 raise ValueError(msg)
         self._ok = ok
-        self._answers: Mapping[int, Reader[T]] = MappingProxyType({})
-        self._headers: Mapping[str, str] = MappingProxyType(dict(headers))
+        # Tuples, not read-only mappings, so an Expect copies, deep-copies and pickles; each read builds a mapping anew.
+        self._answers: tuple[tuple[int, Reader[T]], ...] = ()
+        self._headers = tuple(dict(headers).items())
         self._accept = accept
 
     @property
@@ -375,13 +402,13 @@ class Expect[T]:
 
     @property
     def answers(self) -> Mapping[int, Reader[T]]:
-        """The exact statuses :meth:`on` declared, each with its reader; read-only."""
-        return self._answers
+        """The exact statuses :meth:`on` declared, each with its reader, by status; read-only."""
+        return MappingProxyType(dict(self._answers))
 
     @property
     def headers(self) -> Mapping[str, str]:
         """The request headers the declaration needs sent; read-only."""
-        return self._headers
+        return MappingProxyType(dict(self._headers))
 
     @property
     def accept(self) -> str | None:
@@ -403,11 +430,11 @@ class Expect[T]:
         check_status("status", status, "an HTTP status, an int such as HTTPStatus.NOT_FOUND")
         check_reader("read", read)
         _refuse_unclaimable(status)
-        if status in self._answers:
+        if status in self.answers:
             msg = f"{status} is already declared on this Expect"
             raise ValueError(msg)
-        widened: Expect[T | E] = Expect(self._ok, headers=self._headers, accept=self._accept)
-        answers: dict[int, Reader[T | E]] = {**self._answers, status: read}
+        widened: Expect[T | E] = Expect(self._ok, headers=self.headers, accept=self._accept)
+        answers: dict[int, Reader[T | E]] = {**self.answers, status: read}
         return with_answers(widened, answers)
 
     def __replace__(self, **changes: object) -> Expect[T]:
@@ -421,9 +448,9 @@ class Expect[T]:
                 msg += ": declare an answer with .on(status, reader)"
             raise TypeError(msg)
         ok = cast("Reader[T]", changes.get("ok", self._ok))
-        headers = cast("Mapping[str, str]", changes.get("headers", self._headers))
+        headers = cast("Mapping[str, str]", changes.get("headers", self.headers))
         accept = cast("str | None", changes.get("accept", self._accept))
-        return with_answers(Expect(ok, headers=headers, accept=accept), self._answers)
+        return with_answers(Expect(ok, headers=headers, accept=accept), self.answers)
 
     @override
     def __eq__(self, other: object) -> bool:
@@ -437,21 +464,41 @@ class Expect[T]:
     def __repr__(self) -> str:
         """Return the ``Expect`` as it is built: its constructor, then an ``.on()`` per answer, by status.
 
-        Each header's value shows as ``'***'``, since it may be a credential.
+        A header whose name says it may carry a credential shows its value as ``'***'``: ``Authorization``,
+        ``Proxy-Authorization`` and ``Cookie``, and a name with a word a secret query parameter is named by, such as
+        ``X-Api-Key``'s ``key`` or ``X-Auth-Token``'s ``auth`` and ``token``. Every other header shows its value.
         """
-        built = f"Expect({self._ok!r}, headers={dict.fromkeys(self._headers, '***')!r}, accept={self._accept!r})"
-        return built + "".join(f".on({status}, {read!r})" for status, read in sorted(self._answers.items()))
+        headers = {name: "***" if _names_a_credential(name) else value for name, value in self._headers}
+        built = f"Expect({self._ok!r}, headers={headers!r}, accept={self._accept!r})"
+        return built + "".join(f".on({status}, {read!r})" for status, read in self._answers)
 
     def _key(self) -> tuple[object, ...]:
         """Return what two equal ``Expect`` objects share: their readers, answers, headers and accept."""
-        return (self._ok, tuple(sorted(self._answers.items())), tuple(sorted(self._headers.items())), self._accept)
+        return (self._ok, self._answers, tuple(sorted(self._headers)), self._accept)
 
 
 def with_answers[T](expect: Expect[T], answers: Mapping[int, Reader[T]]) -> Expect[T]:
     """Return *expect*, freshly built with no answers, holding *answers*, which :meth:`Expect.on` already checked."""
-    # The answers are set once, here, on an Expect no one else holds yet; the class has no setter for them.
-    object.__setattr__(expect, "_answers", MappingProxyType(dict(answers)))
+    # The answers are set once, here, on an Expect no one else holds yet, by status; the class has no setter for them.
+    object.__setattr__(expect, "_answers", tuple(sorted(answers.items())))
     return expect
+
+
+#: The words of a header's name that say it carries a credential, beside a secret query parameter's names (``key``,
+#: ``token``, ``auth``): the RFC 9110 authorization fields' and a cookie's.
+_CREDENTIAL_WORDS: Final = frozenset({"authorization", "cookie"})
+
+#: What separates the words of a header's name.
+_NAME_WORDS: Final = re.compile(r"[-_]")
+
+
+def _names_a_credential(name: str) -> bool:
+    """Return whether the header *name* may carry a credential: a word of it names one (``X-Api-Key``, ``Cookie``).
+
+    A word names one when it is a secret query parameter's name, compared as those are, or an authorization's or a
+    cookie's.
+    """
+    return any(word.lower() in _CREDENTIAL_WORDS or is_secret_param(word) for word in _NAME_WORDS.split(name))
 
 
 def accepts[T](expect: Expect[T], resp: httpx2.Response) -> bool:
@@ -584,14 +631,31 @@ def _body_reader[T](
         check_callable("refuse", refuse, checks)
         _refuse_async("refuse=", checks, refuse)
         _refuse_unbindable("refuse=", checks, "the decoded value", refuse)
+    return Reader(_BodyRead(decode, empty, refuse, name), name=name)
 
-    def _read(resp: httpx2.Response, /) -> T:
+
+@final
+@dataclass(frozen=True, slots=True)
+class _BodyRead[T]:
+    """What a :func:`body_reader` reader calls: *decode* the body, *empty* in place of an empty one, then *refuse* it.
+
+    A value rather than a closure, so a reader of functions ``pickle`` names pickles, :data:`as_json` among them, and
+    two of the same parts are equal.
+    """
+
+    decode: Callable[[bytes], T]
+    empty: bytes | None
+    refuse: Callable[[T], RefusedError | None] | None
+    name: str
+
+    def __call__(self, resp: httpx2.Response, /) -> T:
+        """Return the value *resp*'s body decodes to, unless ``refuse`` refuses it."""
         content = resp.content
-        if empty is not None and not content.strip():
-            content = empty
+        if self.empty is not None and not content.strip():
+            content = self.empty
         # Before refuse=, which would read a coroutine as the value.
-        value = _not_a_coroutine(name, decode(content))
-        if refuse is not None and (refused := refuse(value)) is not None:
+        value = _not_a_coroutine(self.name, self.decode(content))
+        if self.refuse is not None and (refused := self.refuse(value)) is not None:
             if not isinstance(refused, RefusedError):
                 if isinstance(refused, Coroutine):
                     refused.close()  # nothing awaits it, so Python would warn that it never was
@@ -599,8 +663,6 @@ def _body_reader[T](
                 raise reader_misuse(msg)
             raise refused
         return value
-
-    return Reader(_read, name=name)
 
 
 def _as_bytes(resp: httpx2.Response, /) -> bytes:

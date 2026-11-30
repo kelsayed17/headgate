@@ -43,7 +43,9 @@ and reads epochs against its wall clock:
 - **What spends.** Every attempt spends its own turn, retries and hedges included, as do redirect hops and the hops a
   `CachedTokenAuth`'s `mint` yields. A cache hit spends nothing: the cache sits above the budget.
 
-`budget.effective_rate`, `budget.in_flight` and `budget.pause_remaining` read the budget's state now.
+`budget.effective_rate`, `budget.in_flight` and `budget.pause_remaining` read the budget's state now. Its `repr` shows
+what it was built with, then that state, each under the name it is read by: `RateBudget(Rate(requests=10,
+period=1.0), max_in_flight=8, adaptive=Adaptive(...), effective_rate=..., in_flight=0, pause_remaining=0)`.
 
 ## Per-path lanes
 

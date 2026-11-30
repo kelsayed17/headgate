@@ -641,9 +641,11 @@ class Client:
         check_overrides(options)
         methods = f"one of {', '.join(map(repr, _METHODS))}"
         check_kind("method", method, str, methods)
-        if method not in _METHODS:
+        # In any case, upper-cased, as a RetryPolicy, an HttpCache and a FakeTransport route hold their methods.
+        if method.upper() not in _METHODS:
             msg = f"method= takes {methods} (got {method!r})"
             raise ValueError(msg)
+        method = cast("Method", method.upper())
         if method in _NO_BODY_HINTS and options.get("body") is not None:
             msg = (
                 f"stream() takes no body= for a {method}: a {method} has no body, and the cache does not key one: use "

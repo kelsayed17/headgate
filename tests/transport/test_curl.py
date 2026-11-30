@@ -9,13 +9,16 @@ against a local HTTP server, for the behavior only libcurl itself can show (deco
 
 from __future__ import annotations
 
+import annotationlib
 import asyncio
 import gzip
 import importlib
+import inspect
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 import anysqlite
 import certifi
@@ -37,7 +40,7 @@ from headgate.retry._policy import RETRY_POLICY
 from tests.security._servers import serving
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 
 _URL = "https://example.test/"
 _CREATED = 201
@@ -47,6 +50,8 @@ _PLAIN = b"already plain"
 _CLOSE_DEADLINE = 5.0
 _LATE = 2.0
 _PROXY = "http://proxy.example.test:3128"
+#: No curl options: what the transport takes when given none.
+_NO_OPTIONS: Final[Mapping[CurlOpt, object]] = MappingProxyType({})
 
 
 class _Headers:
@@ -121,7 +126,7 @@ def sessions(monkeypatch: pytest.MonkeyPatch) -> list[_Session]:
 
 
 def _transport(
-    sessions: list[_Session], *, default_headers: bool = False, curl_options: dict[CurlOpt, Any] | None = None
+    sessions: list[_Session], *, default_headers: bool = False, curl_options: Mapping[CurlOpt, object] = _NO_OPTIONS
 ) -> tuple[AsyncCurlTransport, _Session]:
     """Build a transport over a recording session and return both."""
     transport = AsyncCurlTransport(impersonate="chrome", default_headers=default_headers, curl_options=curl_options)
@@ -280,11 +285,26 @@ def test_fewer_than_one_connection_is_refused(sessions: list[_Session], count: i
 )
 def test_a_curl_option_that_is_not_a_curl_opt_is_refused(sessions: list[_Session], key: object, got: str) -> None:
     """Refuse a key that is not a ``CurlOpt``, before building the session: a name failed at the first request."""
-    with pytest.raises(
-        TypeError, match=rf"^curl_options= takes a mapping of CurlOpt to values, or None \(got the key {got}\)$"
-    ):
+    with pytest.raises(TypeError, match=rf"^curl_options= takes a mapping of CurlOpt to values \(got the key {got}\)$"):
         AsyncCurlTransport(impersonate="chrome", curl_options=cast("Any", {key: True}))
     assert sessions == []
+
+
+def test_the_curl_options_are_a_mapping_empty_by_default(sessions: list[_Session]) -> None:
+    """Take a mapping of options to any value, empty when left out, and refuse ``None``, as every mapping option does.
+
+    They were the one mapping that defaulted to ``None`` rather than empty, and the one ``Any`` in the surface.
+    """
+    signature = inspect.signature(AsyncCurlTransport, annotation_format=annotationlib.Format.STRING)
+    parameter = signature.parameters["curl_options"]
+
+    assert parameter.annotation == "Mapping[CurlOpt, object]"
+    assert parameter.default == {}
+    _transport(sessions)
+    assert sessions[-1].init["curl_options"][CurlOpt.NOPROXY] == "*"
+    message = r"^curl_options= takes a mapping of CurlOpt to values \(got NoneType\): leave it out for none$"
+    with pytest.raises(TypeError, match=message):
+        AsyncCurlTransport(impersonate="chrome", curl_options=cast("Any", None))
 
 
 def test_curl_told_not_to_follow_redirects_is_accepted(sessions: list[_Session]) -> None:

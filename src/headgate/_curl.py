@@ -88,6 +88,7 @@ import re
 import threading
 from contextvars import ContextVar
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final, cast, final, get_args, override
 
 import httpx2
@@ -159,7 +160,10 @@ _WIRE_ENCODING_HEADERS = ("content-encoding", "content-length")
 _METHODS: dict[str, HttpMethod] = {method: method for method in get_args(HttpMethod)}
 
 #: What ``curl_options=`` takes, for the refusal of anything else.
-_CURL_OPTIONS_WANTED = "a mapping of CurlOpt to values, or None"
+_CURL_OPTIONS_WANTED = "a mapping of CurlOpt to values"
+
+#: The ``curl_options`` of a transport given none: read-only, so one instance serves every transport.
+_NO_OPTIONS: Final[Mapping[CurlOpt, object]] = MappingProxyType({})
 
 #: The curl options that choose the address a connection reaches, which the SSRF guard must choose instead: a proxy
 #: resolves the target itself, a resolve or connect-to entry of the caller's would replace the vetted one, and a Unix
@@ -184,7 +188,7 @@ _ADDRESS_OPTIONS = (
 _OFF_AT_ZERO: Final = frozenset({CurlOpt.ALTSVC_CTRL, CurlOpt.HSTS_CTRL})
 
 
-def _sets(given: Mapping[CurlOpt, Any], option: CurlOpt) -> bool:
+def _sets(given: Mapping[CurlOpt, object], option: CurlOpt) -> bool:
     """Return whether *given* sets *option*: names it, but not as 0 for an option that 0 turns off."""
     return option in given and not (option in _OFF_AT_ZERO and given[option] == 0)
 
@@ -469,8 +473,9 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
         the proxy too: headgate follows redirects itself, and sets each request's URL and headers.
     :param max_connections: concurrent curl handles; a request beyond them waits for one, with no pool timeout.
     :raises TypeError: for an option of the wrong kind: an *impersonate* that is not a ``str``, a *default_headers*
-        that is not a ``bool``, *curl_options* that are not a mapping or have a key that is not a ``CurlOpt`` (its name
-        or its number included), and a *max_connections* that is not an ``int``.
+        that is not a ``bool``, *curl_options* that are not a mapping (``None`` included: leave them out for none) or
+        have a key that is not a ``CurlOpt`` (its name or its number included), and a *max_connections* that is not an
+        ``int``.
     :raises ValueError: for a *max_connections* below 1, and for the *curl_options* refused above.
     """
 
@@ -479,13 +484,16 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
         *,
         impersonate: BrowserTypeLiteral,
         default_headers: bool = False,
-        curl_options: Mapping[CurlOpt, Any] | None = None,
+        curl_options: Mapping[CurlOpt, object] = _NO_OPTIONS,
         max_connections: int = 10,
     ) -> None:
         check_kind("impersonate", impersonate, str, "a curl_cffi browser profile, such as 'chrome'")
         check_kind("default_headers", default_headers, bool, "a bool")
-        check_kind("curl_options", curl_options, (Mapping, type(None)), _CURL_OPTIONS_WANTED)
-        for option in curl_options or {}:
+        if curl_options is None:
+            msg = f"curl_options= takes {_CURL_OPTIONS_WANTED} (got NoneType): leave it out for none"
+            raise TypeError(msg)
+        check_kind("curl_options", curl_options, Mapping, _CURL_OPTIONS_WANTED)
+        for option in curl_options:
             if not isinstance(option, CurlOpt):
                 got = f"the key {option!r}, of type {type(option).__name__}"
                 msg = f"curl_options= takes {_CURL_OPTIONS_WANTED} (got {got})"
@@ -498,7 +506,7 @@ class AsyncCurlTransport(httpx2.AsyncBaseTransport):
         # (https://github.com/lexiforest/curl_cffi/issues/345).
         # `""` overrides a `NO_PROXY` the environment sets, as `"*"` overrides its `HTTP_PROXY`.
         # The CA bundle is set per request after the ones `curl_cffi` takes from the environment.
-        given = curl_options or {}
+        given = curl_options
         if given.get(CurlOpt.FOLLOWLOCATION):
             msg = (
                 "curl_options must not set CurlOpt.FOLLOWLOCATION: curl would follow a redirect below every hook, "

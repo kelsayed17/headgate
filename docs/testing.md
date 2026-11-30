@@ -137,7 +137,9 @@ the clock instead of waiting. `now` and `epoch` are read-only, so the clock move
 which refuse a step back, and `sleeps` is a new list each time it is read: clearing one leaves the record as it was, so
 note `len(clock.sleeps)` before the waits a test is about and read from there. Its wall clock reads `epoch`, in Unix
 seconds (by default 2027-01-15 08:00:00 UTC), plus the reading, so a `Retry-After` date agrees with it, and `random`
-is the backoff's jitter draw: pass `random=lambda: 1.0` for a full backoff a test can predict.
+is the backoff's jitter draw: pass `random=lambda: 1.0` for a full backoff a test can predict. A clock is the test's
+one time, shared as a budget is: `copy.copy` and `copy.deepcopy` of it, or of its `timing`, give the clock itself, and
+pickling it raises `TypeError`.
 
 Everything built inside `clock.install()` runs on it: a client's deadlines, events, retry
 backoff and retry budget, the token lifetimes of the `CachedTokenAuth` it is given, a `RateBudget` the block builds
@@ -154,7 +156,11 @@ the `Clock`, `Sleep` and `RandomSource` protocols, set for a block with `timing_
 `TypeError` where the `Timing` is built: `time.sleep`, which would block the event loop at the first backoff, and a
 plain `def` that returns `asyncio.sleep(seconds)`, though the `Sleep` protocol types it as one, since it takes any
 function that returns an awaitable. So does an async one behind `functools.cache`, which hands a second wait of the
-same seconds the coroutine the first one awaited.
+same seconds the coroutine the first one awaited. Its `clock`, `wall_clock` and `random` are read without awaiting,
+so an `async def` one, or an object whose `__call__` is one, raises `TypeError` there too, rather than failing the
+first call with `'coroutine' and 'float'`. `Timing()` shows its defaults by what they do, `sleep=<asyncio.sleep>`
+(looked up at each wait, so a patch of `asyncio.sleep` applies) and `random=<random.SystemRandom().random>`, and it
+copies, deep-copies and pickles.
 It is the one way in: no budget, registry, breaker or fake network takes a timing of its own, so
 build a shared one inside the block whose clock it should run on. A client given a shared `RateBudget`,
 `BreakerRegistry` or `RetryBudget` built on another timing raises `TypeError`, as it does for a `CachedTokenAuth` on
