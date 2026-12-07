@@ -7,6 +7,18 @@ changes are listed under **Changed** and **Removed** with what to write instead.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-11-29
+
+An auth flow's own requests, and the rest of the reviews of 0.15.0 and 0.16.0. A flow marks a request it sends of its
+own, a token exchange, a login or a registry realm, with `Auth.own_request`: it goes only to `base_url`'s origin, a
+trusted origin, or one its auth declares in `Auth.own_request_origins`, so a realm a server names gets nothing; its
+redirect off that origin is refused, its URL is shown with every query value redacted, and no cassette records it. Any
+other request a flow yields that is not the call's is refused. Options fail where they are written: a retry status or
+method no client sends, a route with a query or one another route shadows, an async clock, and an assignment to
+`Timeouts.DEFAULT`. Settings copy and pickle, and signatures and reprs show what they do. The testing kit drops a
+bodiless answer as the network does, and one-time codes under more names are redacted. Some code that ran is now
+refused, each listed under Changed with what to write instead.
+
 ### Security
 
 - A one-time code under the name of the channel or the factor it came by was shown in clear: an error message, an
@@ -32,8 +44,8 @@ changes are listed under **Changed** and **Removed** with what to write instead.
   call's own; a redirect off that origin is refused; its URL is shown with every query value redacted, a mint's hop's
   too; and it never reaches a cassette. A body the flow writes goes only to trusted origins, and what the flow's own
   code sends through a client of its own is left out of a recording. A request built with the call's extensions is the
-  call's, so one of the flow's own so built is marked too. A cassette recorded before holds these: re-record it, and
-  rotate the secrets it holds.
+  call's: one of the flow's own built so must be marked too, and until it is, it is sent, counted and recorded as the
+  call's, its secret with it. A cassette recorded before holds these: re-record it, and rotate the secrets it holds.
 
 ### Added
 
@@ -3195,7 +3207,8 @@ Python 3.14.
 - The `headgate.msgspec` and `headgate.pydantic` codec flavors, the optional `AsyncCurlTransport` (`headgate[curl]`),
   `headgate.health` snapshots and `headgate.policy.policy_disabled()`.
 
-[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/kelsayed17/headgate/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/kelsayed17/headgate/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/kelsayed17/headgate/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/kelsayed17/headgate/compare/v0.13.4...v0.14.0
