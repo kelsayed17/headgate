@@ -7,6 +7,18 @@ changes are listed under **Changed** and **Removed** with what to write instead.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-06
+
+The client-facing API findings of the 0.14.0 review, and what the 0.16.0 and 0.17.0 reviews left. `None` is one
+rule: it turns off an option that can be off, and an option that cannot be off refuses it, saying to leave it out.
+`idempotency_key=` belongs to the body verbs. A call URL that is not a path or an absolute http or https URL is
+refused at the call, and a t-string's value never makes its scheme. `stream()` is typed by its method, so ty refuses
+a body on a GET or HEAD stream, as the runtime does; a stream opened with `last_event_id=` keeps it, and a 204 has no
+events. `Client()` refuses an `OpenTelemetryObserver` given as one half alone, and `DeprecationNoticed` reads a future
+date by the client's wall clock. The testing kit answers a HEAD, a 204 or a 304 as the network does. Only a hop a
+mint prepared counts as a mint's, and more secret query names are redacted. Some code that ran is now refused, each
+listed under Changed with what to write instead.
+
 ### Security
 
 - An app's, a consumer's or a client's own secret, key or token in a query was shown in clear: an error message, an
@@ -101,12 +113,12 @@ changes are listed under **Changed** and **Removed** with what to write instead.
 - `headgate.testing.budget_for(client, url=)` took a `str` alone, where a call takes a `CallUrl`: a t-string failed in
   httpx2 with `Invalid type for url`, and a URL a call refuses was read as any other. It now takes `url=` as a verb
   does, a literal, a t-string (escaped) or an absolute `httpx2.URL`, and refuses what a verb refuses, in the verb's
-  words; a computed `str` is a type error under ty, as at a call: write a t-string. And it returned the budget the
-  rate layer keeps where nothing paces a request, `Rate.per_second(1_000_000)`, as though a million requests a second
-  were the client's rate: for a client given no `rate=`, a route's `rate=None`, and a client built under
-  `policy_disabled()`. It now returns `None` there, so its type is `RateBudget | None`: write `budget = budget_for(client)`
-  then `assert budget is not None and budget.rate == ...`, and `budget_for(client) is None` for a client that paces
-  nothing. Such a request still waits out the pauses a server asks for.
+  words; a computed `str` is a type error under ty, as at a call: write a t-string. And it returned the budget the rate
+  layer keeps where nothing paces a request, `Rate.per_second(1_000_000)`, as though a million requests a second were
+  the client's rate: for a client given no `rate=`, a route's `rate=None`, and a client built under `policy_disabled()`.
+  It now returns `None` there, so its type is `RateBudget | None`: write `budget = budget_for(client)` then
+  `assert budget is not None and budget.rate == ...`, and `budget_for(client) is None` for a client that paces nothing.
+  Such a request still waits out the pauses a server asks for.
 - An `OpenTelemetryObserver` given to `Client()` as an observer or as a middleware alone half-worked without a word: in
   `observers=` alone it recorded spans whose trace context no attempt carried, so the server's spans began a trace of
   their own, and in `middleware=` alone it opened no span and wrote only the caller's current context. `Client()` now
@@ -203,16 +215,17 @@ changes are listed under **Changed** and **Removed** with what to write instead.
   `client.get("mailto:ops@api.example")` went to `base_url`'s `ops@api.example`, `ops:cancel` (a path whose first
   segment holds a `:`) to its `cancel`, and `localhost:8080/items` to its `8080/items`; and one with a host and no
   scheme, `//evil.example/x`, to `base_url`'s `x`, its host dropped. Each now raises `ValueError` before anything is
-  sent, naming it, as a walk refuses such a next URL: `url= takes a path, joined onto base_url, or an absolute http or
-  https URL (got 'ops:cancel', which has the scheme 'ops' and no host): ...`, and `(got '//evil.example/x', which has
-  a host and no scheme): give an absolute URL its scheme, ...`. A t-string's scheme is its literal text's alone: a
-  value never makes one, so `t"{oid}:cancel"` with `oid = "abc"`, which went to `base_url`'s `cancel`, is joined as a
-  path, `base_url`'s `abc:cancel`, as one with `"123"`, which no scheme starts with, always was; `t"ops:{x}"` is
-  refused, and `t"https://{host}/x"` is sent to its host, as before. Write a literal path whose first segment holds a `:` after
-  `./` (`"./ops:cancel"`), and an absolute URL with its scheme and its host. Under a walk, such a next URL a pager
-  forwards as a `str` read from a body raises the `ClientError` naming the page whose response named it, as one
-  forwarded as an `httpx2.URL` does, not the call's `ValueError`, which blamed the caller for the server's data; one
-  with a host and no scheme is resolved against that page's URL, as an `httpx2.URL` is.
+  sent, naming it, as a walk refuses such a next URL:
+  `url= takes a path, joined onto base_url, or an absolute http or https URL (got 'ops:cancel', ...): ...`,
+  and `(got '//evil.example/x', which has a host and no scheme): give an absolute URL its scheme, ...`. A t-string's
+  scheme is its literal text's alone: a value never makes one, so `t"{oid}:cancel"` with `oid = "abc"`, which went to
+  `base_url`'s `cancel`, is joined as a path, `base_url`'s `abc:cancel`, as one with `"123"`, which no scheme starts
+  with, always was; `t"ops:{x}"` is refused, and `t"https://{host}/x"` is sent to its host, as before. Write a literal
+  path whose first segment holds a `:` after `./` (`"./ops:cancel"`), and an absolute URL with its scheme and its host.
+  Under a walk, such a next URL a pager forwards as a `str` read from a body raises the `ClientError` naming the page
+  whose response named it, as one forwarded as an `httpx2.URL` does, not the call's `ValueError`, which blamed the
+  caller for the server's data; one with a host and no scheme is resolved against that page's URL, as an `httpx2.URL`
+  is.
 - A call URL with a host and a scheme other than http, https, ws and wss (`ftp://files.example/report.csv`, a `str`, a
   t-string or an `httpx2.URL`) reached the network transport, which failed it as a `TransportError`. It now raises
   `ValueError` before anything is sent, as a walk refuses such a next URL: `url= takes a path, joined onto base_url, or
@@ -3487,7 +3500,8 @@ Python 3.14.
 - The `headgate.msgspec` and `headgate.pydantic` codec flavors, the optional `AsyncCurlTransport` (`headgate[curl]`),
   `headgate.health` snapshots and `headgate.policy.policy_disabled()`.
 
-[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/kelsayed17/headgate/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/kelsayed17/headgate/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/kelsayed17/headgate/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/kelsayed17/headgate/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/kelsayed17/headgate/compare/v0.14.0...v0.15.0
