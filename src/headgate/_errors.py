@@ -313,8 +313,10 @@ class UpstreamStatusError(ClientError):
     ) -> None:
         """Record the status, code, body and problem, and fold the status, code and the body's reason into the message.
 
-        The body's reason is *problem*'s title and detail when it names either, else the *body* snippet.
+        The body's reason is *problem*'s title and detail when it names either, else the *body* snippet; a blank
+        *body* is none, kept as ``None``.
         """
+        body = body if body is not None and body.strip() else None
         self._status_code = status_code
         self._code = code
         self._body = body
@@ -385,19 +387,21 @@ class RefusedError(Exception):
     """
 
     def __init__(
-        self, message: str, *, code: str | None = None, kind: type[UpstreamStatusError] = UpstreamStatusError
+        self, message: str, *, code: str | int | None = None, kind: type[UpstreamStatusError] = UpstreamStatusError
     ) -> None:
         """Record the refusal's *message*, the provider's *code*, and the ``ClientError`` *kind* it becomes.
 
-        :raises TypeError: for a *code* that is neither a ``str`` nor ``None``, and a *kind* that is not an
-            :class:`UpstreamStatusError` subclass, which the client could not raise the refusal as: checked here, not
-            when the refusal is raised, and marked as the caller's own mistake, so a client raises it as it is from a
-            reader's hook, never as the body's fault.
+        An ``int`` *code*, as a JSON body carries one, is kept as its text, ``"42"``, the ``str`` the error carries.
+
+        :raises TypeError: for a *code* that is neither a ``str``, an ``int`` (a ``bool`` is none) nor ``None``, and
+            a *kind* that is not an :class:`UpstreamStatusError` subclass, which the client could not raise the
+            refusal as: checked here, not when the refusal is raised, and marked as the caller's own mistake, so a
+            client raises it as it is from a reader's hook, never as the body's fault.
         """
-        if not (code is None or isinstance(code, str)):
+        if not (code is None or isinstance(code, str) or (isinstance(code, int) and not isinstance(code, bool))):
             msg = (
-                f"code= takes the provider's own code as a str, or None for none (got {named(code)}): pass it as "
-                "text, code=str(...)"
+                f"code= takes the provider's own code, a str or an int, or None for none (got {named(code)}): pass "
+                "it as text, code=str(...)"
             )
             raise reader_misuse(msg)
         if not (isinstance(kind, type) and issubclass(kind, UpstreamStatusError)):
@@ -408,7 +412,8 @@ class RefusedError(Exception):
             )
             raise reader_misuse(msg)
         super().__init__(message)
-        self._code = code
+        # int() first, so an IntEnum member, or any int subclass, is kept as its digits.
+        self._code = code if code is None or isinstance(code, str) else str(int(code))
         self._kind = kind
 
     @override

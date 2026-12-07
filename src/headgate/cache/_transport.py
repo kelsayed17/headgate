@@ -382,19 +382,51 @@ async def _carries_body(request: httpx2.Request) -> bool:
     """Return whether *request* carries a body, which its URL does not key.
 
     It does when it is framed as carrying one, by a ``Content-Length`` above 0 or a ``Transfer-Encoding``, or when the
-    bytes it holds are not empty. A stream nothing frames is read here, and held in memory for the send, since its
-    bytes decide: httpx2's own transports send none of them (HTTP/1.1 refuses them, HTTP/2 drops them), but the curl
+    bytes it holds are not empty. A stream nothing frames is read here up to its first chunk that holds bytes, since
+    its bytes decide: httpx2's own transports send none of them (HTTP/1.1 refuses them, HTTP/2 drops them), but the curl
     transport frames and sends them all. So a stream wrapped around an empty body (a middleware's that counts what it
-    sends) is none, and one that adds bytes to it is one.
+    sends) is none, and one that adds bytes to it is one, sent on from that chunk as it arrives (:class:`_Peeked`),
+    never held whole in memory.
     """
     headers = request.headers
     # A length of nothing but zeros is none; any other, a number or not, frames a body.
     if "transfer-encoding" in headers or headers.get("content-length", "").strip(" \t0"):
         return True
-    if not isinstance(request.stream, httpx2.ByteStream):
-        chunks = [chunk async for chunk in cast("httpx2.AsyncByteStream", request.stream)]
-        request.stream = httpx2.ByteStream(b"".join(chunks))
-    return any(request.stream)
+    if isinstance(request.stream, httpx2.ByteStream):
+        return any(request.stream)
+    stream = cast("httpx2.AsyncByteStream", request.stream)
+    chunks = aiter(stream)
+    async for chunk in chunks:
+        if chunk:
+            request.stream = _Peeked(stream, chunk, chunks)
+            return True
+    request.stream = httpx2.ByteStream(b"")
+    return False
+
+
+class _Peeked(httpx2.AsyncByteStream):
+    """A request's stream whose head :func:`_carries_body` read: that chunk, then the rest of it, as it arrives.
+
+    Read again (a retry of a request a middleware did not give a stream afresh, a redirect re-sending its body), it is
+    the stream itself read again, as with no cache: one that reads afresh is sent whole again, never the rest one send
+    left.
+    """
+
+    def __init__(self, stream: httpx2.AsyncByteStream, head: bytes, rest: AsyncIterator[bytes]) -> None:
+        """Send *head*, then *rest*, which is what remains of reading *stream* once."""
+        self._stream = stream
+        self._unread: tuple[bytes, AsyncIterator[bytes]] | None = (head, rest)
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._unread is None:
+            async for chunk in self._stream:
+                yield chunk
+            return
+        (head, rest), self._unread = self._unread, None
+        yield head
+        async for chunk in rest:
+            yield chunk
 
 
 #: The request extension naming the headers a tracer stamps on each attempt (OpenTelemetry's ``traceparent``, say),

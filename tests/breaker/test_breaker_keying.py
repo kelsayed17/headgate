@@ -67,13 +67,11 @@ async def test_an_absolute_url_keys_the_breaker_on_its_own_host() -> None:
     assert not has_breaker(client, _HOST)
 
 
-async def test_a_protocol_relative_path_keys_the_breaker_on_the_host_it_reaches() -> None:
-    """Key a protocol-relative path on the host it reaches once joined onto the base URL.
+async def test_a_protocol_relative_path_charges_no_breaker() -> None:
+    """Refuse a protocol-relative path before it is sent, so neither host's breaker is charged.
 
-    ``//other.example/x`` joins as ``https://api.example/x``, so that is the host to key.
-
-    Keying from the path parsed alone would read ``other.example``: a host the request never reached would accumulate
-    failures while the host it did reach recorded none.
+    ``//other.example/x`` was joined as ``https://api.example/x``, its host dropped; it is now the caller's mistake,
+    raised before the call reaches a breaker.
     """
     reached: list[str] = []
 
@@ -86,10 +84,10 @@ async def test_a_protocol_relative_path_keys_the_breaker_on_the_host_it_reaches(
         policy=CallPolicy(rate=Rate.per_second(2), retry=RetryPolicy(attempts=1)),
         http=HttpOptions(transport=httpx2.MockTransport(handler)),
     )
-    with pytest.raises(ClientError):
+    with pytest.raises(ValueError, match=r"\(got '//other\.example/x', which has a host and no scheme\)"):
         await client.get("//other.example/x", expect=RESPONSE)
-    assert reached == [_HOST]
-    assert failures(client, _HOST) == 1
+    assert reached == []
+    assert not has_breaker(client, _HOST)
     assert not has_breaker(client, "other.example")
 
 

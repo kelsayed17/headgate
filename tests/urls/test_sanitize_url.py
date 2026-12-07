@@ -181,6 +181,20 @@ _KEYS_AND_SECRETS: Final = pytest.mark.parametrize(
         "clientKey",
         "x-api-key",
         "X_API_KEY",
+        "oauth_signature",
+        "oauth_token",
+        "private_token",
+        "PRIVATE-TOKEN",
+        "api_token",
+        "apiToken",
+        "auth_key",
+        "subscription-key",
+        "Subscription-Key",
+        "hapikey",
+        "application_key",
+        "applicationKey",
+        "app_key",
+        "APP-KEY",
     ],
 )
 
@@ -206,7 +220,25 @@ def test_an_apps_secret_or_a_clients_key_is_redacted_in_free_text(name: str) -> 
 
 
 @pytest.mark.parametrize(
-    "name", ["access_key_id", "client_key_id", "secret_key_hint", "api_secret_rotated_at", "x-api-key-name", "keys"]
+    "name",
+    [
+        "access_key_id",
+        "client_key_id",
+        "secret_key_hint",
+        "api_secret_rotated_at",
+        "x-api-key-name",
+        "keys",
+        "oauth_signature_method",
+        "oauth_token_type",
+        "private_token_expires",
+        "api_token_name",
+        "auth_key_id",
+        "subscription-key-name",
+        "hapikey_owner",
+        "application_key_id",
+        "app_key_id",
+        "snapp_key",
+    ],
 )
 def test_a_name_that_only_holds_a_secrets_name_is_kept(name: str) -> None:
     """Keep a name that holds a secret's or a key's name but names none: an access key id is not secret, nor a hint."""

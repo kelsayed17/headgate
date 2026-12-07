@@ -9,11 +9,14 @@ changes are listed under **Changed** and **Removed** with what to write instead.
 
 ### Security
 
-- An app's, a consumer's or a client's own secret or key in a query was shown in clear: an error message, an event and
-  httpx2's `HTTP Request:` log line showed `orders?api_secret=s3cr3t` as it was sent. `api_secret`, `app_secret`,
-  `consumer_secret` (OAuth 1.0's), `secret_key`, `access_key_secret`, `client_key` and `x-api-key` are now redacted
-  as `api_key=***` is, whatever their case or separator. Each name is listed, never matched in part, so
-  `access_key_id`, which is no secret, and `secret_key_hint` keep their values.
+- An app's, a consumer's or a client's own secret, key or token in a query was shown in clear: an error message, an
+  event and httpx2's `HTTP Request:` log line showed `orders?api_secret=s3cr3t` as it was sent. `api_secret`,
+  `app_secret`, `consumer_secret`, `secret_key`, `access_key_secret`, `client_key`, `x-api-key`, Azure API
+  Management's `subscription-key`, HubSpot's `hapikey`, Datadog's `application_key`, `app_key`, `auth_key`, GitLab's
+  `private_token` and `api_token` are now redacted as `api_key=***` is, whatever their case or separator; so are OAuth
+  1.0's `oauth_signature`, which carries the consumer's secret itself under the `PLAINTEXT` method (OAuth 1.0 sends
+  no `consumer_secret`), and its `oauth_token`. Each name is listed, never matched in part, so `access_key_id`, which
+  is no secret, `secret_key_hint`, `oauth_signature_method` and `app_key_id` keep their values.
 - A request an auth flow marked as a `CachedTokenAuth` mint's hop itself, with headgate's private names (the
   `headgate.auth_hop` and `headgate.chain_origin` extensions), was sent as it was, unprepared and past the origins its
   auth declares in `own_request_origins`, and trusted at the origin it named: a flow's login carrying its Basic
@@ -31,8 +34,9 @@ changes are listed under **Changed** and **Removed** with what to write instead.
 
 - `UpstreamStatusError.body`, read-only on every status error: the bounded, single-line snippet of the response body
   that `UpstreamStatusError(body=)` takes and the message ends with, which no attribute kept, so reading the upstream's
-  reason meant cutting `str(error)` after its ` — `. It is `None` for a blank body. A status error the client raises
-  keeps it for an RFC 9457 problem detail too, whose title and detail the message names instead.
+  reason meant cutting `str(error)` after its ` — `. It is `None` for an absent or blank body, one of only spaces
+  included, which the message no longer ends with either, where it ended with a bare ` — `. A status error the client
+  raises keeps it for an RFC 9457 problem detail too, whose title and detail the message names instead.
 
 ### Changed
 
@@ -62,11 +66,11 @@ changes are listed under **Changed** and **Removed** with what to write instead.
   `paginate()` now refuse it with `TypeError` before anything is sent, as ty does, since `CallOptions` and
   `EventOptions` no longer name it: `get() got an unexpected keyword argument 'idempotency_key': a GET is safe: sending
   it again changes nothing, so a key means nothing on it; leave idempotency_key= out`; `events()` says it opens a GET
-  first, `events() opens a GET, and a GET is safe: ...`. A GET or HEAD `stream()` refuses it too, naming the method,
-  when its block is entered. A walk of POSTs, which refused it with `ValueError`, refuses it with that
-  `TypeError` (`IdempotencyKeys()` gives each of its pages a fresh key), and a fixed key in `headers=` still raises
-  `ValueError`. A POST, PUT, PATCH, DELETE or QUERY, a verb's or a stream's, sends the key as before. Drop
-  `idempotency_key=` from a read.
+  first, `events() opens a GET, and a GET is safe: ...`. A GET or HEAD `stream()` refuses it too, at the call, in
+  `get()`'s words: `stream() got an unexpected keyword argument 'idempotency_key': a HEAD is safe: ...`. A walk of
+  POSTs, which refused it with `ValueError`, refuses it with that `TypeError` (`IdempotencyKeys()` gives each of its
+  pages a fresh key), and a fixed key in `headers=` still raises `ValueError`. A POST, PUT, PATCH, DELETE or QUERY, a
+  verb's or a stream's, sends the key as before. Drop `idempotency_key=` from a read.
 - `idempotency_key=` beside the key's header in the call's own `headers=` (`headers={"Idempotency-Key": "a"},
   idempotency_key="b"`) sent the header's key and dropped the other, and beside the header in a view's or the
   client's headers it was dropped too, though a call's own option wins over theirs. Both at the call now raise
@@ -86,7 +90,14 @@ changes are listed under **Changed** and **Removed** with what to write instead.
   that cannot be off refuse `None` in the same words where they are written, where they said only what they take:
   `CallPolicy(timeout=None)` says to leave it out to take `Timeouts.DEFAULT`, a `Route`'s `timeout=None` to inherit,
   and `HttpOptions(headers=None)`, `follow_redirects=None` and `max_response_bytes=None` to add none, to follow
-  redirects and to cap a body at 32 MiB.
+  redirects and to cap a body at 32 MiB. So do `HttpOptions`' `max_redirects=`, `security=`, `limits=`, `cookies=` and
+  `request_id_headers=`, `CallPolicy(routes=)`, `RetryPolicy`'s `attempts=`, `methods=`, `statuses=`, `backoff=`,
+  `max_retry_after=`, `respect_should_retry=` and `min_attempt_time=`, `IdempotencyKeys`' `header=` and `factory=`, and
+  `SecurityOptions`' `trusted_origins=` and `block_private_hosts=`, each saying what leaving it out does: `limits=
+  takes httpx2.Limits(...); leave it out to open 10 connections at most, keeping 5 alive (got NoneType)`. The guide
+  states the rule's scope: a `Timeouts` phase left `None` takes the layer beneath's, and `transport=`, `ssl_context=`,
+  `proxy=`, `user_agent=` and `SecurityOptions(resolver=)` take `None` as their default, so `ssl_context=None` verifies
+  TLS, as it always has.
 - `headgate.testing.budget_for(client, url=)` took a `str` alone, where a call takes a `CallUrl`: a t-string failed in
   httpx2 with `Invalid type for url`, and a URL a call refuses was read as any other. It now takes `url=` as a verb
   does, a literal, a t-string (escaped) or an absolute `httpx2.URL`, and refuses what a verb refuses, in the verb's
@@ -108,9 +119,11 @@ changes are listed under **Changed** and **Removed** with what to write instead.
 - `RefusedError.message` is gone. It held what `str(refused)` holds, a second name for an exception's message, which no
   `ClientError` has: read `str(refused)`.
 - `RefusedError(code=)` took any value, so `code=42`, an `int` read from a JSON body, became the `UpstreamStatusError`'s
-  `code`, typed `str | None`. A code that is neither a `str` nor `None` now raises `TypeError` where the refusal is
-  built: `code= takes the provider's own code as a str, or None for none (got int): pass it as text, code=str(...)`.
-  Built in a reader's `refuse=` hook, it is raised from the call as it is, never as the body's fault.
+  `code` as it was, typed `str | None`. `code=` is now typed `str | int | None`, and an `int` is kept as its text,
+  `"42"`, so a numeric code a `refuse=` hook reads from a body is still a refusal the call raises as the status error.
+  Any other value, a `float` or a `bool` among them, raises `TypeError` where the refusal is built: `code= takes the
+  provider's own code, a str or an int, or None for none (got float): pass it as text, code=str(...)`. Built in a
+  reader's `refuse=` hook, it is raised from the call as it is, never as the body's fault.
 - An `UpstreamStatusError` built with `problem=` ended its message with `body=`, or nothing, whatever the problem said:
   only the client's own status errors named a problem's title and detail, by passing them as `body=`. The constructor
   now ends the message with the problem's title and detail when it names either, cut to 300 characters, and with
@@ -159,6 +172,12 @@ changes are listed under **Changed** and **Removed** with what to write instead.
   deprecation not yet in force. It is now `True` only once the client's wall clock reaches the date, and for
   `Deprecation: true`; the event is still sent for a date to come, with `deprecated=False` and the date in
   `deprecated_at`, a `Sunset` or not. Read `deprecated_at` to learn of a deprecation before it comes.
+- A call URL with the scheme `ws` or `wss` (`wss://api.example/feed`, a `str`, a t-string or an `httpx2.URL`) was sent
+  as a plain HTTP request to its host, over TLS for `wss`, since httpx2's network transport takes both schemes, though
+  headgate opens no WebSocket. It now raises `ValueError` before anything is sent, as a walk refuses such a next URL:
+  `url= takes a path, joined onto base_url, or an absolute http or https URL (got 'wss://api.example/feed', which has
+  the scheme 'wss'): headgate speaks HTTP`. Write the URL with `https` for `wss` and `http` for `ws`, which sends what
+  was sent.
 
 ### Fixed
 
@@ -182,17 +201,23 @@ changes are listed under **Changed** and **Removed** with what to write instead.
   def check(response)`.
 - A call URL with a scheme and no host, given as a `str` or a t-string, was joined onto `base_url` less its scheme:
   `client.get("mailto:ops@api.example")` went to `base_url`'s `ops@api.example`, `ops:cancel` (a path whose first
-  segment holds a `:`) to its `cancel`, and `localhost:8080/items` to its `8080/items`. Each now raises `ValueError`
-  before anything is sent, naming it and its scheme, as a walk refuses such a next URL: `url= takes a path, joined onto
-  base_url, or an absolute http or https URL (got 'ops:cancel', which has the scheme 'ops' and no host): ...`. Write a
-  path whose first segment holds a `:` after `./` (`t"./{operation}:cancel"`), and an absolute URL with its host.
-  Under a walk, such a next URL a pager forwards as a `str` read from a body raises the `ClientError` naming the page
-  whose response named it, as one forwarded as an `httpx2.URL` does, not the call's `ValueError`, which blamed the
-  caller for the server's data.
-- A call URL with a host and a scheme other than http and https (`ftp://files.example/report.csv`, a `str`, a t-string
-  or an `httpx2.URL`) reached the network transport, which failed it as a `TransportError`. It now raises `ValueError`
-  before anything is sent, as a walk refuses such a next URL: `url= takes a path, joined onto base_url, or an absolute
-  http or https URL (got 'ftp://files.example/report.csv', which has the scheme 'ftp'): headgate speaks HTTP`.
+  segment holds a `:`) to its `cancel`, and `localhost:8080/items` to its `8080/items`; and one with a host and no
+  scheme, `//evil.example/x`, to `base_url`'s `x`, its host dropped. Each now raises `ValueError` before anything is
+  sent, naming it, as a walk refuses such a next URL: `url= takes a path, joined onto base_url, or an absolute http or
+  https URL (got 'ops:cancel', which has the scheme 'ops' and no host): ...`, and `(got '//evil.example/x', which has
+  a host and no scheme): give an absolute URL its scheme, ...`. A t-string's scheme is its literal text's alone: a
+  value never makes one, so `t"{oid}:cancel"` with `oid = "abc"`, which went to `base_url`'s `cancel`, is joined as a
+  path, `base_url`'s `abc:cancel`, as one with `"123"`, which no scheme starts with, always was; `t"ops:{x}"` is
+  refused, and `t"https://{host}/x"` is sent to its host, as before. Write a literal path whose first segment holds a `:` after
+  `./` (`"./ops:cancel"`), and an absolute URL with its scheme and its host. Under a walk, such a next URL a pager
+  forwards as a `str` read from a body raises the `ClientError` naming the page whose response named it, as one
+  forwarded as an `httpx2.URL` does, not the call's `ValueError`, which blamed the caller for the server's data; one
+  with a host and no scheme is resolved against that page's URL, as an `httpx2.URL` is.
+- A call URL with a host and a scheme other than http, https, ws and wss (`ftp://files.example/report.csv`, a `str`, a
+  t-string or an `httpx2.URL`) reached the network transport, which failed it as a `TransportError`. It now raises
+  `ValueError` before anything is sent, as a walk refuses such a next URL: `url= takes a path, joined onto base_url, or
+  an absolute http or https URL (got 'ftp://files.example/report.csv', which has the scheme 'ftp'): headgate speaks
+  HTTP`. A `ws` or `wss` URL, which was sent, is listed under Changed.
 - A middleware that answered with a response of its own over a sync stream (`content=` given an iterator, or an
   `httpx2.SyncByteStream`) failed above the network transport with httpx2's bare `AssertionError`, naming nothing. It
   now raises `TypeError` naming the middleware and what to write, as a custom transport's does: `middleware Cache
@@ -232,8 +257,10 @@ changes are listed under **Changed** and **Removed** with what to write instead.
 - Under the curl transport, a GET whose body a middleware gave in a stream no header frames (no `Content-Length` or
   `Transfer-Encoding`) was cached by its URL alone: curl frames such a body itself and sends it whole, where httpx2's
   own transports send none of it, so the answer to one search was stored and served to the next, whatever its body.
-  The cache now reads such a stream before it looks the request up, and holds it for the send, so its bytes decide:
-  one that holds any is neither looked up nor stored, on any transport. A stream wrapped around a GET's empty body, to
+  The cache now reads such a stream before it looks the request up, up to its first chunk that holds bytes, so its
+  bytes decide: one that holds any is neither looked up nor stored, on any transport, and is sent on from that chunk as
+  it arrives, never held whole in memory; read again, by a retry or a redirect, it is the stream read again, as with no
+  cache. A stream wrapped around a GET's empty body, to
   count what it sends, holds none, and is cached as before.
 - The testing guide did not say that a cassette replay can hand a request the response recorded for another: vcrpy
   matches a request as the filter leaves it, so two that differ only in what the filter redacts or drops, a secret

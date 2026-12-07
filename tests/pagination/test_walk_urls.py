@@ -217,6 +217,25 @@ async def test_an_https_next_url_with_no_host_is_refused_on_an_http_walk() -> No
     assert len(fake.calls) == 1
 
 
+async def test_a_str_next_url_with_a_host_and_no_scheme_resolves_against_the_answering_url() -> None:
+    """Resolve a ``str`` next URL ``//cdn.example/...`` against the page that named it, as an ``httpx2.URL`` is.
+
+    A call refuses a URL with a host and no scheme as the caller's mistake; from the wire it is a reference to another
+    host, which the walk follows over the answering page's scheme, as it does an absolute next URL.
+    """
+    sent: list[httpx2.Request] = []
+    answers = {
+        "/v1/things": httpx2.Response(200, json={"items": [1], "next": "//cdn.example/v1/page2"}),
+        "/v1/page2": httpx2.Response(200, json={"items": [2]}),
+    }
+    async with _client(answers, sent) as client:
+        items = await client.paginate("things", pager=_BodyStr()).collect()
+
+    assert items == [1, 2]
+    assert str(sent[-1].url) == "https://cdn.example/v1/page2"
+    assert "authorization" not in sent[-1].headers
+
+
 async def test_a_str_next_url_that_does_not_parse_names_the_page_that_named_it() -> None:
     """Raise ``ClientError`` for a ``str`` next URL httpx2 cannot parse, naming the request of the page naming it."""
     sent: list[httpx2.Request] = []

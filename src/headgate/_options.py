@@ -308,9 +308,12 @@ class IdempotencyKeys:
     factory: Callable[[], str] = field(default=_RANDOM_UUIDS)
 
     def __post_init__(self) -> None:
-        """Refuse a header that is not a name (an HTTP token), and a factory that cannot be called."""
+        """Refuse a header that is not a name (an HTTP token), and a factory that cannot be called, or ``None``."""
+        refuse_none("header", self.header, "a header name", "send Idempotency-Key")
         check_kind("header", self.header, str, "a header name")
-        check_callable("factory", self.factory, "a function returning a fresh key")
+        factory_wanted = "a function returning a fresh key"
+        refuse_none("factory", self.factory, factory_wanted, "make each key str(uuid.uuid4())")
+        check_callable("factory", self.factory, factory_wanted)
         check_header_name("header", self.header)
 
 
@@ -520,6 +523,7 @@ class CallPolicy:
         refuse_none("timeout", self.timeout, _TIMEOUTS_WANTED, f"take Timeouts.DEFAULT, and {_NO_LIMIT}")
         check_timeout_fits(self.timeout, self.deadline)
         wanted = "a sequence of Route, in order, such as (Route('/exports', deadline=300.0),)"
+        refuse_none("routes", self.routes, wanted, "set no route")
         if isinstance(self.routes, Route):
             check_kind("routes", self.routes, (), wanted)
         check_collection("routes", self.routes, wanted)
@@ -777,13 +781,14 @@ class SecurityOptions:
     check: AddressCheck = forbidden_reason
 
     def __post_init__(self) -> None:
-        """Refuse a value of the wrong kind, and a resolver or check without the SSRF guard; normalize the origins."""
-        check_names(
-            "trusted_origins",
-            self.trusted_origins,
-            "a collection of origins, such as ('https://cdn.example',)",
-            kind=(str, httpx2.URL),
-        )
+        """Refuse a value of the wrong kind, and a resolver or check without the SSRF guard; normalize the origins.
+
+        ``resolver=None`` is the event loop's resolver; ``None`` for any other option says to leave it out.
+        """
+        origins_wanted = "a collection of origins, such as ('https://cdn.example',)"
+        refuse_none("trusted_origins", self.trusted_origins, origins_wanted, "trust no origin but base_url's")
+        check_names("trusted_origins", self.trusted_origins, origins_wanted, kind=(str, httpx2.URL))
+        refuse_none("block_private_hosts", self.block_private_hosts, "a bool", "run no SSRF guard")
         check_kind("block_private_hosts", self.block_private_hosts, bool, "a bool")
         if self.resolver is not None:
             check_callable("resolver", self.resolver, "a resolver function, or None")
@@ -961,7 +966,10 @@ class HttpOptions:
     def _check_kinds(self) -> None:
         """Refuse a value of the wrong kind where it is written, rather than at the first request.
 
-        ``None`` is refused, in a call option's words, for the options that cannot be off and are a call's too.
+        ``None`` is refused, in a call option's words, for every option that cannot be off, saying what leaving it out
+        does. ``transport=``, ``ssl_context=``, ``proxy=`` and ``user_agent=`` take ``None`` as their default (the
+        HTTP/2 transport, verified TLS, no proxy, headgate's product token alone), and ``response_check=None`` checks
+        nothing.
         """
         if self.transport is not None and not isinstance(self.transport, httpx2.AsyncBaseTransport):
             reject_upstream_httpx(self.transport, what="transport")
@@ -970,6 +978,7 @@ class HttpOptions:
         check_default_headers("headers", self.headers)
         refuse_none("follow_redirects", self.follow_redirects, "a bool", "follow redirects")
         check_kind("follow_redirects", self.follow_redirects, bool, "a bool")
+        refuse_none("max_redirects", self.max_redirects, "a number of hops, an int", "follow 5 at most")
         check_int("max_redirects", self.max_redirects, "a number of hops, an int")
         bytes_wanted = "a number of bytes, an int"
         # 32 MiB is DEFAULT_MAX_RESPONSE_BYTES.
@@ -985,17 +994,22 @@ class HttpOptions:
                     "write def check(response)"
                 )
                 raise TypeError(msg)
+        refuse_none(
+            "security", self.security, "SecurityOptions(...)", "trust no origin but base_url's, with no SSRF guard"
+        )
         check_kind("security", self.security, SecurityOptions, "SecurityOptions(...)")
         check_kind("ssl_context", self.ssl_context, (ssl.SSLContext, type(None)), "an ssl.SSLContext, or None")
+        refuse_none("limits", self.limits, "httpx2.Limits(...)", "open 10 connections at most, keeping 5 alive")
         check_kind("limits", self.limits, httpx2.Limits, "httpx2.Limits(...)")
         check_kind("proxy", self.proxy, (str, type(None)), "a proxy URL, or None")
         check_kind("user_agent", self.user_agent, (str, type(None)), "a product token, or None")
+        refuse_none("cookies", self.cookies, "a bool", "keep no cookie")
         check_kind("cookies", self.cookies, bool, "a bool")
-        check_names(
-            "request_id_headers",
-            self.request_id_headers,
-            "a sequence of header names, in order, such as ('x-trace-id',)",
-        )
+        ids_wanted = "a sequence of header names, in order, such as ('x-trace-id',)"
+        # The defaults are DEFAULT_REQUEST_ID_HEADERS.
+        ids_left_out = "read x-request-id, request-id, x-amzn-requestid, x-ms-request-id and cf-ray"
+        refuse_none("request_id_headers", self.request_id_headers, ids_wanted, ids_left_out)
+        check_names("request_id_headers", self.request_id_headers, ids_wanted)
 
     def _check_guard(self) -> None:
         """Refuse the SSRF guard with a proxy, which would resolve the target past it."""

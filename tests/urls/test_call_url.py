@@ -160,16 +160,55 @@ async def test_a_url_with_a_host_and_a_scheme_other_than_http_is_refused(url: ob
     assert sent == []
 
 
-async def test_a_t_string_that_renders_a_scheme_and_no_host_is_refused() -> None:
-    """Refuse a t-string whose first segment renders a ``:``, as a ``str`` that holds one is refused."""
-    sent: list[httpx2.Request] = []
-    operation = "job-1"
-    async with _client(sent, Recorder()) as client:
-        with pytest.raises(ValueError, match=rf"{_NOT_JOINABLE}'job-1:cancel', which has the scheme 'job-1' and no"):
-            await client.post(t"{operation}:cancel", expect=nothing)
-        await client.post(t"./{operation}:cancel", expect=nothing)
+@pytest.mark.parametrize("operation", ["123", "abc", "job-1", "x1"])
+async def test_a_value_never_makes_a_t_strings_scheme(operation: str) -> None:
+    """Join a t-string whose ``:`` follows a value as a path, whatever the value holds, as ``./`` would.
 
-    assert [request.url.raw_path for request in sent] == [b"/job-1:cancel"]
+    ``t"{oid}:cancel"`` was sent for ``"123"``, which no scheme starts with, and refused for ``"abc"`` as the scheme
+    ``abc`` with no host: whether the call was sent hung on the value.
+    """
+    sent: list[httpx2.Request] = []
+    async with _client(sent, Recorder()) as client:
+        await client.post(t"{operation}:cancel", expect=nothing)
+        await client.post(t"./{operation}:cancel", expect=nothing)
+        await client.post(t"{t'{operation}'}:cancel", expect=nothing)
+        await client.post(t"{operation:raw}:cancel", expect=nothing)
+
+    assert [request.url.raw_path for request in sent] == [f"/{operation}:cancel".encode()] * 4
+
+
+async def test_a_t_strings_literal_text_makes_its_scheme() -> None:
+    """Judge a t-string's scheme by its literal text: refuse one with a scheme and no host, send an absolute one."""
+    sent: list[httpx2.Request] = []
+    batch, host = "batch", "other.test"
+    prefix = t"https://{host}"
+    async with _client(sent, Recorder()) as client:
+        with pytest.raises(ValueError, match=rf"{_NOT_JOINABLE}'items:batch', which has the scheme 'items' and no "):
+            await client.get(t"items:{batch}", expect=nothing)
+        with pytest.raises(ValueError, match=rf"{_NOT_JOINABLE}'ftp://other.test/x', which has the scheme 'ftp'\)"):
+            await client.get(t"ftp://{host}/x", expect=nothing)
+        await client.get(t"https://{host}/x", expect=nothing)
+        await client.get(t"{prefix}/y", expect=nothing)
+
+    assert [str(request.url) for request in sent] == ["https://other.test/x", "https://other.test/y"]
+
+
+@pytest.mark.parametrize("url", ["//evil.test/x", "///x"])
+async def test_a_url_with_a_host_and_no_scheme_is_refused(url: str) -> None:
+    """Refuse a URL with a host and no scheme: httpx2 joined ``//evil.test/x`` onto ``base_url``, its host dropped."""
+    sent: list[httpx2.Request] = []
+    path = url.removeprefix("/")
+    async with _client(sent, Recorder()) as client:
+        with pytest.raises(
+            ValueError,
+            match=rf"{_NOT_JOINABLE}{re.escape(repr(url))}, which has a host and no scheme\): give an absolute URL its "
+            r"scheme, as 'https://api\.example/items', and start a path with one '/'$",
+        ):
+            await client.get(cast("LiteralString", url), expect=nothing)
+        with pytest.raises(ValueError, match=rf"{_NOT_JOINABLE}{re.escape(repr(url))}, which has a host and no "):
+            await client.get(t"/{path:raw}", expect=nothing)
+
+    assert sent == []
 
 
 @pytest.mark.parametrize("url", ["items/a:b", "./a:b", "https://api.test/a:b", "1a:b"])

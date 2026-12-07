@@ -549,11 +549,12 @@ async def test_a_get_or_a_head_refuses_an_idempotency_key_where_it_is_given() ->
     events = r"^events\(\) got an unexpected keyword argument 'idempotency_key': events\(\) opens a GET, and a "
     with pytest.raises(TypeError, match=events + _SAFE.format(method="GET")):
         client.events("feed", **key)
+    # Refused at the call, naming stream(), where it was refused only once the block was entered, naming nothing.
     for method in ("GET", "HEAD"):
-        refusal = rf"^a {method} takes no idempotency_key=: a " + _SAFE.format(method=method)
-        with pytest.raises(TypeError, match=refusal):
-            async with client.stream("orders", method=cast("Any", method), idempotency_key=_KEY):
-                pass
+        with pytest.raises(TypeError, match=rf"^stream\(\) {unexpected}" + _SAFE.format(method=method)):
+            client.stream("orders", method=cast("Any", method), idempotency_key=_KEY)
+    with pytest.raises(TypeError, match=rf"^stream\(\) {unexpected}" + _SAFE.format(method="GET")):
+        client.stream("orders", **key)
 
     assert script.sent == []
 

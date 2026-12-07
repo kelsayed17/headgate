@@ -22,7 +22,9 @@ from headgate import (
     HttpOptions,
     IdempotencyKeys,
     Json,
+    RetryPolicy,
     Route,
+    SecurityOptions,
     StaticHeaderAuth,
     UpstreamStatusError,
     nothing,
@@ -183,13 +185,134 @@ _NO_NONE_CLIENT_WIDE: Final[list[tuple[Callable[[], object], str]]] = [
         lambda: HttpOptions(max_response_bytes=cast("Any", None)),
         r"^max_response_bytes= takes a number of bytes, an int; leave it out to cap a body at 32 MiB \(got NoneType\)$",
     ),
+    (
+        lambda: HttpOptions(max_redirects=cast("Any", None)),
+        r"^max_redirects= takes a number of hops, an int; leave it out to follow 5 at most \(got NoneType\)$",
+    ),
+    (
+        lambda: HttpOptions(security=cast("Any", None)),
+        (
+            r"^security= takes SecurityOptions\(...\); leave it out to trust no origin but base_url's, with no SSRF "
+            r"guard \(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: HttpOptions(limits=cast("Any", None)),
+        (
+            r"^limits= takes httpx2.Limits\(...\); leave it out to open 10 connections at most, keeping 5 alive "
+            r"\(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: HttpOptions(cookies=cast("Any", None)),
+        r"^cookies= takes a bool; leave it out to keep no cookie \(got NoneType\)$",
+    ),
+    (
+        lambda: HttpOptions(request_id_headers=cast("Any", None)),
+        (
+            r"^request_id_headers= takes a sequence of header names, in order, such as \('x-trace-id',\); leave it out "
+            r"to read x-request-id, request-id, x-amzn-requestid, x-ms-request-id and cf-ray \(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: CallPolicy(routes=cast("Any", None)),
+        (
+            r"^routes= takes a sequence of Route, in order, such as \(Route\('/exports', deadline=300.0\),\); leave it "
+            r"out to set no route \(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: RetryPolicy(attempts=cast("Any", None)),
+        r"^attempts= takes a number of sends, an int of at least 1; leave it out to send 3 at most \(got NoneType\)$",
+    ),
+    (
+        lambda: RetryPolicy(methods=cast("Any", None)),
+        (
+            r"^methods= takes a collection of methods, such as \('GET', 'PUT'\); leave it out to re-send DELETE, GET, "
+            r"HEAD, PUT and QUERY \(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: RetryPolicy(statuses=cast("Any", None)),
+        (
+            r"^statuses= takes a collection of statuses, such as \(429, 503\); leave it out to retry 408, 425, 429, "
+            r"500, 502, 503 and 504 \(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: RetryPolicy(backoff=cast("Any", None)),
+        r"^backoff= takes a Backoff, such as Backoff\(factor=1.0\); leave it out to take Backoff\(\) \(got NoneType\)$",
+    ),
+    (
+        lambda: RetryPolicy(max_retry_after=cast("Any", None)),
+        (
+            r"^max_retry_after= takes a finite number of 0 or more; leave it out to wait a Retry-After of 30 seconds "
+            r"at most \(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: RetryPolicy(respect_should_retry=cast("Any", None)),
+        r"^respect_should_retry= takes a bool; leave it out to follow x-should-retry \(got NoneType\)$",
+    ),
+    (
+        lambda: RetryPolicy(min_attempt_time=cast("Any", None)),
+        (
+            r"^min_attempt_time= takes a finite number of 0 or more; leave it out to start a retry with 0.05 seconds "
+            r"left at least \(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: IdempotencyKeys(header=cast("Any", None)),
+        r"^header= takes a header name; leave it out to send Idempotency-Key \(got NoneType\)$",
+    ),
+    (
+        lambda: IdempotencyKeys(factory=cast("Any", None)),
+        (
+            r"^factory= takes a function returning a fresh key; leave it out to make each key str\(uuid.uuid4\(\)\) "
+            r"\(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: SecurityOptions(trusted_origins=cast("Any", None)),
+        (
+            r"^trusted_origins= takes a collection of origins, such as \('https://cdn.example',\); leave it out to "
+            r"trust no origin but base_url's \(got NoneType\)$"
+        ),
+    ),
+    (
+        lambda: SecurityOptions(block_private_hosts=cast("Any", None)),
+        r"^block_private_hosts= takes a bool; leave it out to run no SSRF guard \(got NoneType\)$",
+    ),
 ]
 
 
 @pytest.mark.parametrize(
     ("build", "message"),
     _NO_NONE_CLIENT_WIDE,
-    ids=["policy-timeout", "route-timeout", "http-headers", "http-follow-redirects", "http-max-response-bytes"],
+    ids=[
+        "policy-timeout",
+        "route-timeout",
+        "http-headers",
+        "http-follow-redirects",
+        "http-max-response-bytes",
+        "http-max-redirects",
+        "http-security",
+        "http-limits",
+        "http-cookies",
+        "http-request-id-headers",
+        "policy-routes",
+        "retry-attempts",
+        "retry-methods",
+        "retry-statuses",
+        "retry-backoff",
+        "retry-max-retry-after",
+        "retry-respect-should-retry",
+        "retry-min-attempt-time",
+        "keys-header",
+        "keys-factory",
+        "security-trusted-origins",
+        "security-block-private-hosts",
+    ],
 )
 def test_a_client_wide_option_that_cannot_be_off_refuses_none_as_a_call_does(
     build: Callable[[], object], message: str

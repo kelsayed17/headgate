@@ -227,10 +227,11 @@ an f-string or any other computed `str`; mypy reads `LiteralString` as `str` and
 a `str`: a computed one is sent as written, `../admin` and all, so build a path from values as a t-string. A relative
 `httpx2.URL` raises `TypeError`, since all it could do is skip the escaping (`httpx2.URL(f"items/{uid}")` with
 `uid = "../admin"` reaches `/admin`), and a URL of any other kind (`None`, `bytes`) raises `TypeError` rather than being
-sent as its text. A URL with a scheme and no host (`mailto:ops@api.example`, `ops:cancel`), a `str`'s or a
-t-string's, raises `ValueError` before anything is sent: httpx2 joined it onto `base_url` less its scheme, so
-`ops:cancel` reached `base_url`'s `cancel`. Write a path whose first segment holds a `:` after `./`
-(`t"./{operation}:cancel"`).
+sent as its text. A URL with a scheme and no host (`mailto:ops@api.example`, `ops:cancel`), or a host and no scheme
+(`//evil.example/x`), a `str`'s or a t-string's, raises `ValueError` before anything is sent: httpx2 joined it onto
+`base_url` less its scheme or its host, so `ops:cancel` reached `base_url`'s `cancel`. Write a literal path whose first
+segment holds a `:` after `./` (`"./ops:cancel"`). A t-string's scheme is its literal text's alone: a value never makes
+one, so `t"{operation}:cancel"` is joined as a path whatever `operation` holds.
 
 ## Redaction
 
@@ -240,8 +241,9 @@ Nothing headgate raises or reports carries a credential in clear:
   are the well-known ones (`api_key`, `token`, `access_token`, `otp`, `signature`, `X-Amz-Signature`, `session`, and
   more, compared ignoring case, `_` and `-`), one-time codes under the channel or the factor they come by among them
   (`sms_otp`, `email_otp`, `totp_code`, `2fa_code`, `mfa_token`, AWS STS's `TokenCode`, Firebase's `oobCode`), and
-  an app's or a client's own secret or key (`api_secret`, `app_secret`, `consumer_secret`, `secret_key`,
-  `access_key_secret`, `client_key`, `x-api-key`), plus
+  an app's or a client's own secret, key or token (`api_secret`, `app_secret`, `consumer_secret`, `secret_key`,
+  `access_key_secret`, `client_key`, `x-api-key`, `subscription-key`, `hapikey`, `application_key`, `app_key`,
+  `auth_key`, `private_token`, `api_token`), and OAuth 1.0's `oauth_signature` and `oauth_token`, plus
   every query parameter a client's auth or middleware declares in `credential_params` (a `QueryParamAuth`'s names
   among them), registered when the client is built. Each name is listed, never matched in part, so `footprint` keeps
   its value;

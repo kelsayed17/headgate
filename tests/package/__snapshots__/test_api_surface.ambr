@@ -68,7 +68,7 @@
       field detail: str | None = None
       field instance: str | None = None
       field extensions: Mapping[str, object] = <factory>
-  class RefusedError(Exception)(message: 'str', *, code: 'str | None' = None, kind: 'type[UpstreamStatusError]' = <class 'headgate.UpstreamStatusError'>) -> 'None'
+  class RefusedError(Exception)(message: 'str', *, code: 'str | int | None' = None, kind: 'type[UpstreamStatusError]' = <class 'headgate.UpstreamStatusError'>) -> 'None'
       property code
       property kind
   class ResponseParseError(ClientError)(message: 'str', *, status_code: 'int | None' = None, content_type: 'str | None' = None, **details: 'Unpack[ErrorDetails]') -> 'None'

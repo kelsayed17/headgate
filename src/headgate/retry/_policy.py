@@ -33,6 +33,7 @@ from headgate._core import (
     check_number,
     check_statuses,
     current_timing,
+    refuse_none,
     refuse_pickle,
     refuse_subclass,
     sealed,
@@ -309,7 +310,9 @@ class RetryPolicy:
         """Validate every option, freeze the methods (upper-cased) and statuses, and refuse an unsafe hedge.
 
         A bare ``str`` where a collection goes (``methods="GET"``) is refused, as are a number and a one-shot iterator.
+        ``None`` is refused for each option that cannot be off, saying what leaving it out does.
         """
+        self._refuse_none()
         check_int("attempts", self.attempts, "a number of sends, an int of at least 1")
         if self.attempts < 1:
             msg = f"attempts must be >= 1 (got {self.attempts})"
@@ -332,6 +335,30 @@ class RetryPolicy:
         if self.hedge is not None and (unsafe := methods & _UNHEDGEABLE_METHODS):
             msg = f"a hedge may not be configured for non-idempotent methods ({', '.join(sorted(unsafe))})"
             raise ValueError(msg)
+
+    def _refuse_none(self) -> None:
+        """Refuse ``None`` for each option that cannot be off, in a call option's words: what leaving it out does.
+
+        ``budget=None`` and ``hedge=None`` are off: no cap and no hedging.
+        """
+        finite = "a finite number of 0 or more"
+        refuse_none("attempts", self.attempts, "a number of sends, an int of at least 1", "send 3 at most")
+        refuse_none(
+            "methods",
+            self.methods,
+            "a collection of methods, such as ('GET', 'PUT')",
+            "re-send DELETE, GET, HEAD, PUT and QUERY",
+        )
+        refuse_none(
+            "statuses",
+            self.statuses,
+            "a collection of statuses, such as (429, 503)",
+            "retry 408, 425, 429, 500, 502, 503 and 504",
+        )
+        refuse_none("backoff", self.backoff, "a Backoff, such as Backoff(factor=1.0)", "take Backoff()")
+        refuse_none("max_retry_after", self.max_retry_after, finite, "wait a Retry-After of 30 seconds at most")
+        refuse_none("respect_should_retry", self.respect_should_retry, "a bool", "follow x-should-retry")
+        refuse_none("min_attempt_time", self.min_attempt_time, finite, "start a retry with 0.05 seconds left at least")
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Refuse a subclass: the retry layer reads the fields, and would call no override."""

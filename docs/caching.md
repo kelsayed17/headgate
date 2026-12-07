@@ -53,7 +53,8 @@ statuses=frozenset({200}))`:
   reaches the cache with a body, whoever wrote it: one it is framed as carrying (a `Content-Length` above 0, or a
   `Transfer-Encoding`), or bytes it holds, in memory or in a stream nothing frames, such as a body a middleware adds to
   a GET the call sent without one, is part of what the request asks, which its URL does not say. Such a stream is read
-  to tell, and held for the send, since the curl transport sends what it holds where httpx2's own send none of it. A
+  to tell, up to its first chunk that holds bytes, and sent on from there as it arrives, since the curl transport
+  sends what it holds where httpx2's own send none of it. A
   stream a middleware wraps around a GET's empty body, to count what it sends, holds no bytes, so that GET is cached as
   any is.
 - **`statuses` names 2xx statuses other than 206 only.** hishel stores no other response, and a 206 holds part of a

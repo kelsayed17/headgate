@@ -31,6 +31,7 @@ import contextlib
 import copy
 import functools
 import math
+import re
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -235,11 +236,18 @@ _NO_STREAM_BODY: Final = (
     "a {method} has no body, and the cache does not key one: use method='QUERY', the safe read with a body"
 )
 
-#: What a GET or HEAD ``stream()`` says of a body keyword: the read with a body, and how a body is written.
+#: What a GET or HEAD ``stream()`` says of a body keyword: the read with a body, and how a body is written; and of
+#: ``idempotency_key=``, which neither takes, as ``get()`` and ``head()`` say.
 _NO_BODY_STREAM_HINTS: Final = {
-    method: {keyword: f"{_NO_STREAM_BODY.format(method=method)}, and {hint}" for keyword, hint in BODY_HINTS.items()}
+    method: {
+        **{keyword: f"{_NO_STREAM_BODY.format(method=method)}, and {hint}" for keyword, hint in BODY_HINTS.items()},
+        "idempotency_key": _SAFE_KEY.format(method=method),
+    }
     for method in ("GET", "HEAD")
 }
+
+#: What a GET or HEAD ``stream()`` takes: a stream's options less the key; its ``body=`` is refused on its own.
+_SAFE_STREAM_KEYS: Final = STREAM_KEYS - {"idempotency_key"}
 
 #: What ``events()`` says of a body keyword: it opens a GET, and an event stream a POST opens is a ``stream()``; and of
 #: ``idempotency_key=``, which a GET takes none of, as ``get()`` says.
@@ -405,8 +413,10 @@ class Client:
     cursor URL from a response body; a ``str`` is passed through the same way, since only a t-string is escaped. A
     relative ``httpx2.URL`` raises ``TypeError``, since its only use would be to skip escaping, and so does a URL of any
     other kind. A URL with a scheme and no host (``mailto:ops@api.example``, or ``ops:cancel``, whose first segment
-    holds a ``:``) is neither a path nor an absolute URL, and raises ``ValueError`` naming it: httpx2 would join it onto
-    ``base_url`` less its scheme. A path whose first segment holds a ``:`` is written after ``./``. A computed ``str``,
+    holds a ``:``), or a host and no scheme (``//cdn.example/x``), is neither a path nor an absolute URL, and raises
+    ``ValueError`` naming it: httpx2 would join it onto ``base_url`` less its scheme or its host. A path whose first
+    segment holds a ``:`` is written after ``./``. A t-string's scheme is its literal text's alone, so a value never
+    makes one: ``t"{oid}:cancel"`` is a path, whatever ``oid`` holds. A computed ``str``,
     such as an f-string, does not type-check under a checker that enforces ``LiteralString`` (ty, pyright), because it
     skipped escaping; at runtime it is sent as written. A URL httpx2 cannot parse raises the root ``ClientError``, since
     such a URL often comes from the wire rather than the code; a redirect to one is the host's failure, a
@@ -700,9 +710,9 @@ class Client:
 
         A GET or HEAD stream takes no ``body=``, not even ``None``, as :meth:`get` takes none: ``method="QUERY"`` is the
         read with a body, and a body keyword (``json=``, ``data=``, ...) is told to write it there. Nor does it take an
-        ``idempotency_key=``: a GET or HEAD is safe, so a key means nothing on it, and the ``TypeError`` comes when the
-        block is entered. Its options are :class:`~headgate.streaming.EventOptions`, a stream's less the body and the
-        key, so the type checker refuses both there too; the other methods take
+        ``idempotency_key=``: a GET or HEAD is safe, so a key means nothing on it, and it raises ``TypeError`` at the
+        call, as on :meth:`get`. Its options are :class:`~headgate.streaming.EventOptions`, a stream's less the body
+        and the key, so the type checker refuses both there too; the other methods take
         :class:`~headgate.streaming.StreamOptions`.
 
         A server-sent event stream is :meth:`events`, which also resumes one after an event.
@@ -718,7 +728,10 @@ class Client:
             raise ValueError(msg)
         method = cast("Method", method.upper())
         # The method first, since what a body keyword is told to write depends on it.
-        check_options("stream", options, STREAM_KEYS, _NO_BODY_STREAM_HINTS.get(method, BODY_HINTS))
+        if method in _NO_BODY_STREAM_HINTS:
+            check_options("stream", options, _SAFE_STREAM_KEYS, _NO_BODY_STREAM_HINTS[method])
+        else:
+            check_options("stream", options, STREAM_KEYS, BODY_HINTS)
         check_overrides(options)
         if method in _NO_BODY_STREAM_HINTS and "body" in options:
             msg = f"stream() takes no body= for a {method}: {_NO_STREAM_BODY.format(method=method)}"
@@ -1011,8 +1024,8 @@ class Client:
 
         A stream's own read timeout may be longer than its deadline, which bounds only opening the stream.
 
-        Raises ``ValueError`` for a t-string value no path segment can hold, a URL with a scheme and no host
-        (:func:`call_url_text`), a call that would follow redirects on a client with a ``response_check``,
+        Raises ``ValueError`` for a t-string value no path segment can hold, a URL with a scheme and no host or a host
+        and no scheme (:func:`call_url_text`), a call that would follow redirects on a client with a ``response_check``,
         a ``deadline=`` that is not positive and finite, and an ``idempotency_key=`` beside the key's header in the
         call's own ``headers=``; ``TypeError`` for a URL that is neither a ``str``, a t-string nor an absolute
         ``httpx2.URL``, a ``body=`` that is no ``Body``, and an ``idempotency_key=`` on a GET or a HEAD (a stream's);
@@ -1182,15 +1195,15 @@ class Client:
         set, as a call's own option wins over theirs; else, on a POST or PATCH, a key already in the request's headers,
         kept, or a fresh one from the policy's ``IdempotencyKeys``, marked :data:`~headgate.retry._policy.FRESH_KEY`.
 
-        :raises TypeError: for an ``idempotency_key=`` on a GET or a HEAD (a stream's: ``get()`` and ``head()`` take
-            none), and a factory's key that is not a ``str``.
+        :raises TypeError: for a factory's key that is not a ``str``. No GET or HEAD gets here with
+            ``idempotency_key=``: ``get()``, ``head()`` and their ``stream()`` refuse it at the call.
         :raises ValueError: for an empty or blank key, the caller's or a factory's, and an ``idempotency_key=`` beside
             the key's header in the call's own ``headers=``.
         """
         keys = self._policy.idempotency
         header = "Idempotency-Key" if keys is None else keys.header
         if (key := options.get("idempotency_key")) is not None:
-            _check_callers_key(key, request.method, header, options.get("headers") or {})
+            _check_callers_key(key, header, options.get("headers") or {})
             request.headers[header] = key
         elif keys is not None and request.method in KEYED_METHODS:
             key = keys.factory()
@@ -1538,14 +1551,25 @@ def call_url_text(url: object) -> str:
     A ``str`` and an absolute ``httpx2.URL`` are taken as they are. :func:`headgate.testing.budget_for` reads a URL
     with it too, so it takes what a call takes.
 
+    A t-string's scheme is its literal text's alone: one a value makes, as ``abc`` in ``t"{oid}:cancel"``, is a path
+    segment, so the text is joined as a path, after ``./``, whatever the value holds.
+
     :raises TypeError: for a URL that is neither a ``str``, a t-string nor an absolute ``httpx2.URL``.
-    :raises ValueError: for a t-string value no path segment can hold, a URL with a scheme and no host, which is
-        neither a path nor an absolute URL, and one whose scheme is neither http nor https (:func:`_check_joinable`).
+    :raises ValueError: for a t-string value no path segment can hold, a URL with a scheme and no host or a host and
+        no scheme, which is neither a path nor an absolute URL, and one whose scheme is neither http nor https
+        (:func:`_check_joinable`).
     """
     _check_url(url)
-    text = render_path(url) if isinstance(url, Template) else str(url)
+    if not isinstance(url, Template):
+        text = str(url)
+    elif _SCHEME.match(text := render_path(url)) and not _SCHEME.match(route_template(url)):
+        text = f"./{text}"
     _check_joinable(text)
     return text
+
+
+#: A URL's scheme and its ``:``, as httpx2 reads one; a hole in a route (``{oid}``) holds none of its characters.
+_SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 def _check_url(url: object) -> None:
@@ -1575,10 +1599,17 @@ def _check_joinable(text: str) -> None:
     httpx2 joins every URL without a host onto ``base_url``, less its scheme: ``mailto:ops@api.example`` went to
     ``base_url``'s ``ops@api.example``, and ``ops:cancel`` (a first segment holding a ``:``) to its ``cancel``. And it
     speaks http and https alone: ``ftp://files.example/x`` reached the network transport, which failed it as a
-    ``TransportError``. One httpx2 cannot parse is left to the request's build, which raises it.
+    ``TransportError``. And it joins ``//evil.example/x``, a host and no scheme, onto ``base_url``'s origin, less the
+    host. One httpx2 cannot parse is left to the request's build, which raises it.
 
     :raises ValueError: naming the URL and its scheme, and what to write instead.
     """
+    if text.startswith("//"):
+        msg = (
+            f"{_JOINABLE} (got {loggable_url(text)!r}, which has a host and no scheme): give an absolute URL its "
+            "scheme, as 'https://api.example/items', and start a path with one '/'"
+        )
+        raise ValueError(msg)
     if ":" not in text:  # no scheme can be there
         return
     try:
@@ -1599,17 +1630,12 @@ def _check_joinable(text: str) -> None:
         raise ValueError(msg)
 
 
-def _check_callers_key(key: str, method: str, header: str, own: Mapping[str, str]) -> None:
-    """Refuse the caller's idempotency *key* on a *method* call, or beside the key's *header* in the call's *own*.
+def _check_callers_key(key: str, header: str, own: Mapping[str, str]) -> None:
+    """Refuse the caller's idempotency *key* when blank, or beside the key's *header* in the call's *own*.
 
-    :raises TypeError: on a GET or a HEAD, which is safe, so a key means nothing on it: a stream's, since ``get()`` and
-        ``head()`` take no ``idempotency_key=``.
     :raises ValueError: for an empty or blank key, and one beside *header* in *own*, in any case: two spellings of one
         key, of which one was dropped.
     """
-    if method in _NO_BODY_HINTS:
-        msg = f"a {method} takes no idempotency_key=: {_SAFE_KEY.format(method=method)}"
-        raise TypeError(msg)
     if not key.strip():
         msg = f"idempotency_key= takes a key that is not empty or blank (got {key!r})"
         raise ValueError(msg)

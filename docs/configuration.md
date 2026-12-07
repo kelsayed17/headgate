@@ -404,15 +404,28 @@ only of an option that can be off, which it turns off, and the type checker take
   set to `math.inf` (`Timeouts(read=math.inf)`), redirects are not followed with `follow_redirects=False`, and a call
   left without `idempotency_key=` takes the fresh key `IdempotencyKeys()` gives a POST or PATCH, or none.
 
-The defaults these options override keep the rule: `CallPolicy`'s `rate=`, `retry=`, `deadline=`, `breaker=`, `cache=`
-and `idempotency=`, a `Route`'s `retry=`, `deadline=`, `rate=` and `cache=`, a view's `deadline=` and `retry=`, and
-`HttpCache(ttl=)` take `None` as off, while `CallPolicy(timeout=)`, a `Route`'s `timeout=`, a view's `headers=`,
-`timeout=` and `follow_redirects=`, and `HttpOptions`' `headers=`, `follow_redirects=` and `max_response_bytes=`
-refuse it where they are written, with the `TypeError` a call's option raises: what it takes, and what leaving it out
-does there. A route's and a view's say what a call's say; `CallPolicy(timeout=None)` says to leave it out to take
-`Timeouts.DEFAULT`, and `HttpOptions`' say to leave it out to add no headers, to follow redirects, and to cap a body at
-32 MiB. Inside a `Timeouts`, a phase left `None` is one it does not set, which takes the layer beneath's:
-`Timeouts(read=None)` is `Timeouts()`.
+The client-wide settings keep the rule. `CallPolicy`'s `rate=`, `retry=`, `deadline=`, `breaker=`, `cache=` and
+`idempotency=`, a `Route`'s `retry=`, `deadline=`, `rate=` and `cache=`, a view's `deadline=` and `retry=`,
+`HttpCache(ttl=)`, `RetryPolicy`'s `budget=` (no cap) and `hedge=` (no hedging), and `HttpOptions(response_check=)`
+(no check) take `None` as off. These cannot be off, and refuse `None` where they are written with the `TypeError` a
+call's option raises, what it takes and what leaving it out does there:
+
+- `CallPolicy`'s `timeout=` (leave it out to take `Timeouts.DEFAULT`) and `routes=`, and a `Route`'s and a view's
+  options that a call's twin refuses it for, which say what a call's say;
+- `HttpOptions`' `headers=`, `follow_redirects=`, `max_redirects=`, `max_response_bytes=` (leave it out to cap a body
+  at 32 MiB), `security=`, `limits=`, `cookies=` and `request_id_headers=`;
+- `RetryPolicy`'s `attempts=`, `methods=`, `statuses=`, `backoff=`, `max_retry_after=`, `respect_should_retry=` and
+  `min_attempt_time=`;
+- `IdempotencyKeys`' `header=` and `factory=`, and `SecurityOptions`' `trusted_origins=`, `block_private_hosts=` and
+  `check=`.
+
+Any other setting that cannot be off (a `Backoff`'s, a `Hedge`'s, a `BreakerPolicy`'s) refuses `None` too, as a value
+of the wrong kind, saying what it takes. Two kinds of `None` are outside the rule. Inside a `Timeouts`, a phase left `None` is one it does
+not set, which takes the layer beneath's: `Timeouts(read=None)` is `Timeouts()`. And a setting whose default is `None`
+takes `None` as that default, never as anything turned off: `HttpOptions`' `transport=None` is the default HTTP/2
+transport, `ssl_context=None` verifies TLS as httpx2 does by default (verification is never off), `proxy=None` sends
+through no proxy, and `user_agent=None` sends headgate's product token alone; `SecurityOptions(resolver=None)` resolves
+a name with the event loop.
 
 ### Typed options
 
@@ -428,9 +441,11 @@ literal `str`, a t-string or an absolute `httpx2.URL`. A computed `str` is a typ
 values is a t-string, `t"items/{item_id}"`, each value escaped into its own segment; a pre-built fragment goes in as
 `{fragment:raw}`, and a nested t-string splices as structure (`t"{API_PREFIX}/items"`), see
 [security](security.md#paths-built-from-values). A URL with a scheme and no host (`mailto:ops@api.example`, or
-`ops:cancel`, whose first segment holds a `:`) is neither, and httpx2 would join it onto `base_url` less its scheme, so
-it raises `ValueError` naming it before anything is sent: a path whose first segment holds a `:` is written after `./`,
-`t"./{operation}:cancel"`. A wrapper typed on them forwards the URL and every option at once:
+`ops:cancel`, whose first segment holds a `:`), or a host and no scheme (`//cdn.example/x`), is neither, and httpx2
+would join it onto `base_url` less its scheme or its host, so it raises `ValueError` naming it before anything is sent:
+a literal path whose first segment holds a `:` is written after `./`, `"./ops:cancel"`. A t-string's scheme is its
+literal text's alone, so a value never makes one: `t"{operation}:cancel"` is a path whatever `operation` holds. A
+wrapper typed on them forwards the URL and every option at once:
 
 <!-- docs-test: run -->
 ```python

@@ -344,9 +344,9 @@ def _resolved[B](request: PageRequest[B], response: httpx2.Response) -> PageRequ
 
     A pager forwards a URL from the wire as an ``httpx2.URL``, absolute or relative, which is resolved against the
     answering URL; or as a ``str`` read from a body, which is checked when it names a scheme, with a host or without
-    one (``mailto:ops@api.example``), so the walk names the page that named it rather than the call's refusal blaming
-    the caller. A ``str`` with no scheme and a template are the caller's own, and the client joins them onto
-    ``base_url`` as it does any call's.
+    one (``mailto:ops@api.example``), and resolved when it names a host without one (``//cdn.example/next``), so the
+    walk names the page that named it rather than the call's refusal blaming the caller. A ``str`` with neither and a
+    template are the caller's own, and the client joins them onto ``base_url`` as it does any call's.
 
     :raises ForbiddenDestinationError: for a plain ``http`` URL after an ``https`` page, which would send the next
         request (its credentials and cursor) in cleartext.
@@ -355,7 +355,7 @@ def _resolved[B](request: PageRequest[B], response: httpx2.Response) -> PageRequ
     """
     if isinstance(request.url, httpx2.URL):
         target = request.url
-    elif isinstance(request.url, str) and (parsed := httpx2.URL(request.url)).scheme:
+    elif isinstance(request.url, str) and ((parsed := httpx2.URL(request.url)).scheme or parsed.host):
         target = parsed
     else:
         return request

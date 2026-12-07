@@ -87,6 +87,18 @@ def test_the_body_snippet_is_kept() -> None:
     assert UpstreamStatusError("boom", status_code=_OK).body is None
 
 
+@pytest.mark.parametrize("body", ["", "   ", "\t\n"], ids=["empty", "spaces", "whitespace"])
+def test_a_blank_body_is_none(body: str) -> None:
+    """Keep a blank body as ``None``, as ``body`` says, and end the message without it.
+
+    ``UpstreamStatusError(body="   ").body`` was ``"   "``, and the message ended with a bare `` —    ``.
+    """
+    error = UpstreamStatusError("boom", status_code=_OK, body=body)
+
+    assert error.body is None
+    assert str(error) == "boom (status=200)"
+
+
 def test_a_problem_detail_names_its_title_and_detail_in_place_of_the_body() -> None:
     """End the message with the problem's title and detail rather than the body, which ``body`` keeps."""
     problem = Problem(title="Out of credit.", detail="Your balance is 30,\n but that costs 50.")
