@@ -641,13 +641,16 @@ def declared_origins(owner: str, declared: object) -> frozenset[str]:
     :raises ValueError: for an entry that is no ``http(s)://host[:port]`` origin, naming the attribute.
     """
     attribute = f"{owner}.own_request_origins"
-    if not (isinstance(declared, frozenset) and all(isinstance(origin, str) for origin in declared)):
-        msg = (
-            f"{attribute} must be a frozenset of origins as text, such as frozenset({{'https://auth.example'}}) (got "
-            f"{named(declared)})"
-        )
-        raise TypeError(msg)
-    return frozenset(_normalized_origin(origin, what=f"an entry of {attribute}") for origin in declared)
+    if not isinstance(declared, frozenset):
+        got = named(declared)
+    elif strays := sorted({named(origin) for origin in declared if not isinstance(origin, str)}):
+        got = f"a frozenset holding {', '.join(strays)}"
+    else:
+        return frozenset(_normalized_origin(origin, what=f"an entry of {attribute}") for origin in declared)
+    msg = (
+        f"{attribute} must be a frozenset of origins as text, such as frozenset({{'https://auth.example'}}) (got {got})"
+    )
+    raise TypeError(msg)
 
 
 #: What a proxy URL's error calls a URL httpx2 cannot parse, or one with no scheme, or a scheme without its ``//``.

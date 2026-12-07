@@ -76,15 +76,15 @@ a [`CachedTokenAuth`](auth.md#cachedtokenauth) mint yields goes to the token hos
 declaration, since a mint addresses its token endpoint from its own configuration. Each is trusted at the origin it goes
 to for itself alone: it carries there what its auth put on it, and nothing anyone else stamped, so a middleware's
 credentials, and what it carries with the call's values (a copy of the call's headers: the client's, the view's, the
-call's own; of a mint's hop, the call's credentials alone), are withheld there unless that origin is trusted. One
-carrying a credential of the call's with the call's value raises `TypeError` where its flow yields it, unless its origin
-is trusted with the call's credentials; one carrying the call's `Cookie` raises it at any origin but the call's own,
-trusted or not, since the jar scopes a cookie to its domain. A redirect off that origin, a trusted one's included, is
-refused before it is sent, as `ForbiddenDestinationError` named for the auth, rather than followed unsigned: its own
-headers and form body (a client secret) are credentials the guard cannot tell apart, and httpx2 sends the body again on
-a 307 or 308. The trusted origins are trusted with the call's credentials, not with an auth's own, so the token host
-need not be among them, and trusting it would hand it the call's: a next page the API names there would carry the call's
-bearer.
+call's own; of a mint's hop, the call's credentials alone), are withheld there unless that origin is trusted. A request
+of the flow's own carrying a credential of the call's with the call's value raises `TypeError` where its flow yields it,
+unless its origin is trusted with the call's credentials; one carrying the call's `Cookie` raises it at any origin but
+the call's own, trusted or not, since the jar scopes a cookie to its domain, and a mint's hop that copies the call's
+`Cookie` goes without it there. A redirect off that origin, a trusted one's included, is refused before it is sent, as
+`ForbiddenDestinationError` named for the auth, rather than followed unsigned: its own headers and form body (a client
+secret) are credentials the guard cannot tell apart, and httpx2 sends the body again on a 307 or 308. The trusted
+origins are trusted with the call's credentials, not with an auth's own, so the token host need not be among them, and
+trusting it would hand it the call's: a next page the API names there would carry the call's bearer.
 
 A body an auth's hook or flow rewrote goes to a trusted origin only, for the same reason. A flow that writes a
 credential into the call's body (a JSON-RPC `auth` field) has a hop that would carry it to an origin you do not trust, a

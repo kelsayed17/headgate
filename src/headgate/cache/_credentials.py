@@ -61,6 +61,7 @@ from typing import TYPE_CHECKING, Final, NoReturn, override
 import httpx2
 
 from headgate._auth import (
+    _MINT_HOPS,
     AUTH_SENDING,
     CallAnswerError,
     Stamped,
@@ -421,11 +422,14 @@ class _Flow:
     def own(sent: httpx2.Request) -> Sender | None:
         """Return what sent *sent* of the auth's own: ``OWN`` for one the flow marked, ``MINT`` for a mint's hop.
 
-        A hop a ``CachedTokenAuth`` marked is its mint's whichever flow yields it: one of the caller's that drives the
-        auth's flow, as a wrapper adding a header does, included.
+        A hop a ``CachedTokenAuth`` mint yielded is its mint's whichever flow yields it: one of the caller's that drives
+        the auth's flow, as a wrapper adding a header does, included. One marked ``MINT`` by whoever set its extensions,
+        or a mint's hop moved off the origin its mint addressed, is neither, and goes as nothing of the auth's own.
         """
         sender = sent.extensions.get(AUTH_HOP)
-        return sender if sender is Sender.OWN or sender is Sender.MINT else None
+        if sender is Sender.OWN or (sender is Sender.MINT and _MINT_HOPS.get(sent) == sent.url.origin):
+            return sender
+        return None
 
     def prepared(self, sent: httpx2.Request, sender: Sender) -> httpx2.Request:
         """Return *sent*, the auth's own, prepared as a mint's hop is (a mint's hop its mint prepared itself).
@@ -456,7 +460,8 @@ class _Flow:
         read it, what the call's stream gave (:meth:`_original`). A stream the flow set of its own is the flow's.
 
         :raises TypeError: for a request that is neither the call's nor marked as the flow's own, naming both fixes,
-            and for the call's own request with its extensions replaced or cleared.
+            for the call's own request with its extensions replaced or cleared, and for one of the call's that carries
+            an auth's own mark (:data:`~headgate.security._credentials.AUTH_HOP`) the flow set by hand.
         """
         if self._context is not None and CallContext.find(sent) is not self._context:
             if sent is self._request:
@@ -470,6 +475,13 @@ class _Flow:
                     "request of the flow's own with self.own_request(request); a rebuild of the call's own request is "
                     "built with extensions=request.extensions, or changes the call's request in place"
                 )
+            raise TypeError(msg)
+        if AUTH_HOP in sent.extensions:
+            # The guard would trust it at the origin its marks name, for what it carries: the flow's credential.
+            msg = (
+                f"{self._where} yielded a request of the call's marked by hand as an auth's own: mark a request of the "
+                "flow's own with self.own_request(request), and yield the call's without the mark"
+            )
             raise TypeError(msg)
         if sent.stream is self._stream or BODY_STAMPED in sent.extensions:
             return

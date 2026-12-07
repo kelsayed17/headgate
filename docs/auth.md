@@ -472,8 +472,9 @@ redirects it answers with on that origin, and nowhere else: a redirect to any ot
 is refused before it is sent, as `ForbiddenDestinationError` named for the auth and the redirected hop, since a client
 secret in the hop's own headers or form body would go with it. What a hop copied of the call's credentials (its
 `Authorization`, the bearer a 401 refused on a re-mint, its `Cookie`, a name the auth declares) is withheld there, as a
-middleware's credentials are, unless that origin is trusted; a header the mint sets to the value the client sets
-everywhere (a provider's `X-Client-Id`) goes. A mint that means to follow a redirect has the call made with
+middleware's credentials are, unless that origin is trusted, and its `Cookie` unless that origin is the call's own,
+trusted or not, since the jar scopes a cookie to its domain: the hop goes without it. A header the mint sets to the
+value the client sets everywhere (a provider's `X-Client-Id`) goes. A mint that means to follow a redirect has the call made with
 `follow_redirects=False`, which hands it the 3xx, and yields the redirected request itself. Its URL is shown with every
 query value redacted, as a request of a flow's own is.
 

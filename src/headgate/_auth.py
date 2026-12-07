@@ -158,6 +158,11 @@ SIGNED_HOP: Final = "headgate.signed_hop"
 #: and a cookie-plus-crumb page a few dozen KiB; past this the hop is refused as ``ResponseTooLargeError``.
 _MAX_MINT_RESPONSE_BYTES = 1024 * 1024
 
+#: Each hop a :class:`CachedTokenAuth` mint yielded, as :func:`_prepare_hop` prepared it, and the origin it addressed:
+#: what a flow driving the auth's flow passes on as a mint's, rather than one marked :data:`AUTH_HOP` by whoever set its
+#: extensions, or moved to another origin after.
+_MINT_HOPS: Final = weakref.WeakKeyDictionary[httpx2.Request, httpx2.Origin]()
+
 #: A token rejected within this many seconds of being minted is not re-minted: it is not stale, so a fresh one carries
 #: the same authority and is rejected the same way. See :class:`CachedTokenAuth`.
 FRESH_TOKEN_S = 60.0
@@ -362,12 +367,14 @@ def _prepare_hop(
     copy of the call's headers carries the client's, the view's and the call's. Of a mint's hop only the call's
     *credentials* count (``Authorization``, ``Proxy-Authorization``, ``Cookie``, the names its auth declares): a header
     the mint sets with the value the client sets everywhere (a provider's ``X-Client-Id``) is the token endpoint's to
-    get. A hop that sets no ``timeout`` extension of its own takes the call's: a request built by hand has none, and a
-    token host that never answered would hold the call, and the mint's lock, until the deadline. Either way the hop's
-    timeouts are cut to the time the call's deadline leaves. A hop that sets no ``User-Agent`` takes the call's, the
-    client's: httpx2 adds a client's own headers only to the requests it builds. A hop built with the call's extensions
-    is held to no call's context, so its sends are its own, retried under the client's policy, and none of them is a
-    send of the call's.
+    get. A mint's hop is recorded as one (:data:`_MINT_HOPS`), and one that copies the call's ``Cookie`` loses it here
+    at any origin but the call's own, a trusted one's included: the jar scopes a cookie to its domain, and would never
+    send the API's session to the token host. A hop that sets no ``timeout`` extension of its own takes the call's: a
+    request built by hand has none, and a token host that never answered would hold the call, and the mint's lock,
+    until the deadline. Either way the hop's timeouts are cut to the time the call's deadline leaves. A hop that sets no
+    ``User-Agent`` takes the call's, the client's: httpx2 adds a client's own headers only to the requests it builds. A
+    hop built with the call's extensions is held to no call's context, so its sends are its own, retried under the
+    client's policy, and none of them is a send of the call's.
 
     :raises TypeError: for a step that is no request (the token alone, or a tuple of it and its lifetime), named by its
         type alone, since it may be the token.
@@ -397,6 +404,10 @@ def _prepare_hop(
     if "timeout" not in extensions and isinstance(timeout, dict):
         extensions["timeout"] = dict(timeout)
     hop.extensions = extensions
+    if sender is Sender.MINT:
+        _MINT_HOPS[hop] = hop.url.origin
+        if "cookie" in extensions[COPIED_HEADERS] and hop.url.origin != call.url.origin:
+            del hop.headers["Cookie"]
     if (agent := call.headers.get("user-agent")) is not None:
         hop.headers.setdefault("User-Agent", agent)
     context = CallContext.find(call)

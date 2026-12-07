@@ -14,6 +14,18 @@ changes are listed under **Changed** and **Removed** with what to write instead.
   `consumer_secret` (OAuth 1.0's), `secret_key`, `access_key_secret`, `client_key` and `x-api-key` are now redacted
   as `api_key=***` is, whatever their case or separator. Each name is listed, never matched in part, so
   `access_key_id`, which is no secret, and `secret_key_hint` keep their values.
+- A request an auth flow marked as a `CachedTokenAuth` mint's hop itself, with headgate's private names (the
+  `headgate.auth_hop` and `headgate.chain_origin` extensions), was sent as it was, unprepared and past the origins its
+  auth declares in `own_request_origins`, and trusted at the origin it named: a flow's login carrying its Basic
+  credential reached `https://evil.example/token`. So did a request of the call's carrying those marks, and a mint's hop
+  that a flow driving the mint moved to another origin. Only a hop a mint yielded, at the origin it addressed, is now a
+  mint's; any other request so marked raises `TypeError` before it is sent, as a request neither the call's nor marked
+  with `own_request()` does. Mark a request of the flow's own with `self.own_request(request)`.
+- A `CachedTokenAuth` mint's hop that copied the call's headers carried the call's `Cookie` to a token host on another
+  origin the client trusts: a re-mint sent the API's session cookie (`session=...`) to it, where the jar, which scopes a
+  cookie to its domain, would never send it. A mint's hop now goes without the call's `Cookie` to any origin but the
+  call's own, trusted or not, and is still sent, so a re-mint that copies the call's headers keeps working; a request
+  of a flow's own carrying it there is still refused with `TypeError`.
 
 ### Added
 
@@ -244,6 +256,9 @@ changes are listed under **Changed** and **Removed** with what to write instead.
   own reason, as `RetryPolicy(methods=)` gives one, and is named before a method with a body: `methods= may name only
   GET and HEAD (got GTE): no client sends such a method, so it would match no request; a client sends DELETE, GET,
   HEAD, PATCH, POST, PUT and QUERY`.
+- `own_request_origins` holding something other than text, such as `frozenset({httpx2.URL("https://a.example")})`,
+  was refused with a message naming only the container (`(got frozenset)`), which is the type it asks for. It now
+  names the entry's type too: `(got a frozenset holding URL)`. Write each origin as text, `"https://a.example"`.
 
 ## [0.17.0] - 2026-11-29
 
