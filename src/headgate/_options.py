@@ -30,6 +30,7 @@ from typing_extensions import TypedDict
 
 from headgate._body import DEFAULT_MAX_RESPONSE_BYTES
 from headgate._core import (
+    HEADERS_WANTED,
     callable_name,
     check_callable,
     check_collection,
@@ -48,6 +49,7 @@ from headgate._core import (
     origin_text,
     path_has_fragment,
     path_segments,
+    refuse_none,
     refuse_undeclarable,
     sealed,
     segments_hold,
@@ -211,8 +213,9 @@ def _set_phases(timeouts: Timeouts) -> list[tuple[str, float]]:
 type.__setattr__(Timeouts, "DEFAULT", Timeouts(connect=10.0, read=30.0, write=10.0, pool=15.0))
 
 
-#: What a ``timeout=`` takes, for :func:`check_kind`'s message.
+#: What a ``timeout=`` takes, for :func:`check_kind`'s message, and how a phase has no limit, for a refusal of None.
 _TIMEOUTS_WANTED: Final = "a Timeouts, such as Timeouts(read=5.0)"
+_NO_LIMIT: Final = "set a phase to math.inf for no limit"
 
 
 def httpx_timeout(client: Timeouts, call: Timeouts | None = None) -> httpx2.Timeout:
@@ -316,11 +319,15 @@ KEYED_METHODS: Final = frozenset({"POST", "PATCH"})
 
 
 class RouteOptions(TypedDict, total=False, closed=True):
-    """What a :class:`Route` sets for its paths; an option left out takes the policy's, and ``None`` is off.
+    """What a :class:`Route` sets for its paths; an option left out takes the policy's.
+
+    ``None`` turns off ``retry``, ``deadline``, ``rate`` and ``cache``; ``timeout``, which cannot be off, refuses it
+    with ``TypeError``, as a call's does.
 
     * ``retry``: a :class:`~headgate.RetryPolicy` that replaces the policy's on these paths, or ``None`` to send once.
     * ``timeout``: :class:`Timeouts` whose set phases replace the policy's on these paths, as a view's do; a view's and
-      a call's own win over it. A phase it sets may not be longer than the deadline the paths run under.
+      a call's own win over it. A phase it sets may not be longer than the deadline the paths run under, and one set to
+      ``math.inf`` has no limit.
     * ``deadline``: seconds a call on these paths may take in all, or ``None`` for no deadline.
     * ``rate``: a :class:`~headgate.Rate`, from which the client builds a budget of these paths' own, a
       :class:`~headgate.RateBudget` shared with whoever else holds it, or ``None`` to pace nothing of their own (the
@@ -376,8 +383,8 @@ class Route:
     A route is a value: two with the same fragment and options are equal, a shared ``RateBudget`` compared by
     identity. ``copy.replace(route, fragment=..., deadline=...)`` builds a changed copy, checked as a new route is.
 
-    :raises TypeError: for an option :class:`RouteOptions` does not name, and for a value of the wrong kind, such as
-        ``retry=False`` (write ``retry=None``).
+    :raises TypeError: for an option :class:`RouteOptions` does not name, for a value of the wrong kind, such as
+        ``retry=False`` (write ``retry=None``), and for ``timeout=None``, which cannot be off: leave it out to inherit.
     :raises ValueError: for a fragment naming no segment, which would match every path, or holding a ``?`` or a
         ``#``, a query's or a fragment's, which no path holds (``%3F`` is a ``?`` inside a segment); for a deadline that
         is not positive and finite; and for a timeout longer than the route's own deadline.
@@ -400,6 +407,7 @@ class Route:
         if "deadline" in options:
             check_deadline(options["deadline"])
         if "timeout" in options:
+            refuse_none("timeout", options["timeout"], _TIMEOUTS_WANTED, f"inherit, and {_NO_LIMIT}")
             check_timeout_fits(options["timeout"], options.get("deadline"))
         if "rate" in options:
             check_kind("rate", options["rate"], (Rate, RateBudget, type(None)), "a Rate, a RateBudget or None")
@@ -491,7 +499,7 @@ class CallPolicy:
         :raises TypeError: for a ``rate`` that is neither a ``Rate``, a ``RateBudget`` nor ``None``, such as a bare
             number, a ``retry`` that is neither a :class:`~headgate.RetryPolicy` nor ``None`` (a ``bool``
             included), or a ``breaker`` that is neither a :class:`~headgate.BreakerPolicy`, a ``BreakerRegistry`` nor
-            ``None``.
+            ``None``; and for ``timeout=None``, which cannot be off: leave it out for :attr:`Timeouts.DEFAULT`.
         """
         check_kind(
             "rate",
@@ -509,6 +517,7 @@ class CallPolicy:
         check_kind("cache", self.cache, (HttpCache, type(None)), "an HttpCache, or None for no cache")
         check_kind("idempotency", self.idempotency, (IdempotencyKeys, type(None)), "IdempotencyKeys(), or None")
         check_deadline(self.deadline)
+        refuse_none("timeout", self.timeout, _TIMEOUTS_WANTED, f"take Timeouts.DEFAULT, and {_NO_LIMIT}")
         check_timeout_fits(self.timeout, self.deadline)
         wanted = "a sequence of Route, in order, such as (Route('/exports', deadline=300.0),)"
         if isinstance(self.routes, Route):
@@ -875,7 +884,8 @@ class HttpOptions:
     * ``max_response_bytes``: the cap on a buffered body, counted after decompression.
     * ``response_check``: a response check run on every final response (see :data:`~headgate.ResponseCheck`). It sees
       only the final response, so a refusal written on a followed hop would be skipped, and it therefore requires
-      ``follow_redirects=False``.
+      ``follow_redirects=False``. The client calls it without awaiting, so an ``async def`` one, a
+      ``functools.partial`` of one, or an object whose ``__call__`` is one raises ``TypeError`` here.
     * ``security``: where requests and credentials may go (:class:`SecurityOptions`): trusted origins and the SSRF
       guard.
     * ``user_agent``: a product token sent before headgate's own (``"<user_agent> headgate/<v> httpx2/<v>
@@ -946,16 +956,32 @@ class HttpOptions:
         return f"HttpOptions({', '.join(f'{name}={value!r}' for name, value in shown.items())})"
 
     def _check_kinds(self) -> None:
-        """Refuse a value of the wrong kind where it is written, rather than at the first request."""
+        """Refuse a value of the wrong kind where it is written, rather than at the first request.
+
+        ``None`` is refused, in a call option's words, for the options that cannot be off and are a call's too.
+        """
         if self.transport is not None and not isinstance(self.transport, httpx2.AsyncBaseTransport):
             reject_upstream_httpx(self.transport, what="transport")
             check_kind("transport", self.transport, (), "an httpx2.AsyncBaseTransport, or None")
+        refuse_none("headers", self.headers, HEADERS_WANTED, "add none")
         check_default_headers("headers", self.headers)
+        refuse_none("follow_redirects", self.follow_redirects, "a bool", "follow redirects")
         check_kind("follow_redirects", self.follow_redirects, bool, "a bool")
         check_int("max_redirects", self.max_redirects, "a number of hops, an int")
-        check_int("max_response_bytes", self.max_response_bytes, "a number of bytes, an int")
+        bytes_wanted = "a number of bytes, an int"
+        # 32 MiB is DEFAULT_MAX_RESPONSE_BYTES.
+        refuse_none("max_response_bytes", self.max_response_bytes, bytes_wanted, "cap a body at 32 MiB")
+        check_int("max_response_bytes", self.max_response_bytes, bytes_wanted)
         if self.response_check is not None:
             check_callable("response_check", self.response_check, "a function of the response, or None")
+            # Not unwrapped, as a SecurityOptions check is not: a plain wrapper's coroutine is refused at the call.
+            if is_async(self.response_check, unwrap=False):
+                msg = (
+                    "response_check= takes a function of the response, or None (got "
+                    f"{callable_name(self.response_check)}, which is async): the client calls it without awaiting, so "
+                    "write def check(response)"
+                )
+                raise TypeError(msg)
         check_kind("security", self.security, SecurityOptions, "SecurityOptions(...)")
         check_kind("ssl_context", self.ssl_context, (ssl.SSLContext, type(None)), "an ssl.SSLContext, or None")
         check_kind("limits", self.limits, httpx2.Limits, "httpx2.Limits(...)")

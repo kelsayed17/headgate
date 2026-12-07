@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from headgate import AuthError, ClientError, ClientTimeoutError, RateLimitError, TransportError, UpstreamStatusError
-from headgate.errors import ResponseParseError
+from headgate.errors import Problem, ResponseParseError
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -79,6 +79,33 @@ def test_a_body_snippet_is_folded_into_the_message() -> None:
     assert str(UpstreamStatusError("boom", status_code=_OK, body="the reason")) == "boom (status=200) — the reason"
     assert str(UpstreamStatusError("boom", status_code=_OK, body="")) == "boom (status=200)"
     assert str(UpstreamStatusError("boom", status_code=_OK)) == "boom (status=200)"
+
+
+def test_the_body_snippet_is_kept() -> None:
+    """Keep the snippet ``body=`` gave as ``body``, ``None`` when it gave none."""
+    assert UpstreamStatusError("boom", status_code=_OK, body="the reason").body == "the reason"
+    assert UpstreamStatusError("boom", status_code=_OK).body is None
+
+
+def test_a_problem_detail_names_its_title_and_detail_in_place_of_the_body() -> None:
+    """End the message with the problem's title and detail rather than the body, which ``body`` keeps."""
+    problem = Problem(title="Out of credit.", detail="Your balance is 30,\n but that costs 50.")
+    error = UpstreamStatusError("boom", status_code=403, body='{"title": "Out of credit."}', problem=problem)
+
+    assert str(error) == "boom (status=403) — Out of credit.: Your balance is 30, but that costs 50."
+    assert error.body == '{"title": "Out of credit."}'
+
+
+@pytest.mark.parametrize("problem", [Problem(), Problem(title="  ", detail="")], ids=["no-members", "blank-members"])
+def test_a_problem_naming_no_title_or_detail_leaves_the_body_in_the_message(problem: Problem) -> None:
+    """End the message with the body when the problem names neither a title nor a detail that is not blank."""
+    assert str(UpstreamStatusError("boom", status_code=400, body="raw", problem=problem)) == "boom (status=400) — raw"
+
+
+def test_a_problems_title_and_detail_are_cut_to_the_snippets_limit() -> None:
+    """Cut the problem's title and detail to 300 characters, marked with ``…``, as a body snippet is."""
+    error = UpstreamStatusError("boom", status_code=400, problem=Problem(detail="x" * 301))
+    assert str(error).rpartition(" — ")[2] == "x" * 300 + "…"
 
 
 @pytest.mark.parametrize("source", [None, ""])

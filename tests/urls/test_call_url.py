@@ -9,7 +9,8 @@ A relative ``httpx2.URL`` is refused, since it would only skip escaping: ``httpx
 
 from __future__ import annotations
 
-from typing import Any, cast
+import re
+from typing import Any, LiteralString, cast
 
 import httpx2
 import pytest
@@ -104,3 +105,78 @@ async def test_a_url_of_another_kind_is_refused(url: object) -> None:
             await client.get(cast("Any", url), expect=nothing)
 
     assert sent == []
+
+
+#: What a call URL that is neither a path nor an absolute URL is refused with, up to what it has.
+_NOT_JOINABLE = r"^url= takes a path, joined onto base_url, or an absolute http or https URL \(got "
+
+
+@pytest.mark.parametrize(
+    ("url", "has"),
+    [
+        ("mailto:ops@api.test", "the scheme 'mailto' and no host"),
+        ("localhost:8080/items", "the scheme 'localhost' and no host"),
+        ("ops:cancel", "the scheme 'ops' and no host"),
+        ("https:///items", "the scheme 'https' and no host"),
+    ],
+    ids=["mailto", "host-as-scheme", "colon-in-first-segment", "https-without-host"],
+)
+async def test_a_url_with_a_scheme_and_no_host_is_refused(url: str, has: str) -> None:
+    """Refuse a URL with a scheme and no host, unsent: httpx2 joined it onto ``base_url``, less its scheme.
+
+    ``mailto:ops@api.test`` was sent to ``https://api.test/ops@api.test``, and ``ops:cancel`` to ``.../cancel``.
+    """
+    sent: list[httpx2.Request] = []
+    async with _client(sent, Recorder()) as client:
+        with pytest.raises(
+            ValueError, match=rf"{_NOT_JOINABLE}{re.escape(repr(url))}, which has {has}\): give an "
+        ) as raised:
+            await client.get(cast("LiteralString", url), expect=nothing)
+
+    assert "write a path whose first segment holds a ':' after './', as './ops:cancel'" in str(raised.value)
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["ftp://files.api.test/report.csv", httpx2.URL("ftp://files.api.test/report.csv"), "wss://api.test/feed"],
+    ids=["str", "url-object", "websocket"],
+)
+async def test_a_url_with_a_host_and_a_scheme_other_than_http_is_refused(url: object) -> None:
+    """Refuse an absolute URL whose scheme is neither http nor https, unsent, as a walk refuses such a next URL.
+
+    It reached the network transport, which failed it as a ``TransportError``: httpx2 sends only http and https.
+    """
+    sent: list[httpx2.Request] = []
+    scheme = str(url).partition(":")[0]
+    message = (
+        f"url= takes a path, joined onto base_url, or an absolute http or https URL (got {str(url)!r}, which has the "
+        f"scheme {scheme!r}): headgate speaks HTTP"
+    )
+    async with _client(sent, Recorder()) as client:
+        with pytest.raises(ValueError, match=rf"^{re.escape(message)}$"):
+            await client.get(cast("Any", url), expect=nothing)
+
+    assert sent == []
+
+
+async def test_a_t_string_that_renders_a_scheme_and_no_host_is_refused() -> None:
+    """Refuse a t-string whose first segment renders a ``:``, as a ``str`` that holds one is refused."""
+    sent: list[httpx2.Request] = []
+    operation = "job-1"
+    async with _client(sent, Recorder()) as client:
+        with pytest.raises(ValueError, match=rf"{_NOT_JOINABLE}'job-1:cancel', which has the scheme 'job-1' and no"):
+            await client.post(t"{operation}:cancel", expect=nothing)
+        await client.post(t"./{operation}:cancel", expect=nothing)
+
+    assert [request.url.raw_path for request in sent] == [b"/job-1:cancel"]
+
+
+@pytest.mark.parametrize("url", ["items/a:b", "./a:b", "https://api.test/a:b", "1a:b"])
+async def test_a_path_or_an_absolute_url_holding_a_colon_is_sent(url: str) -> None:
+    """Send a path whose ``:`` is past its first segment, or follows ``./`` or a digit, and an absolute URL."""
+    sent: list[httpx2.Request] = []
+    async with _client(sent, Recorder()) as client:
+        await client.get(cast("LiteralString", url), expect=nothing)
+
+    assert sent[0].url.raw_path.endswith(b"a:b")

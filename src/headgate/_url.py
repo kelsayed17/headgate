@@ -67,13 +67,22 @@ CallUrl = LiteralString | Template | httpx2.URL
 #: ignored).
 SECRET_QUERY_PARAMS: Final = frozenset(
     {
-        # API keys and generic secrets
+        # API keys and generic secrets: an API's, an app's or a consumer's (OAuth 1.0) secret, a secret key and Alibaba
+        # Cloud's access key secret, a client's key, and the key an API gateway takes as x-api-key. Each is listed,
+        # never matched in part: an access key id (access_key_id) is no secret.
         "apikey",
         "key",
         "accesskey",
         "privatekey",
         "secret",
         "clientsecret",
+        "apisecret",
+        "appsecret",
+        "consumersecret",
+        "secretkey",
+        "accesskeysecret",
+        "clientkey",
+        "xapikey",
         "auth",
         "password",
         "passwd",

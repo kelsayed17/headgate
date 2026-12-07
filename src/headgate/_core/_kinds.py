@@ -13,6 +13,7 @@ import httpx2
 
 __all__ = [
     "FRAMING",
+    "HEADERS_WANTED",
     "NEVER_CREDENTIALS",
     "UNDECLARABLE",
     "BodyLengthError",
@@ -37,6 +38,7 @@ __all__ = [
     "is_type",
     "named",
     "option_text",
+    "refuse_none",
     "refuse_pickle",
     "refuse_subclass",
     "refuse_undeclarable",
@@ -180,6 +182,19 @@ def check_kind(option: str, value: object, kind: type | tuple[type, ...], wanted
         raise TypeError(msg)
 
 
+def refuse_none(option: str, value: object, wanted: str, left_out: str) -> None:
+    """Refuse ``None`` for *option*, which cannot be off, saying what it takes (*wanted*) and what leaving it out does.
+
+    ``None`` is a value only of an option that can be off, so a call's options and the client-wide ones refuse it in
+    the same words where it cannot be.
+
+    :raises TypeError: ``<option>= takes <wanted>; leave it out to <left_out> (got NoneType)``.
+    """
+    if value is None:
+        # No kind at all, so check_kind refuses None in its own words.
+        check_kind(option, None, (), f"{wanted}; leave it out to {left_out}")
+
+
 def check_int(option: str, value: object, wanted: str) -> None:
     """Refuse a *value* for *option* that is not an ``int``, a ``bool`` included, which ``isinstance`` takes for one.
 
@@ -227,6 +242,9 @@ def _bad_entry(mapping: Mapping[object, object], *, any_values: bool) -> str | N
     return None
 
 
+#: What a ``headers=`` takes, for its refusals.
+HEADERS_WANTED: Final = "a mapping of header names to str values, such as {'Accept-Language': 'en'}"
+
 #: An HTTP token (RFC 9110, section 5.6.2), which a header's name is.
 _TOKEN: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
@@ -258,7 +276,7 @@ def check_headers(option: str, value: object) -> None:
     :raises ValueError: for a name that is not an HTTP token, and a value holding CR, LF or NUL, naming the header but
         not the value, which may be a secret; and for a ``str`` value outside ASCII, as :func:`check_header_value`.
     """
-    check_str_mapping(option, value, "a mapping of header names to str values, such as {'Accept-Language': 'en'}")
+    check_str_mapping(option, value, HEADERS_WANTED)
     if isinstance(value, httpx2.Headers):
         for raw_name, raw_value in value.raw:
             # Latin-1 maps each byte to one character, so a line break reads as one.

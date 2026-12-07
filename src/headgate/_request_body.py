@@ -20,6 +20,7 @@ import enum
 import io
 import json
 import os
+import re
 import stat
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -141,8 +142,10 @@ class EncodedBody:
     retryable.
 
     :raises TypeError: for *content* that is not ``bytes``, and a *content_type* that is not a ``str``.
-    :raises ValueError: for a *content_type* that is empty or blank, or that no header can carry: one holding a line
-        break, which would end the header there and send the rest as another, a NUL, or a character outside ASCII.
+    :raises ValueError: for a *content_type* that is empty or blank, that no header can carry (one holding a line
+        break, which would end the header there and send the rest as another, a NUL, or a character outside ASCII),
+        or that is not ``type/subtype``, with any parameters after a ``;``, as a writer refuses a codec's
+        ``media_type``.
     """
 
     content: bytes
@@ -154,18 +157,29 @@ class EncodedBody:
         check_content_type("content_type", self.content_type)
 
 
+#: A media type: a ``type/subtype`` pair of RFC 9110 tokens, with any parameters.
+_MEDIA_TYPE: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+/[!#$%&'*+\-.^_`|~0-9A-Za-z]+(\s*;.*)?")
+
+
 def check_content_type(option: str, value: str) -> None:
     """Refuse *value*, the ``Content-Type`` *option* sends, unless it is a media type, as text a header can carry.
 
+    The one check of a body's ``Content-Type``: an ``EncodedBody``'s, a codec's ``media_type`` where its writer is
+    built, and in ``check_codec``.
+
     :raises TypeError: for a *value* that is not a ``str``.
     :raises ValueError: for an empty or blank one, which names no media type (an empty ``Expect(accept=)`` is refused
-        the same way), and for one no header can carry, as :func:`~headgate._core.check_header_value` refuses it.
+        the same way), one no header can carry, as :func:`~headgate._core.check_header_value` refuses it, and one that
+        is not ``type/subtype``, with any parameters after a ``;``, as in ``"application/json; charset=utf-8"``.
     """
     check_kind(option, value, str, "a media type, such as 'application/json'")
     if not value.strip():
         msg = f"{option_text(option)} takes a media type, such as 'application/json' (got {value!r})"
         raise ValueError(msg)
     check_header_value(option, value, "Content-Type")
+    if not _MEDIA_TYPE.fullmatch(value):
+        msg = f"{option_text(option)} takes a media type, a type/subtype such as 'application/json' (got {value!r})"
+        raise ValueError(msg)
 
 
 type Writer[T] = Callable[[T], EncodedBody]

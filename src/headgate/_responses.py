@@ -326,7 +326,8 @@ type ResponseCheck = Callable[[httpx2.Response], RefusedError | None]
 It names a refusal the status line alone cannot show, such as a key-error redirect, and returns ``None`` for
 everything else; raising the :class:`RefusedError` instead of returning it is treated the same. It reads the status
 line and headers, never the body: a refusal written in a body is its reader's to raise. A client carrying one does not
-follow redirects (the client enforces it), because the check sees only the final response.
+follow redirects (the client enforces it), because the check sees only the final response. It is called without
+awaiting, so ``HttpOptions`` refuses an ``async def`` one where it is built.
 """
 
 

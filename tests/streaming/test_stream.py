@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, assert_type, cast, override
+import re
+import sys
+from typing import TYPE_CHECKING, Any, Final, assert_type, cast, override
 
 import httpx2
 import pytest
@@ -18,6 +20,7 @@ from headgate import (
     ClientError,
     ClientTimeoutError,
     HttpOptions,
+    Json,
     Rate,
     TransportError,
     UpstreamStatusError,
@@ -29,6 +32,7 @@ from tests.support.breakers import failures
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine
+    from pathlib import Path
 
     from headgate import ResponseCheck
 
@@ -469,6 +473,109 @@ async def test_a_stream_honors_the_policy_breaker() -> None:
     with pytest.raises(ClientError, match="circuit breaker open"):
         async with client.stream("f"):
             pass
+
+
+# --- The method and the body ---
+
+#: Each ``method=`` ty takes for a stream, ``None`` leaving it out for the GET it defaults to.
+_STREAM_METHODS: Final = (None, "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "QUERY")
+
+#: Each ``body=`` a probe gives a stream, as its source writes it (``None`` leaving it out), and the value it passes.
+_STREAM_BODIES: Final = {None: None, "Json({'q': 1})": Json({"q": 1}), "None": None}
+
+
+def _stream_call(method: str | None, body: str | None) -> str:
+    """Return the source of a ``stream()`` call on ``c`` with *method* and *body*, leaving out each that is ``None``."""
+    method_keyword = "" if method is None else f", method={method!r}"
+    body_keyword = "" if body is None else f", body={body}"
+    return f'c.stream("x"{method_keyword}{body_keyword})'
+
+
+async def _refused_at_runtime(method: str | None, body: str | None) -> bool:
+    """Return whether ``stream()`` refuses *method* with *body* where it is called; enter and leave it when not."""
+    options: dict[str, Any] = {} if method is None else {"method": method}
+    if body is not None:
+        options["body"] = _STREAM_BODIES[body]
+    try:
+        opened = _client(_answer(httpx2.Response(200))).stream("x", **options)
+    except TypeError:
+        return True
+    async with opened:
+        pass
+    return False
+
+
+async def _refused_by_ty(calls: list[str], tmp_path: Path) -> tuple[set[str], str]:
+    """Return those of *calls*, on a ``Client`` ``c`` and a ``Method`` ``method``, that ty reports, and its output."""
+    module = tmp_path / "probe.py"
+    head = "from headgate import Client, Json, Method\n\n\ndef probe(c: Client, method: Method) -> None:\n"
+    module.write_text(head + "".join(f"    {call}\n" for call in calls))
+    process = await asyncio.create_subprocess_exec(
+        *(sys.executable, "-m", "ty", "check", "--output-format", "concise", str(module)),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await process.communicate()
+    out = stdout.decode()
+    # The calls start on the probe's fifth line.
+    return {calls[int(line) - 5] for line in re.findall(r"probe\.py:(\d+):\d+: error", out)}, out
+
+
+async def test_ty_and_the_runtime_refuse_a_body_on_the_same_streams(tmp_path: Path) -> None:
+    """Refuse ``body=`` on a GET or HEAD stream in ty and at runtime alike, ``None`` included, and take it on the rest.
+
+    Every ``method=`` ty takes is checked both ways, the GET a stream defaults to included. A wrapper typed on
+    ``Method`` forwards its method, and a body beside it only once it has narrowed the method to one that takes a body.
+    """
+    calls = {_stream_call(method, body): (method, body) for method in _STREAM_METHODS for body in _STREAM_BODIES}
+    forwarded = ['c.stream("x", method=method)', 'c.stream("x", method=method, body=Json({"q": 1}))']
+    typed, out = await _refused_by_ty([*calls, *forwarded], tmp_path)
+    run = {call for call, (method, body) in calls.items() if await _refused_at_runtime(method, body)}
+
+    refused = {call for call, (method, body) in calls.items() if method in {None, "GET", "HEAD"} and body is not None}
+    assert {'c.stream("x", body=None)', "c.stream(\"x\", method='HEAD', body=Json({'q': 1}))"} <= refused
+    assert typed == {*refused, forwarded[1]}, out
+    assert run == refused
+
+
+async def _iterated(opened: object) -> None:
+    """Iterate *opened* with ``async for``, as code that left out ``async with`` does."""
+    async for _ in cast("Any", opened):
+        pass
+
+
+async def _awaited(opened: object) -> None:
+    """Await *opened*, as code that left out ``async with`` does."""
+    await cast("Any", opened)
+
+
+#: What the refusal says to iterate inside the block, for each entry, as a pattern.
+_READS: Final = {
+    "stream": r"stream\.aiter_bytes\(\), aiter_lines\(\) or aiter_events\(\)",
+    "events": r"stream\.aiter_events\(\)",
+}
+
+
+@pytest.mark.parametrize("entry", ["stream", "events"])
+@pytest.mark.parametrize(("spelling", "misuse"), [("async for", _iterated), ("await", _awaited)], ids=["for", "await"])
+async def test_a_stream_iterated_or_awaited_without_async_with_says_to_write_it(
+    entry: str, spelling: str, misuse: Callable[[object], Coroutine[None, None, None]]
+) -> None:
+    """Refuse ``async for`` over ``stream()`` or ``events()``, and ``await`` of either, saying to write ``async with``.
+
+    Nothing is sent, and the refusal says what to write, where Python's own named a private class of contextlib's.
+    """
+    sent: list[httpx2.Request] = []
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        return httpx2.Response(200, request=request)
+
+    entered = rf"client\.{entry}\(\.\.\.\)"
+    written = rf"write async with {entered} as stream: and iterate {_READS[entry]} inside the block"
+    with pytest.raises(TypeError, match=rf"^{entered} opens with async with, not {spelling}: {written}$"):
+        await misuse(getattr(_client(handle), entry)("feed"))
+    assert sent == []
 
 
 # --- Exact shapes ---

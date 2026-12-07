@@ -122,6 +122,7 @@ async def test_a_hop_to_another_origin_keeps_the_route_but_not_its_pause() -> No
     exports = budget_for(client, "exports/a")
     assert [request.url.host for request in script.sent] == ["api.example.test", "cdn.example"]
     assert [_budget_of(request) for request in script.sent] == [exports, exports]
+    assert exports is not None
     assert exports.pause_remaining == 0
 
 
@@ -153,18 +154,23 @@ async def test_a_routes_deadline_none_has_none_and_absence_inherits() -> None:
 
 
 async def test_a_routes_rate_none_paces_nothing_yet_still_takes_the_servers_pause() -> None:
-    """Give a ``rate=None`` route an unpaced budget of its own, which a 429's ``Retry-After`` still pauses."""
+    """Pace nothing on a ``rate=None`` route, whose calls spend from a budget of their own a 429's pause still holds.
+
+    ``budget_for`` reads no budget for its paths, since nothing paces them, so the call's own context names it.
+    """
     script = Script(httpx2.Response(429, headers={"Retry-After": "30"}))
     client = _client(script, Route("/free", rate=None), retry=None)
 
     with pytest.raises(RateLimitError):
         await client.get("free", expect=nothing)
 
-    free = budget_for(client, "free")
-    assert free is not budget_for(client)
-    assert free.rate == Rate.per_second(1_000_000)
+    free, default = _budget_of(script.sent[0]), budget_for(client)
+    assert budget_for(client, "free") is None
+    assert free is not None
+    assert default is not None
+    assert free is not default
     assert free.pause_remaining > 0
-    assert budget_for(client).pause_remaining == 0
+    assert default.pause_remaining == 0
 
 
 async def test_a_routes_cache_none_keeps_its_paths_out_of_the_cache(storage: AsyncSqliteStorage) -> None:
@@ -365,7 +371,9 @@ async def test_the_policy_holds_the_rate() -> None:
         http=HttpOptions(transport=Script(200).transport()),
     )
 
-    assert budget_for(client).rate == Rate.per_second(2)
+    budget = budget_for(client)
+    assert budget is not None
+    assert budget.rate == Rate.per_second(2)
     with pytest.raises(TypeError, match="rate"):
         Client(base_url=_BASE, **cast("Any", {"rate": _RATE}))
     with pytest.raises(TypeError, match=r"^rate= takes a Rate, such as Rate.per_second\(10\), a RateBudget or None"):

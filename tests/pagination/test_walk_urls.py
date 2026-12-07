@@ -169,8 +169,8 @@ _UNFETCHABLE: Final = [
 
 @pytest.mark.parametrize(
     "pager",
-    [_HeaderUrl(), NextUrl(_INTS, items=_items, next=_next), LinkHeader(_INTS, items=_items)],
-    ids=["own", "next-url", "link-header"],
+    [_HeaderUrl(), _BodyStr(), NextUrl(_INTS, items=_items, next=_next), LinkHeader(_INTS, items=_items)],
+    ids=["own", "own-str", "next-url", "link-header"],
 )
 @pytest.mark.parametrize(("target", "named"), _UNFETCHABLE, ids=["file", "mailto", "data", "javascript", "urn", "ftp"])
 async def test_a_next_url_the_walk_cannot_fetch_is_the_servers_bad_data(
@@ -179,6 +179,7 @@ async def test_a_next_url_the_walk_cannot_fetch_is_the_servers_bad_data(
     """Raise ``ClientError`` for a next URL from the wire that is no http or https URL with a host, sending nothing.
 
     The URL is the server's bad data, not the caller's mistake, so it is named with the page whose response named it.
+    One a pager forwards as a ``str`` with a scheme and no host raised the call's ``ValueError``, blaming the caller.
     """
     sent: list[httpx2.Request] = []
     answers = {

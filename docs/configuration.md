@@ -39,7 +39,9 @@ class GitHub:
         await self._http.aclose()
 ```
 
-A `ClientError` the client raises names its `base_url`'s host as its `source`, `[api.github.com] ...`.
+A `ClientError` the client raises names who failed as its `source`, `[api.github.com] ...`: for a failure of the call,
+the host of its `base_url`, with its port when that is not the scheme's default; for a failure of the auth's own work,
+the auth's class name ([errors](errors.md)).
 
 Every option object is a frozen dataclass that takes its fields by keyword and validates when it is built, so a bad
 value fails where it is written, and freezes the collections it is given. Change one with `dataclasses.replace`. Two
@@ -104,9 +106,10 @@ policy = CallPolicy(
 ```
 
 `Route(fragment, /, **options)` takes `RouteOptions`. An option left out takes the policy's (for `rate`, the client's
-budget), and `None` turns it off: `retry=None` sends once, `deadline=None` sets no deadline, `rate=None` paces nothing
-of the route's own, and `cache=None` keeps the paths out of the cache. A route's `timeout=` sets the phases it names,
-under a view's and a call's own, and may be no longer than the deadline its paths run under. The first route whose fragment a
+budget), and `None` turns off one that can be off: `retry=None` sends once, `deadline=None` sets no deadline,
+`rate=None` paces nothing of the route's own, and `cache=None` keeps the paths out of the cache. A route's `timeout=`
+sets the phases it names, under a view's and a call's own, and may be no longer than the deadline its paths run under;
+it cannot be off, so `timeout=None` raises `TypeError`, as a call's does ([`None` is off](#none-is-off)). The first route whose fragment a
 call's path holds is the call's route, whole; two routes never combine. A call's own options, and its view's, win
 over its route's. An unknown option, or a value of the wrong kind (`retry=False`), raises `TypeError`. A fragment is
 path segments alone: one holding a `?` or a `#` (`Route("search?kind=full")`) matches no call's path, and raises
@@ -217,7 +220,10 @@ middleware that answers for a host in maintenance is retried under the call's po
 and raises as the network's 503 would once the retries are spent.
 
 What a middleware returns must be a response. One that returns anything else, `None` from a forgotten `return`, the
-unawaited `call_next(request)` or a task running it, raises `TypeError` naming it, and the request is not sent again.
+unawaited `call_next(request)` or a task running it, raises `TypeError` naming it, and the request is not sent again;
+so does a response of its own whose body is a sync stream (`content=` given an iterator, or an
+`httpx2.SyncByteStream`), which the client cannot read without blocking: build it with `content=` bytes, `text=` or
+`json=`, or over an `httpx2.AsyncByteStream`, as a custom transport builds its own.
 A response `call_next` returned that the middleware does not return (it asked again, answered with its own, returned
 nothing or raised) is closed once the middleware has returned, giving back its connection and its
 [`max_in_flight`](rate-budgets.md#rates-and-budgets) slot. When the middleware returns a streamed body of its own
@@ -332,7 +338,7 @@ class TracesFirstReportSends:
 
 Every verb, `get`, `post`, `query`, `put`, `patch`, `delete` and `head`, has the same signature, `expect=` included: a HEAD read
 for its status alone is `head(url, expect=nothing)`. An option left out takes the view's, the route's or the client's;
-`None` turns it off:
+`None` turns off an option that can be off, and one that cannot refuses it ([`None` is off](#none-is-off)):
 
 <!-- docs-test: check -->
 ```python
@@ -353,11 +359,14 @@ await client.get(
 ```
 
 plus, on a verb with a body, `body=` (a `Body`: what a flavor's `writer` wrote, `Json`, `Form`, `Multipart` or `Raw`,
-see [request bodies](streaming.md#request-bodies)) and `idempotency_key=` for a write, but no `cache_ttl=`: a cache
-stores only GETs and HEADs, so the type checker refuses a lifetime on a POST, PUT, PATCH, DELETE or QUERY. `stream()` takes the same options
-without `expect=`, `cache_ttl=` and `max_response_bytes=`, and `paginate()` takes `pager=` (which reads its pages),
-`max_pages=`, `on_limit=` and the same options but the body, applied to each page; a walk of POSTs takes `payload=`
-([Walks of POSTs](pagination.md#walks-of-posts)).
+see [request bodies](streaming.md#request-bodies)) and `idempotency_key=` (see
+[idempotency keys](retries.md#idempotency-keys)), but no `cache_ttl=`: a cache stores only GETs and HEADs, so the type
+checker refuses a lifetime on a POST, PUT, PATCH, DELETE or QUERY. A GET or a HEAD takes no `idempotency_key=`: it is
+safe, so sending it again changes nothing, and a key means nothing on it, so `get()` and `head()` refuse it with
+`TypeError`, as the type checker does, and so do `events()` and a GET or HEAD `stream()`. `stream()` takes the same
+options without `expect=`, `cache_ttl=` and `max_response_bytes=`, and `paginate()` takes `pager=` (which reads its
+pages), `max_pages=`, `on_limit=` and the same options but the body and the key, applied to each page; a walk of POSTs
+takes `payload=` ([Walks of POSTs](pagination.md#walks-of-posts)).
 
 A `params=` value is a `str`, `int`, `float`, `bool` or `None`; an `Enum` member, sent as its value (a `str` or an
 `int`); a `UUID` or a `Decimal`, sent as its text; a `date`, `datetime` or `time`, sent in ISO 8601
@@ -383,17 +392,45 @@ The guard compares a name exactly, case included, after decoding it: `api%5Fkey`
 so an entry stored with `cache_ttl=None` is served until its storage evicts it, past any `Cache-Control: max-age` and
 even past `no-store`, as an entry of `HttpCache(ttl=None)` is.
 
+### `None` is off
+
+An option left out inherits: it takes the view's, the route's or the client's. `None` is never "inherit". It is a value
+only of an option that can be off, which it turns off, and the type checker takes it there alone:
+
+- `retry=None` sends once, `deadline=None` sets no deadline, `cache_ttl=None` sets no lifetime limit, `params=None`
+  adds no query parameters of the call's own and `body=None` sends no body;
+- `headers=`, `timeout=`, `follow_redirects=`, `max_response_bytes=` and `idempotency_key=` cannot be off, so each
+  refuses `None` with a `TypeError` saying what it takes and to leave it out to inherit. A phase with no limit is one
+  set to `math.inf` (`Timeouts(read=math.inf)`), redirects are not followed with `follow_redirects=False`, and a call
+  left without `idempotency_key=` takes the fresh key `IdempotencyKeys()` gives a POST or PATCH, or none.
+
+The defaults these options override keep the rule: `CallPolicy`'s `rate=`, `retry=`, `deadline=`, `breaker=`, `cache=`
+and `idempotency=`, a `Route`'s `retry=`, `deadline=`, `rate=` and `cache=`, a view's `deadline=` and `retry=`, and
+`HttpCache(ttl=)` take `None` as off, while `CallPolicy(timeout=)`, a `Route`'s `timeout=`, a view's `headers=`,
+`timeout=` and `follow_redirects=`, and `HttpOptions`' `headers=`, `follow_redirects=` and `max_response_bytes=`
+refuse it where they are written, with the `TypeError` a call's option raises: what it takes, and what leaving it out
+does there. A route's and a view's say what a call's say; `CallPolicy(timeout=None)` says to leave it out to take
+`Timeouts.DEFAULT`, and `HttpOptions`' say to leave it out to add no headers, to follow redirects, and to cap a body at
+32 MiB. Inside a `Timeouts`, a phase left `None` is one it does not set, which takes the layer beneath's:
+`Timeouts(read=None)` is `Timeouts()`.
+
+### Typed options
+
 The options are typed, so a wrapper can forward them with every key checked. `CallOptions` is the TypedDict of a
 read's options, all that `get()`, `head()` and `paginate()` take; `RequestOptions` is a body verb's (`CallOptions`
-less `cache_ttl`, plus the body); `headgate.streaming.StreamOptions` is `stream()`'s (`RequestOptions` less
-`max_response_bytes`); `headgate.streaming.EventOptions` is `events()`'s (`StreamOptions` less the body); and
-`ViewOptions` is what `with_options()` takes.
-`CallUrl` is what a verb takes as its URL: a literal `str`, a t-string or an absolute `httpx2.URL`. A computed `str`
-is a type error under a checker that enforces `LiteralString` (ty, pyright), and is sent as written at runtime, since
-only a t-string is escaped, so a path built from values is a t-string, `t"items/{item_id}"`, each value escaped into
-its own segment; a pre-built fragment goes in as `{fragment:raw}`, and a nested t-string splices as structure
-(`t"{API_PREFIX}/items"`), see [security](security.md#paths-built-from-values). A wrapper typed on them forwards the
-URL and every option at once:
+less `cache_ttl`, plus the body and `idempotency_key`); `headgate.streaming.StreamOptions` is what `stream()` takes for
+a method with a body, POST, PUT, PATCH, DELETE or QUERY (`RequestOptions` less `max_response_bytes`);
+`headgate.streaming.EventOptions` is what `events()` and a GET or HEAD `stream()` take (`StreamOptions` less the body
+and `idempotency_key`); and `ViewOptions` is what `with_options()` takes.
+`CallUrl` is what a verb takes as its URL: a path, joined onto `base_url`, or an absolute http or https URL, given as a
+literal `str`, a t-string or an absolute `httpx2.URL`. A computed `str` is a type error under a checker that enforces
+`LiteralString` (ty, pyright), and is sent as written at runtime, since only a t-string is escaped, so a path built from
+values is a t-string, `t"items/{item_id}"`, each value escaped into its own segment; a pre-built fragment goes in as
+`{fragment:raw}`, and a nested t-string splices as structure (`t"{API_PREFIX}/items"`), see
+[security](security.md#paths-built-from-values). A URL with a scheme and no host (`mailto:ops@api.example`, or
+`ops:cancel`, whose first segment holds a `:`) is neither, and httpx2 would join it onto `base_url` less its scheme, so
+it raises `ValueError` naming it before anything is sent: a path whose first segment holds a `:` is written after `./`,
+`t"./{operation}:cancel"`. A wrapper typed on them forwards the URL and every option at once:
 
 <!-- docs-test: run -->
 ```python
@@ -441,7 +478,9 @@ stops working once that client is closed.
 For the deadline and the retry policy, the most specific setting wins: the call's own, then the view's, then the first
 matching `Route`'s, then the policy's. Headers merge the same way: the call's `headers=` over the view's, then the
 headers the call's declarations imply (its body's `Content-Type`, its `Expect`'s `accept=` and `headers=`), then the
-client's `HttpOptions.headers`. A call policy switched off with `policy_disabled()` overrides them all (see
+client's `HttpOptions.headers`. A call's `idempotency_key=` wins the same way: it is sent in place of the key's header
+in a view's or the client's headers, and given beside that header in the call's own `headers=`, two spellings of one
+key, it raises `ValueError`. A call policy switched off with `policy_disabled()` overrides them all (see
 [testing](testing.md#switching-the-policy-off)).
 
 Headers merge by name, so each set of defaults (`HttpOptions(headers=)`, a view's, an `Expect`'s and a

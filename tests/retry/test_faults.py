@@ -627,6 +627,71 @@ def test_respond_sends_each_line_of_a_repeated_header() -> None:
     assert response_parts(step)[0] == [(b"set-cookie", b"a=1"), (b"set-cookie", b"b=2")]
 
 
+@pytest.mark.parametrize("status", [204, 304])
+@pytest.mark.parametrize(
+    "body", [{"content": b"x"}, {"json": {"a": 1}}, {"json": None}], ids=["content", "json", "json-null"]
+)
+def test_respond_with_a_status_that_has_no_body_takes_none(status: int, body: dict[str, Any]) -> None:
+    """Refuse a body beside a 204 or a 304 where the step is built: the fakes served it, where the network sends none.
+
+    A step with no body, and the headers such a response carries, is taken.
+    """
+    message = rf"^Respond\({status}\) takes no json= or content=: a {status} has no body \(RFC 9110\), so the network "
+    with pytest.raises(ValueError, match=message):
+        Respond(status, **body)
+    assert response_parts(Respond(status, headers={"ETag": '"v1"'})) == ([(b"ETag", b'"v1"')], b"")
+
+
+@pytest.mark.parametrize(
+    ("status", "why"),
+    [
+        (100, r": httpx2 reads past an interim 1xx to the answer after it, so give that answer's status$"),
+        (103, r": httpx2 reads past an interim 1xx to the answer after it, so give that answer's status$"),
+        (199, r": httpx2 reads past an interim 1xx to the answer after it, so give that answer's status$"),
+        (101, r": a 101 switches the connection to another protocol, which no fake can$"),
+        (99, r"$"),
+        (600, r"$"),
+    ],
+)
+def test_respond_takes_a_final_status(status: int, why: str) -> None:
+    """Refuse a 1xx where the step is built, naming it: the fakes handed it back as the answer, as httpx2 does not.
+
+    httpx2 reads past an interim 1xx to the answer after it, and hands back a 101 only with the connection it switched
+    to another protocol, which no fake has.
+    """
+    with pytest.raises(ValueError, match=rf"^status_code= takes a final status, 200 to 599 \(got {status}\){why}"):
+        Respond(status)
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        Respond(json={"id": 7}, headers={"X-Id": "7"}),
+        Slow(0, then=Respond(json={"id": 7}, headers={"X-Id": "7"})),
+        DropMidResponse(Respond(json={"id": 7}, headers={"X-Id": "7"})),
+    ],
+    ids=["respond", "slow", "drop-mid-response"],
+)
+async def test_a_head_is_answered_with_the_head_alone(step: Step) -> None:
+    """Answer a HEAD with the step's status and headers and no body, as the network does, whatever body it was given.
+
+    The body was served, so a HEAD read the JSON a GET would get.
+    """
+    network = FaultyTransport(schedule=[step])
+    request = httpx2.Request("HEAD", "https://api.test/orders/7")
+
+    response = await network.handle_async_request(request)
+    body = await response.aread()
+    await response.aclose()
+
+    assert (response.status_code, response.headers["X-Id"], response.headers["Content-Type"]) == (
+        200,
+        "7",
+        "application/json",
+    )
+    assert (body, network.calls[0].error, network.calls[0].response_closed) == (b"", None, True)
+
+
 @pytest.mark.parametrize(
     "fake",
     [lambda step: FakeTransport().reply("GET", "/a", step), lambda step: FaultyTransport(schedule=[step])],

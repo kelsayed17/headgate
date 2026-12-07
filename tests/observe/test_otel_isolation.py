@@ -33,6 +33,15 @@ def test_the_core_never_imports_opentelemetry(monkeypatch: pytest.MonkeyPatch, m
     importlib.import_module(module)
 
 
+def test_a_client_is_built_without_opentelemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build a client with observers and middleware, whose check for an ``OpenTelemetryObserver`` imports nothing."""
+    _block_opentelemetry(monkeypatch)
+    headgate = importlib.import_module("headgate")
+    recorder = importlib.import_module("tests.support.events").Recorder()
+    headgate.Client(base_url="https://api.example.test", observers=(recorder,))
+    assert "headgate._otel" not in sys.modules
+
+
 def test_the_otel_module_names_the_extra_it_needs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Raise an ``ImportError`` that names the ``otel`` extra, chained to the missing module's."""
     _block_opentelemetry(monkeypatch)

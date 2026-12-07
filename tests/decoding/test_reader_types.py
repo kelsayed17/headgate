@@ -64,7 +64,7 @@ async def test_a_non_reader_expect_does_not_type_check(tmp_path: Path) -> None:
 
 
 async def test_stream_takes_no_expect(tmp_path: Path) -> None:
-    """Refuse ``expect=`` on a stream, which has no reader."""
+    """Refuse ``expect=`` on a stream, which has no reader: neither of its forms takes one."""
     code, out = await _check(
         tmp_path,
         """
@@ -73,7 +73,10 @@ async def test_stream_takes_no_expect(tmp_path: Path) -> None:
     )
 
     assert code != 0, out
-    assert out.count("unknown-argument") == 1, out
+    assert out.count("error[no-matching-overload]") == 1, out
+    forms = [line for line in out.splitlines() if line.startswith("info:   (self")]
+    assert len(forms) == len(("GET or HEAD", "with a body")), out
+    assert not [form for form in forms if "expect" in form], out
 
 
 async def test_a_reader_widens_through_expect_on(tmp_path: Path) -> None:

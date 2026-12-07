@@ -142,3 +142,81 @@ async def test_a_cache_it_could_not_keep_is_refused(
     """Refuse a path rule that matches every path, a method with a body, and a status hishel never stores."""
     with pytest.raises(ValueError, match=message):
         build(storage)
+
+
+@pytest.mark.parametrize("method", ["po\u017ft", "\u0131tem", "h\u0131ad"], ids=["long-s", "dotless-i", "head-ish"])
+async def test_a_method_is_folded_in_ascii_alone(storage: AsyncSqliteStorage, method: str) -> None:
+    """Upper-case a method's ASCII letters alone, as ``stream(method=)`` and ``RetryPolicy(methods=)`` do.
+
+    ``str.upper()`` made ``POST`` of a ``post`` spelt with U+017F, a long s, so the refusal named a method that was
+    not given. No letter outside ASCII upper-cases onto one of ``GET`` and ``HEAD``, so none was ever taken.
+    """
+    with pytest.raises(ValueError, match=rf"^methods= may name only GET and HEAD \(got {method}\): "):
+        HttpCache(storage=storage, ttl=None, methods={method})
+
+
+@pytest.mark.parametrize(
+    "methods",
+    [{"GTE"}, {"get", "Gte"}, {"OPTIONS"}, {"GTE", "POST"}],
+    ids=["typo", "beside-get", "options", "beside-post"],
+)
+async def test_a_method_no_client_sends_is_refused_for_that_reason(
+    storage: AsyncSqliteStorage, methods: set[str]
+) -> None:
+    """Refuse a method no client sends, a typo above all, saying so, as ``RetryPolicy(methods=)`` does.
+
+    It was refused with the reason for a method with a body: two requests with different bodies would share one entry.
+    """
+    unsent = sorted(method.upper() for method in methods if method.upper() not in {"GET", "POST"})
+    message = (
+        f"methods= may name only GET and HEAD (got {', '.join(unsent)}): no client sends such a method, so it would "
+        "match no request; a client sends DELETE, GET, HEAD, PATCH, POST, PUT and QUERY"
+    )
+    with pytest.raises(ValueError, match=rf"^{re.escape(message)}$"):
+        HttpCache(storage=storage, ttl=None, methods=methods)
+
+
+@pytest.mark.parametrize(
+    ("path", "instead"),
+    [("search?kind=full", ", so write 'search'"), ("/exports#top", ", so write '/exports'"), ("?q=1", "")],
+    ids=["query", "fragment", "query-alone"],
+)
+async def test_a_path_with_a_query_or_a_fragment_is_refused(
+    storage: AsyncSqliteStorage, path: str, instead: str
+) -> None:
+    """Refuse a path holding a ``?`` or a ``#``, as ``Route`` refuses one: a path is matched without its query.
+
+    It was taken, and matched no call. A ``?`` escaped inside a segment is ``%3F``, which is taken.
+    """
+    message = (
+        rf"^paths= takes path segments, such as '/exports', or a pattern \(got {re.escape(repr(path))}\): a path rule "
+        rf"matches a call's path, never its query or fragment{re.escape(instead)}$"
+    )
+    with pytest.raises(ValueError, match=message):
+        HttpCache(storage=storage, ttl=None, paths=[path])
+    assert caches_request(HttpCache(storage=storage, ttl=None, paths=["search%3Fkind"]), "GET", "/v1/search%3Fkind")
+
+
+@pytest.mark.parametrize(
+    ("paths", "message"),
+    [
+        (["/a", "/a/b"], "paths= holds '/a/b', which adds nothing: '/a' matches every path it does"),
+        (["/a/b", "/a"], "paths= holds '/a/b', which adds nothing: '/a' matches every path it does"),
+        (["/v1/a/b", "a"], "paths= holds '/v1/a/b', which adds nothing: 'a' matches every path it does"),
+        (["/a", "a/"], "paths= holds '/a' and 'a/', which match the same paths: keep one"),
+        (["/a", "/a"], "paths= holds '/a' and '/a', which match the same paths: keep one"),
+    ],
+    ids=["longer-after", "longer-before", "inside", "same-segments", "repeat"],
+)
+async def test_a_path_another_one_covers_is_refused(
+    storage: AsyncSqliteStorage, paths: list[str], message: str
+) -> None:
+    """Refuse a path another one covers, matching every path it does, as ``CallPolicy(routes=)`` refuses its like.
+
+    A request is cached when any of the paths matches, so such a path adds nothing, whichever comes first; it was
+    taken. Paths that only overlap are both kept, and a pattern beside them.
+    """
+    with pytest.raises(ValueError, match=rf"^{re.escape(message)}"):
+        HttpCache(storage=storage, ttl=None, paths=paths)
+    kept = HttpCache(storage=storage, ttl=None, paths=["/a/b", "/b/c", re.compile(r"/a/")])
+    assert kept.paths == ("/a/b", "/b/c", re.compile(r"/a/"))

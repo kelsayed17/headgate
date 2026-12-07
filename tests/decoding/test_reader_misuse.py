@@ -680,11 +680,36 @@ async def test_a_refuse_that_returns_a_coroutine_closes_it_unrun() -> None:
 
 def test_a_refusal_is_raised_as_an_upstream_status_error() -> None:
     """Refuse a ``kind`` that is no ``UpstreamStatusError``, which the client could not raise the refusal as."""
-    with pytest.raises(TypeError, match=r"^kind= takes an UpstreamStatusError subclass, such as AuthError .*\(got"):
+    with pytest.raises(
+        TypeError,
+        match=r"^kind= takes the UpstreamStatusError subclass .* \(got the class ValueError\): write kind=AuthError ",
+    ):
         RefusedError("no", kind=cast("Any", ValueError))
-    with pytest.raises(TypeError, match=r"^kind= takes an UpstreamStatusError subclass"):
+    with pytest.raises(TypeError, match=r"^kind= takes the UpstreamStatusError subclass .* \(got str\): write "):
         RefusedError("no", kind=cast("Any", "auth"))
     assert RefusedError("no", kind=UpstreamStatusError).kind is UpstreamStatusError
+
+
+def test_a_refusals_code_is_text() -> None:
+    """Refuse a ``code`` that is neither a ``str`` nor ``None``, which the error it becomes would carry as it is."""
+    with pytest.raises(TypeError, match=r"^code= takes the provider's own code as a str, or None .*\(got int\): "):
+        RefusedError("no", code=cast("Any", 42))
+    assert RefusedError("no", code="").code == ""
+
+
+@pytest.mark.parametrize("built", [{"kind": ValueError}, {"code": 42}], ids=["kind-of-another-class", "code-not-text"])
+async def test_a_refusal_built_wrong_in_a_refuse_hook_is_the_callers_bug(built: dict[str, object]) -> None:
+    """Raise the ``TypeError`` a ``RefusedError`` built wrong raises in ``refuse=`` as it is, not as the body's."""
+
+    def refuse(body: bytes) -> RefusedError:
+        del body
+        return RefusedError("no", **cast("Any", built))
+
+    read = body_reader(lambda body: body, refuse=refuse)
+    async with _client(httpx2.Response(200, content=b"x")) as client:
+        with pytest.raises(TypeError, match=r"^(kind|code)= takes ") as raised:
+            await client.get("x", expect=read)
+    assert is_reader_misuse(raised.value)
 
 
 async def test_a_response_check_that_returns_no_refusal_is_the_callers_bug() -> None:

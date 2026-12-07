@@ -83,7 +83,9 @@ def test_the_handle_reads_an_sdks_configuration_back() -> None:
         _Sdk(rate=Rate.per_second(7))
     [client] = net.clients
 
-    assert budget_for(client).rate == Rate.per_second(7)
+    budget = budget_for(client)
+    assert budget is not None
+    assert budget.rate == Rate.per_second(7)
 
 
 def _guarded(resolver: Resolver | None = None) -> Client:

@@ -24,8 +24,10 @@ import time_machine
 from headgate import CallOptions, CallPolicy, HttpCache, HttpOptions, Json, Rate, Raw, RequestOptions, as_bytes, as_json
 from headgate._client import Client
 from headgate.cache._transport import served_from_cache
+from headgate.curl import AsyncCurlTransport
 from headgate.testing import FakeTransport
 from tests.cache._helpers import CloseCountingStorage, series_rules, stamped_ttl, stub_client
+from tests.security._servers import serving
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
     from hishel import AsyncSqliteStorage
 
     from headgate import Next
+    from tests.security._servers import Answer, Seen
 
 _CLIENT_TTL = 3600.0
 _CALL_TTL = 99.0
@@ -234,6 +237,7 @@ class _Rewrites:
         pytest.param(_wrapped(b"q=1", {"Transfer-Encoding": "chunked"}), 3, id="chunked-body"),
         pytest.param(_wrapped(b"q=1", {"Content-Length": "3"}), 3, id="sized-body"),
         pytest.param(_in_memory(b"q=1"), 3, id="unframed-body-in-memory"),
+        pytest.param(_wrapped(b"q=1"), 3, id="unframed-body-in-a-stream"),
     ],
 )
 async def test_a_get_a_middleware_rewrites_is_cached_unless_it_carries_a_body(
@@ -241,8 +245,8 @@ async def test_a_get_a_middleware_rewrites_is_cached_unless_it_carries_a_body(
 ) -> None:
     """Cache a GET whose empty body a middleware wrapped, and keep one out that carries a body.
 
-    A wrapped stream is no body by itself: a body is one in memory that is not empty, or one a ``Content-Length`` above
-    0 or a ``Transfer-Encoding`` frames.
+    A wrapped stream is no body by itself: a body is one a ``Content-Length`` above 0 or a ``Transfer-Encoding`` frames,
+    or bytes the request holds, in memory or in a stream nothing frames, which the curl transport sends.
     """
     calls: list[str] = []
 
@@ -261,6 +265,36 @@ async def test_a_get_a_middleware_rewrites_is_cached_unless_it_carries_a_body(
 
     assert len(calls) == sends
     assert answers == [{"n": 1}] * 3 if sends == 1 else [{"n": n} for n in (1, 2, 3)]
+
+
+async def test_a_get_whose_unframed_stream_curl_sends_is_not_cached(storage: AsyncSqliteStorage) -> None:
+    """Keep a GET out of the cache when a middleware gives it a body in a stream that no header frames.
+
+    httpx2's own transports send none of such a body (HTTP/1.1 refuses it, HTTP/2 drops it), but curl frames it itself
+    and sends it whole: the answer to the first search was stored under the URL alone, and served to the second.
+    """
+    searches = iter((b"q=apples", b"q=oranges"))
+
+    def search(request: httpx2.Request) -> None:
+        request.stream = _Passed(request.stream, next(searches))
+
+    def echo(seen: Seen) -> Answer:
+        return 200, {}, b"found " + seen.body
+
+    async with serving(echo) as server:
+        client = Client(
+            base_url=server.url("/"),
+            policy=CallPolicy(cache=HttpCache(storage=storage, ttl=None), rate=Rate.per_second(1000)),
+            http=HttpOptions(transport=AsyncCurlTransport(impersonate="chrome")),
+            middleware=(_Rewrites(search),),
+        )
+        try:
+            found = [await client.get("/search", expect=as_bytes) for _ in range(2)]
+        finally:
+            await client.aclose()
+
+    assert found == [b"found q=apples", b"found q=oranges"]
+    assert [seen.body for seen in server.requests] == [b"q=apples", b"q=oranges"]
 
 
 class _QueryIntoBody:

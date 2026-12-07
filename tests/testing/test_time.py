@@ -883,7 +883,7 @@ def test_a_client_built_with_its_policy_off_ignores_a_shared_object_on_another_t
     shared, registry = RateBudget(Rate.per_second(1)), BreakerRegistry()
     with TestClock().install(), policy_disabled():
         client = Client(base_url="https://h.test", policy=CallPolicy(rate=shared, breaker=registry))
-    assert budget_for(client) is not shared
+    assert budget_for(client) is None
 
 
 def _deadline_client(clock: TestClock, reply: Callable[[httpx2.Request], Awaitable[httpx2.Response]]) -> Client:

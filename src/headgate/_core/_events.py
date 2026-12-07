@@ -50,6 +50,9 @@ __all__ = [
 #: Process-unique call ids, so an observer can group the events of one call among many concurrent ones.
 _CALL_IDS = itertools.count(1)
 
+#: What to write instead of a subclass of an event: headgate sends its own events and no other.
+_READ_EVENTS = "read the events headgate sends by their fields, in an observer's notify(event)"
+
 
 @final
 @sealed("read the CallInfo an event carries")
@@ -108,14 +111,14 @@ class CallEvent:
 
 
 @final
-@sealed("headgate sends its events, and an observer reads them by their fields")
+@sealed(_READ_EVENTS)
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CallStarted(CallEvent):
     """A call's request was built and is about to be sent."""
 
 
 @final
-@sealed("headgate sends its events, and an observer reads them by their fields")
+@sealed(_READ_EVENTS)
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AttemptFinished(CallEvent):
     """One send of the call finished: a response head arrived (``status_code``) or it raised (``error``, a type name).
@@ -131,7 +134,7 @@ class AttemptFinished(CallEvent):
 
 
 @final
-@sealed("headgate sends its events, and an observer reads them by their fields")
+@sealed(_READ_EVENTS)
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RetryScheduled(CallEvent):
     """The retry layer will send the call again after ``delay`` seconds, because of ``reason``."""
@@ -142,7 +145,7 @@ class RetryScheduled(CallEvent):
 
 
 @final
-@sealed("headgate sends its events, and an observer reads them by their fields")
+@sealed(_READ_EVENTS)
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RateLimited(CallEvent):
     """The call's rate budget held it back, or its response paused the budget, for ``delay`` seconds.
@@ -157,7 +160,7 @@ class RateLimited(CallEvent):
 
 
 @final
-@sealed("headgate sends its events, and an observer reads them by their fields")
+@sealed(_READ_EVENTS)
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CacheChecked(CallEvent):
     """The HTTP cache checked the call, or could not store its answer: ``outcome`` says which, and what it did."""
@@ -166,14 +169,15 @@ class CacheChecked(CallEvent):
 
 
 @final
-@sealed("headgate sends its events, and an observer reads them by their fields")
+@sealed(_READ_EVENTS)
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DeprecationNoticed(CallEvent):
-    """The call's response announced that its endpoint is deprecated (RFC 9745) or will be sunset (RFC 8594).
+    """The call's response announced its endpoint's deprecation (RFC 9745) or its sunset (RFC 8594), now or to come.
 
-    * ``deprecated``: the response carried a valid ``Deprecation`` header;
-    * ``deprecated_at``: the date it names (in the past: deprecated since then; in the future: deprecated from then),
-      or ``None`` for the older ``Deprecation: true`` and for a response with only a ``Sunset`` header;
+    * ``deprecated``: the endpoint is deprecated now: the response carried a valid ``Deprecation`` header naming no
+      date, or a date the client's wall clock has reached; ``False`` for a date to come, and for a ``Sunset`` alone;
+    * ``deprecated_at``: the date it names (in the past: deprecated since then; in the future: deprecated from then,
+      and not yet), or ``None`` for the older ``Deprecation: true`` and for a response with only a ``Sunset`` header;
     * ``sunset_at``: the ``Sunset`` date, after which the endpoint may stop answering, or ``None``;
     * ``link`` / ``sunset_link``: the ``Link`` targets with ``rel="deprecation"`` / ``rel="sunset"`` (where the
       provider documents the change), resolved against the request URL and with credentials redacted.
@@ -187,7 +191,7 @@ class DeprecationNoticed(CallEvent):
 
 
 @final
-@sealed("headgate sends its events, and an observer reads them by their fields")
+@sealed(_READ_EVENTS)
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CallFinished(CallEvent):
     """A call ended: with the final ``status_code``, or raising ``error`` (the ``ClientError`` type name).
@@ -202,7 +206,7 @@ class CallFinished(CallEvent):
 
 
 @final
-@sealed("headgate sends its events, and an observer reads them by their fields")
+@sealed(_READ_EVENTS)
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BreakerChanged:
     """An origin's circuit breaker moved from ``previous`` to ``state``; ``call`` is the call that moved it, if any."""

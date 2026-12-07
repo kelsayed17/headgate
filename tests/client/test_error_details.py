@@ -421,6 +421,8 @@ async def test_a_problem_detail_is_parsed_and_named_in_the_message() -> None:
     )
     assert str(error).endswith("— You do not have enough credit.: Your current balance is 30, but that costs 50.")
     assert "accounts" not in str(error), "the raw body is not repeated"
+    assert error.body is not None
+    assert error.body.startswith('{"type": "https://example.test/probs/out-of-credit"'), "but it is kept"
 
 
 async def test_a_problems_extensions_are_read_only_at_every_depth() -> None:

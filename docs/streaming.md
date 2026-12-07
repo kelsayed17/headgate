@@ -15,8 +15,13 @@ async with client.stream("exports/2026.csv") as stream:
 `client.stream(url, *, method="GET", **options)` sends the request when the block is entered and
 hands it a `Stream` once a 2xx head has arrived. Its options are `headgate.streaming.StreamOptions`: a verb's
 [per-call options](configuration.md#per-call-options), `retry=` and `follow_redirects=` included, but `cache_ttl=` and
-`max_response_bytes=`, since its body is never buffered. It runs through the same stack and failure ladder as a verb,
-except that:
+`max_response_bytes=`, since its body is never buffered. A GET or HEAD stream takes no `body=`, not even `None`, as
+`get()` takes none, nor an `idempotency_key=`, which a safe request has no use for, so its options are
+`headgate.streaming.EventOptions`, `StreamOptions` less the body and the key, and the type checker refuses both there
+too; `method="QUERY"` is the read with a body, and a body keyword (`json=`) on a GET stream is told to write it there.
+The stream is opened with `async with`:
+`async for` over `client.stream(...)`, or `await` of it, raises `TypeError` saying so. It runs through the same stack
+and failure ladder as a verb, except that:
 
 - **a 2xx is the only success.** There is no `expect=`; any other status raises before the block is entered, with a
   bounded head of its body in the error. A 3xx raises unless redirects are followed.
@@ -52,39 +57,68 @@ It decodes by the response's `charset`: one that is no text encoding (`base64`, 
 
 <!-- docs-test: check -->
 ```python
-async with client.events("feed") as stream:
-    async for event in stream.aiter_events():
-        handle(event.event, event.data)
-    resume_from = stream.last_event_id
+import asyncio
+import contextlib
 
-async with client.events("feed", last_event_id=resume_from) as stream:
-    ...
+from headgate import TransportError
+
+
+async def follow_feed() -> None:
+    resume_from, wait = None, 3.0
+    while True:
+        async with client.events("feed", last_event_id=resume_from) as stream:
+            with contextlib.suppress(TransportError):  # the connection dropped: resume after the last event read
+                async for event in stream.aiter_events():
+                    handle(event.event, event.data)
+            resume_from = stream.last_event_id
+            if stream.reconnect_after is not None:
+                wait = stream.reconnect_after
+        if stream.status_code == 204:
+            return  # the server said stop
+        await asyncio.sleep(wait)
 ```
 
 `client.events(url, ...)` is `stream()` of a GET with two defaults: it sends `Accept: text/event-stream` unless your
 `headers=` name an `Accept`, and each read has no time limit (`math.inf`) unless your `timeout=` sets `read`, since an
 event stream may be quiet for minutes. The deadline bounds opening it, as for any stream, and `asyncio.timeout` around
-the block bounds the whole of it. It takes every option `stream()` does but the body (its options are
-`headgate.streaming.EventOptions`), and `last_event_id=`, which `stream()` does not: a raw stream that needs the header
-sends it in `headers=`. A body keyword raises `TypeError`, since a GET has none: an event stream a POST opens is
-`stream(url, method="POST", body=..., headers={"Accept": "text/event-stream"})`, read with `aiter_events()`.
+the block bounds the whole of it. It takes every option `stream()` does but the body and the idempotency key (its
+options are `headgate.streaming.EventOptions`), and `last_event_id=`, which `stream()` does not: a raw stream that
+needs the header sends it in `headers=`. A body keyword raises `TypeError`, since a GET has none: an event stream a POST
+opens is `stream(url, method="POST", body=..., headers={"Accept": "text/event-stream"})`, read with `aiter_events()`.
+So does `idempotency_key=`, as on `get()`: a GET is safe, so a key means nothing on it.
 
 `aiter_events(max_event_size=1_048_576)` parses each event as soon as its blank line arrives, by the WHATWG grammar,
 into an `httpx2.ServerSentEvent`: `event`, `data` (multi-line joined), `id` and the `retry` its block named. The body is
 UTF-8 whatever its `charset` says, a leading byte order mark is skipped, and a block without data (an `event: ping`
 heartbeat, a `retry:` or `id:` alone) is not an event, so `event.data` is always what a `data:` field sent, as text:
 a flavor's `decode(event.data, Quote)` reads it into a type. A response
-that does not declare `text/event-stream` raises `ResponseParseError` at once; an event larger than `max_event_size`
-bytes (`None` for no limit) raises `ResponseTooLargeError`, however the body is cut into chunks. A comment is never part
-of an event, and is dropped as it arrives. The 1 MiB default is `headgate.streaming.DEFAULT_MAX_EVENT_SIZE`.
+that does not declare `text/event-stream` raises `ResponseParseError` at once, but a 204, which has no events whatever
+its `Content-Type`; an event larger than `max_event_size` bytes (`None` for no limit) raises `ResponseTooLargeError`,
+however the body is cut into chunks. A comment is never part of an event, and is dropped as it arrives. The 1 MiB
+default is `headgate.streaming.DEFAULT_MAX_EVENT_SIZE`.
 
-`stream.last_event_id` is the id the server last set, `None` until it sets one and `""` once it resets it with an
-empty `id`. Pass it as `events(last_event_id=)` when re-opening, and the request carries `Last-Event-ID` (none when it
-is empty) so the server resumes after it, UTF-8 encoded, as the HTML standard sends it, since an id is any text.
-`stream.reconnect_after` is the reconnection time the server last set, in seconds like every other duration (the
-wire's `retry:` is in milliseconds), `None` until a `retry:` sets one: it holds across blocks, a `retry:` alone
-included, as a browser keeps it, while an event's own `retry` is only the field its block named, in milliseconds. A
-`retry:` past 2**63 - 1 is held at that. Wait that long before re-opening.
+The loop above follows a feed as a browser's `EventSource` does: it re-opens the stream whenever it ends, dropped or
+not, after the last event it read, and stops when the server answers 204. A failure to open it, which the client
+retries as it retries any call, raises from the `async with` and ends the loop.
+
+`stream.last_event_id` is the id to resume after: the one the server last set, or until it sets one, the
+`last_event_id=` the stream was opened with, as an `EventSource` keeps it across a reconnect, so a stream that drops
+before it sends an id still resumes where the one before it left off. It is `None` when neither set one (a `stream()`
+is opened with none) and `""` once the server resets it with an empty `id`. Pass it as `events(last_event_id=)` when
+re-opening, and the request carries `Last-Event-ID` (none when it is empty) so the server resumes after it, UTF-8
+encoded, as the HTML standard sends it, since an id is any text. Read it after the iteration, where a drop does not
+skip it: a drop raises `TransportError` out of the `async for`, and the loop reads the id after the `suppress` that
+catches it.
+
+`stream.reconnect_after` is the reconnection time this stream's last `retry:` set, in seconds like every other duration
+(the wire's `retry:` is in milliseconds), and `None` until one does. A `retry:` alone, in a block without data, sets it
+too, and it holds through the stream's later events until another replaces it, while an event's own `retry` is only
+the field its block named, in milliseconds. A `retry:` past 2**63 - 1 is held at that. A stream starts at `None`
+whatever an earlier one set, where an `EventSource` keeps one reconnection time across its reconnects, so the loop
+keeps the last one it read in `wait`, which starts at 3 seconds, and waits that long before re-opening.
+
+A 204 is the server saying stop, as the HTML standard has it: `events()` opens it as a stream without events, so the
+block ends cleanly, and the loop returns on its `status_code`.
 
 For an event stream that is short and bounded, the buffered `as_events` reader returns every event in a body, parsed
 the same way (see [responses](responses.md#readers)).

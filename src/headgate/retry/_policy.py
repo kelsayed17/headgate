@@ -56,6 +56,7 @@ __all__ = [
     "RETRY_POLICY",
     "RETRY_STATUSES",
     "SEND_ONCE",
+    "SENT_METHODS",
     "UNRETRYABLE_ERRORS",
     "Backoff",
     "Hedge",
@@ -124,7 +125,7 @@ _UNMEANT: Final = (
 _UNHEDGEABLE_METHODS: Final = frozenset({"POST", "PATCH"})
 
 #: Every method a client sends, the ones ``headgate.Method`` names: the idempotent ones, and POST and PATCH.
-_SENT_METHODS: Final = IDEMPOTENT_METHODS | _UNHEDGEABLE_METHODS
+SENT_METHODS: Final = IDEMPOTENT_METHODS | _UNHEDGEABLE_METHODS
 
 #: The largest exponent the backoff raises 2 to. ``2.0 ** 1024`` overflows a float, so a budget of more than 1023
 #: retries would otherwise raise ``OverflowError`` instead of waiting; the clamp leaves every smaller exponent exact.
@@ -355,7 +356,7 @@ def _refuse_unmeant(statuses: Collection[int]) -> None:
 
 
 def _refuse_unsent(methods: Collection[str]) -> None:
-    """Refuse a method among *methods*, in any case, that no client sends (:data:`_SENT_METHODS`), so none matches.
+    """Refuse a method among *methods*, in any case, that no client sends (:data:`SENT_METHODS`), so none matches.
 
     Case is ASCII's alone: ``str.upper()`` makes ``POST`` of a ``post`` spelt with U+017F, a long s, which no client
     sends.
@@ -364,7 +365,7 @@ def _refuse_unsent(methods: Collection[str]) -> None:
     """
     unsent = next((method for method in sorted(methods) if not _sent(method)), None)
     if unsent is not None:  # an empty name is one no client sends too
-        names = sorted(_SENT_METHODS)
+        names = sorted(SENT_METHODS)
         msg = (
             f"methods= takes the methods a client sends: {', '.join(names[:-1])} and {names[-1]} (got {unsent!r}), "
             "which no request it sends would match"
@@ -373,8 +374,8 @@ def _refuse_unsent(methods: Collection[str]) -> None:
 
 
 def _sent(method: str) -> bool:
-    """Return whether *method*, in ASCII and any case, is one a client sends (:data:`_SENT_METHODS`)."""
-    return method.isascii() and method.upper() in _SENT_METHODS
+    """Return whether *method*, in ASCII and any case, is one a client sends (:data:`SENT_METHODS`)."""
+    return method.isascii() and method.upper() in SENT_METHODS
 
 
 def backoff_delay(backoff: Backoff, retry: int, draw: float) -> float:

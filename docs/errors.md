@@ -59,7 +59,7 @@ names.
 
 | Attribute | Meaning |
 | --- | --- |
-| `source` | the host of the client's `base_url`; it also prefixes the message, `[api.catalog.example] ...` |
+| `source` | who failed, which also prefixes the message, `[api.catalog.example] ...`: for a failure of the call, the host of the client's `base_url`, with its port when that is not the scheme's default (`api.catalog.example:8443`); for a failure of the auth's own work, the auth's class name (`[ShopTokenAuth] ...`): a request it sends of its own (a `CachedTokenAuth` mint's hop, an `Auth.own_request`), the token response it reads, or a token or a rotated credential it refuses; `None` on an error your own code raised without one |
 | `method`, `url` | the request line of the call, the URL as the call gave it, with credentials redacted and cut to 300 characters |
 | `request_id` | the upstream's request id, from the first of `HttpOptions.request_id_headers` the response carried |
 | `attempts` | how many sends the call made, retries and followed redirects included |
@@ -79,9 +79,11 @@ quote it when you contact the provider.
 - `status_code`: the status the wire sent, never invented. A refusal written in a 200 body carries 200, and the rate
   budget's own refusal, which no response answered, carries `None`, so code that orders it (`>=`) narrows it first;
 - `code`: the provider's own code, where a reader's `RefusedError` named one;
+- `body`: a bounded, single-line snippet of the body, which is usually the diagnosis, or `None` for a blank one. The
+  message ends with it;
 - `problem`: the RFC 9457 problem detail, when the body was `application/problem+json` (`type`, `title`, `status`,
-  `detail`, `instance`, and `extensions` read-only at any depth). The message then quotes its title and detail;
-- otherwise the message ends with a bounded, single-line snippet of the body, which is usually the diagnosis.
+  `detail`, `instance`, and `extensions` read-only at any depth). When it names a title or a detail, the message ends
+  with those instead of the body.
 
 `ResponseParseError` adds `status_code` and `content_type`, and its message names the reader's diagnosis, bounded. A
 codec's reader never quotes an input value or key there; a hand-written reader's own exception text (a `ValueError`

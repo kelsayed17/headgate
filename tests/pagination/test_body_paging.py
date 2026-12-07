@@ -751,17 +751,40 @@ def test_a_body_offset_takes_a_page_size_of_one() -> None:
     )
 
 
-#: A fixed idempotency key, as a call option and as a header.
-_FIXED_KEYS: Final[list[CallOptions]] = [{"idempotency_key": "k"}, {"headers": {"idempotency-key": "k"}}]
-
-
-@pytest.mark.parametrize("options", _FIXED_KEYS, ids=["idempotency-key", "header"])
-def test_a_walk_of_posts_refuses_one_idempotency_key_for_every_page(options: CallOptions) -> None:
-    """Refuse a fixed idempotency key on a walk of POSTs: the server would replay the first page for every other."""
+def test_a_walk_of_posts_refuses_one_idempotency_key_for_every_page() -> None:
+    """Refuse a fixed idempotency key in ``headers=`` on a walk of POSTs: the server would replay the first page."""
     first = Query(kind="a", limit=2)
     message = r"^an idempotency key would be sent with every page's body; a walk of POSTs takes none$"
     with pytest.raises(ValueError, match=message):
-        _Api(_by_body_cursor).client().paginate("search", payload=first, pager=QUERY_CURSOR, **options)
+        _Api(_by_body_cursor).client().paginate(
+            "search", payload=first, pager=QUERY_CURSOR, headers={"idempotency-key": "k"}
+        )
+
+
+@pytest.mark.parametrize("posts", [False, True], ids=["gets", "posts"])
+def test_a_walk_takes_no_idempotency_key(*, posts: bool) -> None:
+    """Refuse ``idempotency_key=`` on a walk, unsent, as the type checker does: no page of one can carry it.
+
+    A walk of GETs sent the key on every page, where it means nothing, and a walk of POSTs refused it with
+    ``ValueError``, where a keyword a walk never takes is a ``TypeError``.
+    """
+    api = _Api(_by_body_cursor if posts else _by_param_cursor)
+    key = cast("dict[str, Any]", {"idempotency_key": "k"})
+    message = (
+        r"^paginate\(\) got an unexpected keyword argument 'idempotency_key': a GET page is safe, so a key means "
+        r"nothing on it, and one key on every POST page's body would have the server replay the first page's answer; "
+        r"each POST page gets a fresh key of its own from IdempotencyKeys$"
+    )
+
+    def walk() -> object:
+        if posts:
+            return api.client().paginate("search", payload=Query(kind="a", limit=2), pager=QUERY_CURSOR, **key)
+        return api.client().paginate("search", pager=QUERY_PARAM_CURSOR, **key)
+
+    with pytest.raises(TypeError, match=message):
+        walk()
+
+    assert api.sent == []
 
 
 def test_a_walk_of_posts_refuses_a_fixed_key_in_the_configured_idempotency_header() -> None:
@@ -1010,7 +1033,11 @@ class _WrittenPostsLater(_PostsLater, WritingPager[Item, Page, Query]):
 @pytest.mark.parametrize(
     ("pages", "options", "message"),
     [
-        (_WrittenPostsLater(), {"idempotency_key": "k"}, "idempotency key would be sent with every page's body"),
+        (
+            _WrittenPostsLater(),
+            {"headers": {"idempotency-key": "k"}},
+            "idempotency key would be sent with every page's body",
+        ),
     ],
     ids=["fixed-key"],
 )

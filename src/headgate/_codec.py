@@ -13,7 +13,6 @@ the promises theirs keep: strict types, unknown fields ignored, malformed bytes 
 the input.
 """
 
-import re
 from collections.abc import Callable, Coroutine
 from contextvars import ContextVar
 from typing import Annotated, Final, ForwardRef, Literal, Protocol, cast, get_args, get_origin, runtime_checkable
@@ -58,11 +57,13 @@ class Codec(Protocol):
     Each member is synchronous, as is each function ``decoder`` and ``encoder`` build: a reader and a writer call them
     and never await. A member that breaks this protocol raises ``TypeError`` naming it, never ``ResponseParseError`` or
     an option the caller did not write: a ``decoder`` or an ``encoder`` that is async, returns no function (a forgotten
-    ``return``, or a model class in its place, such as the type it was asked for) or returns an async one, where the
-    reader or the writer is built; a ``media_type`` that is empty, is not ``type/subtype`` or no header can carry,
-    where the writer is built; an encoder's function that writes anything but ``bytes``, when the writer is called; and
-    a ``describe`` that raises or returns anything but a ``str``, at the first error it describes, which a call raises
-    as it is.
+    ``return``, or a model class in its place, such as the type it was asked for, and for a ``decoder`` a builtin class
+    whose call does not read bytes as its value, such as ``str``: ``str(b"{}")`` is ``"b'{}'"``) or returns an async
+    one, where the reader or the writer is built; a ``media_type`` that is not a ``str``, where the writer is built; an
+    encoder's function that writes anything but ``bytes``, when the writer is called; and a ``describe`` that raises or
+    returns anything but a ``str``, at the first error it describes, which a call raises as it is. A ``media_type``
+    that is empty, is not ``type/subtype`` or no header can carry raises ``ValueError`` where the writer is built, as an
+    :class:`~headgate.EncodedBody`'s ``content_type`` does.
     """
 
     @property
@@ -93,9 +94,6 @@ _CODEC_WANTED: Final = "a Codec, such as headgate.msgspec.CODEC"
 
 #: What a codec's ``errors`` holds, as ``except`` takes it, for the refusal of anything else.
 _ERRORS_WANTED: Final = "an exception class, or a tuple of them, such as (ValueError, KeyError)"
-
-#: A media type: a ``type/subtype`` pair of RFC 9110 tokens, with any parameters.
-MEDIA_TYPE: Final = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+/[!#$%&'*+\-.^_`|~0-9A-Za-z]+(\s*;.*)?")
 
 #: How the call that asks a codec's member for a decoder or an encoder is spelled, ``{}`` standing for the type, so a
 #: flavor's refusal of a type's name says what to write in that call. Unset for a member called as it is.
@@ -154,6 +152,10 @@ def _refuse_coroutine(member: str, made: object) -> None:
         raise reader_misuse(msg) from None
 
 
+#: What a refusal of a class in the place of a codec's function says to return instead.
+_NOT_THE_TYPE: Final = "return the function the library builds for the type, not the type itself"
+
+
 def _built(called: str, made: object, wanted: str) -> None:
     """Refuse *made*, what a codec's member returned when *called*, unless it is a synchronous function: *wanted*.
 
@@ -169,27 +171,44 @@ def _built(called: str, made: object, wanted: str) -> None:
         msg = f"{called} returns {wanted} (got {named(made)})"
         raise TypeError(msg)
     if is_model_class(get_origin(made) or made):
-        msg = (
-            f"{called} returns {wanted} (got {named(made)}, a model class, which takes its fields): return the "
-            "function the library builds for the type, not the type itself"
-        )
+        msg = f"{called} returns {wanted} (got {named(made)}, a model class, which takes its fields): {_NOT_THE_TYPE}"
         raise TypeError(msg)
     if (got := async_kind(made)) is not None:
         msg = f"{called} returns {wanted} (got {got}): {_SYNCHRONOUS}"
         raise TypeError(msg)
 
 
+#: What a codec's ``decoder`` returns, as a refusal words it.
+_DECODES: Final = "a function of the body's bytes"
+
+#: The builtin classes whose call reads bytes as its value: ``bytes(b"42")`` and its views are ``b"42"``, and
+#: ``int(b"42")`` is ``42`` and ``float(b"42")`` ``42.0``, the number the bytes spell, as a text codec reads one.
+_READS_BYTES: Final = frozenset({bytes, bytearray, memoryview, int, float})
+
+
 def _decoder[T](codec: Codec, type_: TypeForm[T], asked_by: str | None = None) -> Callable[[bytes], T]:
     """Return *codec*'s decoder for *type_*, refusing what is no synchronous function of the bytes (:func:`_built`).
 
     *asked_by* spells the call it is built for, which a flavor's refusal of a type's name says to write in.
+
+    :raises TypeError: as :func:`_built` says, and for a builtin class, or one parametrized (``list[int]``), whose
+        call does not read bytes as its value, which every body was handed to: ``str(b"{}")`` is ``"b'{}'"``,
+        ``list(b"ab")`` is ``[97, 98]``. One that does (:data:`_READS_BYTES`) is taken.
     """
     token = _ASKED_BY.set(asked_by)
     try:
         decode = codec.decoder(type_)
     finally:
         _ASKED_BY.reset(token)
-    _built(f"{type(codec).__name__}.decoder({type_text(type_)})", decode, "a function of the body's bytes")
+    called = f"{type(codec).__name__}.decoder({type_text(type_)})"
+    _built(called, decode, _DECODES)
+    kind = get_origin(decode) or decode
+    if isinstance(kind, type) and kind.__module__ == "builtins" and kind not in _READS_BYTES:
+        msg = (
+            f"{called} returns {_DECODES} (got {named(decode)}, a builtin class whose call does not read the bytes as "
+            f"its value): {_NOT_THE_TYPE}"
+        )
+        raise TypeError(msg)
     return decode
 
 
@@ -346,15 +365,12 @@ def writer_for[T](codec: Codec, type_: TypeForm[T]) -> Writer[T]:
     :raises TypeError: for a *codec* that is not a :class:`Codec`, or whose ``encoder`` breaks the protocol, naming it,
         and a ``media_type`` that is not a ``str``.
     :raises ValueError: for a ``media_type`` that is empty or blank, that no header can carry (a line break, a NUL, or
-        a character outside ASCII), or that is not ``type/subtype``, with any parameters, as ``check_codec`` asks.
+        a character outside ASCII), or that is not ``type/subtype``, with any parameters, as an ``EncodedBody`` and
+        ``check_codec`` refuse it.
     """
     check_is_codec(codec)
     media_type = codec.media_type
-    member = f"{type(codec).__name__}.media_type"
-    check_content_type(member, media_type)
-    if not MEDIA_TYPE.fullmatch(media_type):
-        msg = f"{member} takes a media type, a type/subtype such as 'application/json' (got {media_type!r})"
-        raise ValueError(msg)
+    check_content_type(f"{type(codec).__name__}.media_type", media_type)
     encode = _encoder(codec, type_, "writer_for(..., {})")
 
     def _write(value: T, /) -> EncodedBody:

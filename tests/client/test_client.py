@@ -9,8 +9,11 @@ The declared-response pipeline (response check, declared answers, the status lad
 from __future__ import annotations
 
 import dataclasses
+import functools
+import gc
 import inspect
 import json
+import re
 from contextlib import AbstractAsyncContextManager
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, cast, override
@@ -51,7 +54,7 @@ from tests.support.breakers import failures
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Generator
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
 
     from pytest_httpx2 import HTTPXMock
 
@@ -792,6 +795,81 @@ async def test_the_host_check_runs_before_a_declared_answer() -> None:
         await client.post("x", expect=Expect(reader(_Value)).on(httpx2.codes.BAD_REQUEST, declared_reader))
     assert ei.value.status_code == httpx2.codes.BAD_REQUEST
     assert seen == []
+
+
+async def _checks_later(resp: httpx2.Response) -> RefusedError | None:
+    """Refuse nothing, later: an ``async def`` check, which no client awaits."""
+    del resp
+    return None
+
+
+#: The coroutines :func:`_hands_on_a_check` made, to tell whether the client closed them.
+_MADE: list[Coroutine[object, object, RefusedError | None]] = []
+
+
+def _hands_on_a_check(resp: httpx2.Response) -> Coroutine[object, object, RefusedError | None]:
+    """Return what :func:`_checks_later` returns, unawaited, as a plain ``def`` that calls an ``async def`` does."""
+    _MADE.append(_checks_later(resp))
+    return _MADE[-1]
+
+
+class _ChecksLater:
+    """A check whose ``__call__`` is an ``async def``, which no client awaits."""
+
+    async def __call__(self, resp: httpx2.Response) -> RefusedError | None:
+        del resp
+        return None
+
+
+@pytest.mark.parametrize(
+    ("check", "name"),
+    [
+        (_checks_later, "_checks_later"),
+        (functools.partial(_checks_later), "partial(_checks_later)"),
+        (_ChecksLater(), "_ChecksLater"),
+    ],
+    ids=["async-def", "partial", "async-call"],
+)
+def test_an_async_response_check_is_refused_where_the_options_are_built(check: object, name: str) -> None:
+    """Refuse an ``async def`` check, a partial of one, or one whose ``__call__`` is, where ``HttpOptions`` is built.
+
+    The client calls the check without awaiting it, so it was taken, and every call failed at its first response.
+    """
+    message = (
+        rf"^response_check= takes a function of the response, or None \(got {re.escape(name)}, which is async\): the "
+        r"client calls it without awaiting, so write def check\(response\)$"
+    )
+    with pytest.raises(TypeError, match=message):
+        HttpOptions(response_check=cast("ResponseCheck", check), follow_redirects=False)
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("streamed", [False, True], ids=["verb", "stream"])
+async def test_a_response_check_that_returns_a_coroutine_closes_it_unrun(*, streamed: bool) -> None:
+    """Close the coroutine a plain check hands on when the call refuses it, a verb's or a stream's: nothing awaits it.
+
+    It was refused, and left open, so Python still warned that it was never awaited.
+    """
+    _MADE.clear()
+    client = _serving(
+        httpx2.Response(httpx2.codes.OK, content=b"{}"),
+        follow_redirects=False,
+        response_check=cast("ResponseCheck", _hands_on_a_check),
+    )
+
+    async def call() -> None:
+        if streamed:
+            async with client.stream("x"):
+                pass
+        else:
+            await client.get("x", expect=as_bytes)
+
+    message = r"^response_check= returns a RefusedError, or None to accept the response \(got coroutine\)$"
+    with pytest.raises(TypeError, match=message):
+        await call()
+
+    assert all(inspect.getcoroutinestate(made) == inspect.CORO_CLOSED for made in _MADE)
+    gc.collect()
 
 
 def test_a_response_check_requires_no_redirects() -> None:

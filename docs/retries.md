@@ -154,7 +154,12 @@ PATCH refuses a hedge when it is constructed.
 
 A POST is safe to retry once the server can recognize a re-send. `CallPolicy(idempotency=IdempotencyKeys())`
 stamps a fresh key on every POST and PATCH, under `Idempotency-Key` by default (`IdempotencyKeys(header=...,
-factory=...)` changes either). A call can pass its own with `idempotency_key=`, and a key set in `headers=` is kept.
+factory=...)` changes either). A call can pass its own with `idempotency_key=`, sent in place of the fresh key and of
+the key's header in a view's or the client's headers, and a key set in the call's `headers=` is kept. Both at once,
+`idempotency_key=` beside the key's header in the call's `headers=`, raise `ValueError` naming both: one was dropped.
+Every method but a GET and a HEAD takes one (a POST, PUT, PATCH, DELETE or QUERY, a verb's or a stream's); a GET or a
+HEAD is safe, so a key means nothing on it, and `idempotency_key=` there raises `TypeError` naming the method, as it
+does on `events()` and a walk.
 An empty or blank key is no key: `idempotency_key=` or a factory giving one raises `ValueError`, and one in `headers=`
 does not make the request retryable. A factory returns the key as a `str`; anything else raises `TypeError`.
 The key is stamped once per call, before the retry layer, so every attempt carries the same one, and a keyed request is

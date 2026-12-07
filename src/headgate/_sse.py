@@ -77,8 +77,12 @@ class EventParser:
         "retry",
     )
 
-    def __init__(self, max_event_size: int | None = None) -> None:
-        """Parse events of at most *max_event_size* bytes, or of any size for ``None``."""
+    def __init__(self, max_event_size: int | None = None, *, last_event_id: str | None = None) -> None:
+        """Parse events of at most *max_event_size* bytes, or of any size for ``None``, after *last_event_id*.
+
+        *last_event_id* is the id a stream resumed after, which a browser's ``EventSource`` keeps until the server sends
+        another: the last event ID it starts at, and the id of each event before the server's first.
+        """
         self._max_event_size = max_event_size
         self._line = bytearray()
         self._after_cr = False
@@ -87,10 +91,10 @@ class EventParser:
         self._size = 0
         self._type = ""
         self._data: list[str] = []
-        self._id: str | None = None
+        self._id = last_event_id
         self._retry: int | None = None
-        #: The last event ID as of the last block ended (``""`` once the server reset it), ``None`` before any id.
-        self.last_event_id: str | None = None
+        #: The last event ID as of the last block ended (``""`` once the server reset it), *last_event_id* before any.
+        self.last_event_id = last_event_id
         #: The reconnection time in milliseconds the last valid ``retry:`` set, as its line ended; ``None`` before one.
         self.retry: int | None = None
 

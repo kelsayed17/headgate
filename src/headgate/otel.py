@@ -18,6 +18,11 @@ runs once per attempt, inside the retry layer, and writes the span's W3C Trace C
 re-send. While an attempt is in flight the span is the current span, so spans started below it (a physical-request
 instrumentation, a transport's own) are its children.
 
+Either half alone half-works, so ``Client()`` raises ``ValueError`` for an instance in ``observers=`` or in
+``middleware=`` alone, naming the place it is missing from: the same instance goes in both. For spans that send no
+trace context to the server, pass ``propagator=CompositePropagator([])``; for the caller's context sent on with no
+spans of the client's own, ``tracer_provider=NoOpTracerProvider()``.
+
 **Attributes** (copied from the stable HTTP semantic conventions; there is no ``opentelemetry-semantic-conventions``
 dependency): ``http.request.method`` (``_OTHER`` plus ``http.request.method_original`` for a non-standard method),
 ``server.address``, ``server.port``, ``url.full`` (with credentials redacted: userinfo, secret query values),

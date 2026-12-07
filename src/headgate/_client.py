@@ -31,7 +31,7 @@ import contextlib
 import copy
 import functools
 import math
-from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from string.templatelib import Template
@@ -137,6 +137,7 @@ from headgate._stack import (
     UnmatchedRequestError,
     build_http_client,
     build_transport_stack,
+    check_halves,
 )
 from headgate._url import CallUrl, render_path, route_template, sanitize_url, with_query_pairs, without_query_names
 from headgate._view import KEEP, ROOT_DEFAULTS, VIEW_KEYS, ViewOptions
@@ -175,10 +176,10 @@ from headgate.retry._policy import (
     repeatable,
 )
 from headgate.streaming import Stream
-from headgate.streaming._stream import OpenStream
+from headgate.streaming._stream import Opener, OpenStream
 from headgate.timing import Clock, current_timing, timing_override
 
-__all__ = ["Built", "Client", "Method", "built_with"]
+__all__ = ["Built", "Client", "Method", "built_with", "call_url_text"]
 
 type Method = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "QUERY"]
 """The HTTP methods a client sends: one verb each, and :meth:`Client.stream`'s ``method``."""
@@ -211,21 +212,45 @@ _REPORTED = "headgate.reported"
 #: the call's own ``headers=`` reach that origin and trusted ones only (see :class:`~headgate._core.ExplicitHeaders`).
 _WALK_ORIGIN = ContextVar[httpx2.Origin | None]("headgate_walk_origin", default=None)
 
-#: What ``get()`` and ``head()`` say of a body keyword: neither method takes one, and ``query()`` is the read that does.
+#: Why a GET or a HEAD takes no idempotency key, for its refusal: ``get()``'s and ``head()``'s, and a stream's.
+_SAFE_KEY: Final = (
+    "a {method} is safe: sending it again changes nothing, so a key means nothing on it; leave idempotency_key= out"
+)
+
+#: What ``get()`` and ``head()`` say of a body keyword: neither method takes one, and ``query()`` is the read that does;
+#: and of ``idempotency_key=``, which neither takes either.
 _NO_BODY_HINTS: Final = {
-    method: dict.fromkeys(
-        ("body", *BODY_HINTS),
-        f"a {method} has no body, and the cache does not key one: use query(), the safe read with a body",
-    )
+    method: {
+        **dict.fromkeys(
+            ("body", *BODY_HINTS),
+            f"a {method} has no body, and the cache does not key one: use query(), the safe read with a body",
+        ),
+        "idempotency_key": _SAFE_KEY.format(method=method),
+    }
     for method in ("GET", "HEAD")
 }
 
-#: What ``events()`` says of a body keyword: it opens a GET, and an event stream a POST opens is a ``stream()``.
-_EVENT_HINTS: Final = dict.fromkeys(
-    ("body", *BODY_HINTS),
-    "events() opens a GET, which has no body; for an event stream a POST opens, write stream(url, method='POST', "
-    "body=...) and read its aiter_events()",
+#: Why a GET or HEAD ``stream()`` takes no body: what its ``body=`` and its body keywords are told.
+_NO_STREAM_BODY: Final = (
+    "a {method} has no body, and the cache does not key one: use method='QUERY', the safe read with a body"
 )
+
+#: What a GET or HEAD ``stream()`` says of a body keyword: the read with a body, and how a body is written.
+_NO_BODY_STREAM_HINTS: Final = {
+    method: {keyword: f"{_NO_STREAM_BODY.format(method=method)}, and {hint}" for keyword, hint in BODY_HINTS.items()}
+    for method in ("GET", "HEAD")
+}
+
+#: What ``events()`` says of a body keyword: it opens a GET, and an event stream a POST opens is a ``stream()``; and of
+#: ``idempotency_key=``, which a GET takes none of, as ``get()`` says.
+_EVENT_HINTS: Final = {
+    **dict.fromkeys(
+        ("body", *BODY_HINTS),
+        "events() opens a GET, which has no body; for an event stream a POST opens, write stream(url, method='POST', "
+        "body=...) and read its aiter_events()",
+    ),
+    "idempotency_key": f"events() opens a GET, and {_SAFE_KEY.format(method='GET')}",
+}
 
 #: What a verb with a body says of a body keyword, and of ``cache_ttl=``, which only a read takes.
 _BODY_VERB_HINTS: Final = {
@@ -233,9 +258,26 @@ _BODY_VERB_HINTS: Final = {
     "cache_ttl": "a cache stores only GETs and HEADs, so a verb with a body is never cached: leave cache_ttl= out",
 }
 
-#: What ``paginate`` says of a body keyword: a walk's body is the raw value its pager rewrites, ``payload=``.
+#: What ``paginate`` says of a body keyword: a walk's body is the raw value its pager rewrites, ``payload=``; of
+#: ``idempotency_key=``, which no page of a walk can carry; and of the keywords it took before: ``limit=``, its page
+#: budget, ``expect=``, the reader its pager now carries, and ``pages=``, its pager.
 _WALK_BODY = "a walk's body is payload=, the value its pager rewrites for each page"
-_WALK_HINTS = dict.fromkeys(("body", "json", "data", "content", "files", "query"), _WALK_BODY)
+_WALK_HINTS = {
+    **dict.fromkeys(("body", "json", "data", "content", "files", "query"), _WALK_BODY),
+    "idempotency_key": (
+        "a GET page is safe, so a key means nothing on it, and one key on every POST page's body would have the server "
+        "replay the first page's answer; each POST page gets a fresh key of its own from IdempotencyKeys"
+    ),
+    "limit": (
+        "a walk's page budget is max_pages=, and on_limit='stop' ends the walk there without raising; an API's own "
+        "limit goes in params="
+    ),
+    "expect": (
+        "a walk's reader is its pager's, which reads every page: pass it first, as in Cursor(reader(Page), items=..., "
+        "next=..., param=...)"
+    ),
+    "pages": "a walk's pager is pager=, as in pager=Cursor(reader(Page), items=..., next=..., param=...)",
+}
 
 #: Why a walk's page with a body refuses ``cache_ttl=``.
 _UNCACHED_PAGE = (
@@ -319,8 +361,9 @@ class Client:
     """An HTTP API client, configured through ``__init__``, which builds the transport stack once.
 
     An SDK holds one rather than inheriting from it (``self._http = Client(...)``), and calls its verbs; subclassing
-    it raises ``TypeError``. Every :class:`~headgate.ClientError` it raises names its ``base_url``'s host as
-    its ``source``.
+    it raises ``TypeError``. Every :class:`~headgate.ClientError` it raises names who failed as its ``source``: for a
+    failure of the call, its ``base_url``'s host, with a port that is not the scheme's default; for a failure of the
+    auth's own work, the auth's class name.
 
     **Failure policy.** Every verb takes the call's declared responses as ``expect=`` and returns what the matching
     reader read, or raises a :class:`~headgate.ClientError` subtype:
@@ -342,27 +385,32 @@ class Client:
     :meth:`Expect.on <headgate.Expect.on>` and comes back as its own wire type.
 
     **Per-call options** are :class:`~headgate.RequestOptions`, and for the reads :meth:`get` and :meth:`head`
-    :class:`~headgate.CallOptions`. An option left out takes the view's, the route's or the client's, and ``None`` is
-    off: ``retry=None`` sends once and never re-sends (a POST or PATCH is already re-sent only when that is safe, see
-    :class:`~headgate.RetryPolicy`), and ``retry=RetryPolicy(...)`` replaces the policy for the call.
-    ``follow_redirects=False`` makes a redirect raise as its 3xx. A read's ``cache_ttl=`` (a ``CallOptions`` key, which
-    no verb with a body takes) sets this response's cache lifetime, ``None`` for none. A keyword no option names raises
-    ``TypeError`` before anything is sent.
-    :meth:`with_options` makes a view whose calls take other defaults for headers, timeouts, deadline, retry and
-    redirects.
+    :class:`~headgate.CallOptions`. An option left out takes the view's, the route's or the client's. ``None`` turns
+    off an option that can be off: ``retry=None`` sends once and never re-sends (a POST or PATCH is already re-sent
+    only when that is safe, see :class:`~headgate.RetryPolicy`), ``deadline=None`` sets no deadline, a read's
+    ``cache_ttl=None`` no cache lifetime, ``params=None`` and ``body=None`` add none; ``headers=``, ``timeout=``,
+    ``follow_redirects=``, ``max_response_bytes=`` and ``idempotency_key=`` cannot be off, and refuse ``None`` with
+    ``TypeError`` saying to leave the option out to inherit. ``retry=RetryPolicy(...)`` replaces the policy for the
+    call, and ``follow_redirects=False`` makes a redirect raise as its 3xx. A read's ``cache_ttl=`` (a ``CallOptions``
+    key, which no verb with a body takes) sets this response's cache lifetime. ``idempotency_key=`` is a
+    ``RequestOptions`` key: a GET or a HEAD, which is safe, takes none. A keyword no option names raises ``TypeError``
+    before anything is sent. :meth:`with_options` makes a view whose calls take other defaults for headers, timeouts,
+    deadline, retry and redirects.
 
-    **URLs.** A t-string URL (``t"series/{series_id}"``) is rendered with every interpolation escaped as one path
-    segment (``/``, ``?``, ``#`` and whitespace percent-encoded, and a value of only dots too, which httpx2 would
-    resolve), and an empty value, which no segment can be, raises ``ValueError``: that is a programming error at the
-    call site. Its template is the
-    call's ``CallInfo.template`` in events. An absolute ``httpx2.URL`` is passed through verbatim, so a paginator can
-    forward a cursor URL from a response body; a ``str`` is passed through the same way, since only a t-string is
-    escaped. A relative ``httpx2.URL`` raises ``TypeError``, since its only use would be to skip escaping, and so does
-    a URL of any other kind. A computed ``str``, such as an f-string, does not type-check under a checker that enforces
-    ``LiteralString`` (ty, pyright), because it skipped escaping; at runtime it is sent as written. A URL httpx2 cannot
-    parse raises the root ``ClientError``, since such a URL often comes from the wire rather than the code; a redirect
-    to one is the host's failure, a ``TransportError``. Every message names a URL redacted and cut to a few hundred
-    characters.
+    **URLs.** A call's URL is a path, joined onto ``base_url``, or an absolute http or https URL. A t-string URL
+    (``t"series/{series_id}"``) is rendered with every interpolation escaped as one path segment (``/``, ``?``, ``#``
+    and whitespace percent-encoded, and a value of only dots too, which httpx2 would resolve), and an empty value, which
+    no segment can be, raises ``ValueError``: that is a programming error at the call site. Its template is the call's
+    ``CallInfo.template`` in events. An absolute ``httpx2.URL`` is passed through verbatim, so a paginator can forward a
+    cursor URL from a response body; a ``str`` is passed through the same way, since only a t-string is escaped. A
+    relative ``httpx2.URL`` raises ``TypeError``, since its only use would be to skip escaping, and so does a URL of any
+    other kind. A URL with a scheme and no host (``mailto:ops@api.example``, or ``ops:cancel``, whose first segment
+    holds a ``:``) is neither a path nor an absolute URL, and raises ``ValueError`` naming it: httpx2 would join it onto
+    ``base_url`` less its scheme. A path whose first segment holds a ``:`` is written after ``./``. A computed ``str``,
+    such as an f-string, does not type-check under a checker that enforces ``LiteralString`` (ty, pyright), because it
+    skipped escaping; at runtime it is sent as written. A URL httpx2 cannot parse raises the root ``ClientError``, since
+    such a URL often comes from the wire rather than the code; a redirect to one is the host's failure, a
+    ``TransportError``. Every message names a URL redacted and cut to a few hundred characters.
 
     **Time.** The client takes its timing from :func:`headgate.timing.current_timing` when it is built.
     """
@@ -395,7 +443,9 @@ class Client:
             for an ``HttpOptions(headers=)`` header the *auth* sets itself, which would turn the auth off, and an
             *auth* that declares ``Cookie`` beside ``HttpOptions(cookies=True)``, whose jar would; and for an
             *auth* or a middleware that declares ``User-Agent``, ``Content-Type``, an ``Accept`` header or one httpx2
-            sets itself (``Host``, ``Connection``, ...) as a credential, which it never is.
+            sets itself (``Host``, ``Connection``, ...) as a credential, which it never is. Also for an
+            :class:`~headgate.otel.OpenTelemetryObserver` given in *observers* or in *middleware* alone, naming the
+            place it is missing from: the same instance goes in both.
         """
         check_kind("base_url", base_url, str, "the API root, such as 'https://api.example.com/v1'")
         check_base_url(base_url)
@@ -406,6 +456,7 @@ class Client:
         observers, middleware = _stack_parts("observers", observers), _stack_parts("middleware", middleware)
         check_middleware(middleware)
         check_observers(observers)
+        check_halves(observers, middleware)
         self._policy_off = policy_is_disabled()
         self._policy = policy = _effective_policy(policy, off=self._policy_off)
         self._source = httpx2.URL(base_url).netloc.decode("ascii")  # host, and a port other than the default
@@ -491,8 +542,9 @@ class Client:
             request can carry, a name that is not an HTTP token or a value holding CR, LF or NUL. And for
             ``headers=`` that name a header the client's auth sets itself, which would turn the auth off for every
             call of the view; a call's own ``headers=`` still sends one as the caller's credential.
-        :raises TypeError: for a keyword :class:`~headgate.ViewOptions` does not name, and for a ``retry`` or
-            ``follow_redirects`` of the wrong kind.
+        :raises TypeError: for a keyword :class:`~headgate.ViewOptions` does not name, for ``headers``, a ``retry``
+            or ``follow_redirects`` of the wrong kind, and for ``None`` given to ``headers``, ``timeout`` or
+            ``follow_redirects``, which cannot be off.
         """
         check_options("with_options", options, VIEW_KEYS)
         layered = self._view.layered(options)
@@ -606,6 +658,18 @@ class Client:
 
     # Streams and pages.
 
+    @overload
+    def stream(
+        self, url: CallUrl, *, method: Literal["GET", "HEAD"] = "GET", **options: Unpack[EventOptions]
+    ) -> contextlib.AbstractAsyncContextManager[Stream]: ...
+    @overload
+    def stream(
+        self,
+        url: CallUrl,
+        *,
+        method: Literal["POST", "PUT", "PATCH", "DELETE", "QUERY"],
+        **options: Unpack[StreamOptions],
+    ) -> contextlib.AbstractAsyncContextManager[Stream]: ...
     def stream(
         self,
         url: CallUrl,
@@ -634,14 +698,18 @@ class Client:
           httpx2 error: it propagates unchanged, the breaker is charged nothing for it, and ``CallFinished`` reports
           the status the stream opened with and no error.
 
-        A GET or HEAD stream takes no ``body=``, as :meth:`get` takes none: ``method="QUERY"`` is the read with a body.
+        A GET or HEAD stream takes no ``body=``, not even ``None``, as :meth:`get` takes none: ``method="QUERY"`` is the
+        read with a body, and a body keyword (``json=``, ``data=``, ...) is told to write it there. Nor does it take an
+        ``idempotency_key=``: a GET or HEAD is safe, so a key means nothing on it, and the ``TypeError`` comes when the
+        block is entered. Its options are :class:`~headgate.streaming.EventOptions`, a stream's less the body and the
+        key, so the type checker refuses both there too; the other methods take
+        :class:`~headgate.streaming.StreamOptions`.
 
         A server-sent event stream is :meth:`events`, which also resumes one after an event.
 
-        The request goes out when the block is entered.
+        The request goes out when the block is entered. ``async for`` over the call, or ``await`` of it, raises
+        ``TypeError`` saying to write ``async with`` and iterate the stream inside the block.
         """
-        check_options("stream", options, STREAM_KEYS, BODY_HINTS)
-        check_overrides(options)
         methods = f"one of {', '.join(map(repr, _METHODS))}"
         check_kind("method", method, str, methods)
         # In any case, upper-cased, as a RetryPolicy holds its methods; in ASCII alone: str.upper() makes S of U+017F.
@@ -649,13 +717,14 @@ class Client:
             msg = f"method= takes {methods} (got {method!r})"
             raise ValueError(msg)
         method = cast("Method", method.upper())
-        if method in _NO_BODY_HINTS and options.get("body") is not None:
-            msg = (
-                f"stream() takes no body= for a {method}: a {method} has no body, and the cache does not key one: use "
-                "method='QUERY', the safe read with a body"
-            )
+        # The method first, since what a body keyword is told to write depends on it.
+        check_options("stream", options, STREAM_KEYS, _NO_BODY_STREAM_HINTS.get(method, BODY_HINTS))
+        check_overrides(options)
+        if method in _NO_BODY_STREAM_HINTS and "body" in options:
+            msg = f"stream() takes no body= for a {method}: {_NO_STREAM_BODY.format(method=method)}"
             raise TypeError(msg)
-        return self._streamed(_Call(method, url, options))
+        opening = self._streamed(_Call(method, url, options))
+        return Opener(opening, "stream", "stream.aiter_bytes(), aiter_lines() or aiter_events()")
 
     def events(
         self, url: CallUrl, *, last_event_id: str | None = None, **options: Unpack[EventOptions]
@@ -668,11 +737,17 @@ class Client:
         minutes. The deadline bounds opening it, as for any stream.
 
         ``last_event_id=`` sends ``Last-Event-ID`` (when not empty, and in place of one in ``headers=``), to resume the
-        stream after the last event a previous :class:`~headgate.streaming.Stream` saw (its ``last_event_id``); wait
-        its ``reconnect_after`` first.
+        stream after the last event a previous :class:`~headgate.streaming.Stream` saw (its ``last_event_id``), and is
+        the new stream's ``last_event_id`` until the server sends an id, as a browser's ``EventSource`` keeps it. Wait
+        the last ``reconnect_after`` a stream set first: each stream starts without one.
 
-        Its options are :class:`~headgate.streaming.EventOptions`: a stream's, less the body, since a GET has none. An
-        event stream a POST opens is a :meth:`stream` with ``method="POST"``, read with ``aiter_events()``.
+        A 204 opens a stream without events, whatever its ``Content-Type``: a browser's ``EventSource`` reads it as the
+        server saying to stop reconnecting, so a loop that re-opens the stream stops on ``stream.status_code == 204``.
+
+        Its options are :class:`~headgate.streaming.EventOptions`: a stream's, less the body, since a GET has none, and
+        less the idempotency key, which a GET, being safe, takes none of: ``idempotency_key=`` raises ``TypeError``, as
+        on :meth:`get`. An event stream a POST opens is a :meth:`stream` with ``method="POST"``, read with
+        ``aiter_events()``.
         """
         check_options("events", options, EVENT_KEYS, _EVENT_HINTS)
         check_kind("last_event_id", last_event_id, (str, type(None)), "the id of the last event seen, a str, or None")
@@ -697,7 +772,8 @@ class Client:
             if timeout.read is None:
                 options["timeout"] = replace(timeout, read=math.inf)
         # Checked above; stream() would check the headers again, the Last-Event-ID too, which may be any text.
-        return self._streamed(_Call("GET", url, options))
+        opening = self._streamed(_Call("GET", url, options), last_event_id)
+        return Opener(opening, "events", "stream.aiter_events()")
 
     @overload
     def paginate[I, P](
@@ -755,15 +831,16 @@ class Client:
         :raises ValueError: for a ``max_pages`` below 1, an ``on_limit`` ``str`` that is neither ``"raise"`` nor
             ``"stop"``, ``on_limit="stop"`` without ``max_pages``, a walk its pager refuses
             (:meth:`~headgate.pagination.Pager.first` runs here, once),
-            and for a first page with a body and an idempotency key (``idempotency_key=``, or the policy's header in
-            ``headers=``, a view's or the client's), as one key on pages with different bodies would have the server
-            replay the first page's answer. A later page with a body is held to the same rule, and raises from the
-            iteration. Also for a pager whose ``read`` declares a redirect (301, 302, 303, 307 or 308) on a walk that
-            follows redirects, which would never see one.
-        :raises TypeError: for a keyword no call option names, ``body=``, ``json=`` and ``limit=`` included (a walk's
-            body is ``payload=``, its page budget ``max_pages=``), for a ``max_pages`` that is not an ``int``, an
-            ``on_limit`` that is not a ``str``, and for a pager whose ``read`` is not a :class:`~headgate.Reader` or an
-            ``Expect``, before the pager runs.
+            and for a first page with a body and an idempotency key (the policy's header in ``headers=``, the call's,
+            a view's or the client's), as one key on pages with different bodies would have the server replay the
+            first page's answer. A later page with a body is held to the same rule, and raises from the iteration.
+            Also for a pager whose ``read`` declares a redirect (301, 302, 303, 307 or 308) on a walk that follows
+            redirects, which would never see one.
+        :raises TypeError: for a keyword no call option names, saying what to write instead for ``body=``,
+            ``json=``, ``limit=``, ``expect=``, ``pages=`` and ``idempotency_key=`` (a walk's body is ``payload=``, its
+            page budget ``max_pages=``, its reader the pager's, its pager ``pager=``, and no page of a walk can carry
+            one key); for a ``max_pages`` that is not an ``int``, an ``on_limit`` that is not a ``str``, and for a
+            pager whose ``read`` is not a :class:`~headgate.Reader` or an ``Expect``, before the pager runs.
         """
         check_options("paginate", options, CALL_KEYS, _WALK_HINTS)
         check_overrides(options)
@@ -817,13 +894,13 @@ class Client:
     def _one_key_for_every_page(self, options: CallOptions) -> bool:
         """Return whether every call made with *options* sends one fixed idempotency key.
 
-        The key is fixed by ``idempotency_key=``, or by the policy's header among those the call sends: its own
-        ``headers=``, the view's and the client's ``HttpOptions(headers=...)``, matched in any case.
+        The key is fixed by the policy's header among those the call sends: its own ``headers=``, the view's and the
+        client's ``HttpOptions(headers=...)``, matched in any case. A walk takes no ``idempotency_key=`` at all.
         """
         keys = self._policy.idempotency
         header = "Idempotency-Key" if keys is None else keys.header
         own = httpx2.Headers(self._view.headers_for(options.get("headers")))
-        return "idempotency_key" in options or header in own or header in self._http_client.headers
+        return header in own or header in self._http_client.headers
 
     # A call, end to end.
 
@@ -857,7 +934,7 @@ class Client:
             _stamp_headers(prepared.request, explicit, {"Accept": spec.accept})
         async with self._reported(prepared):
             async with self._deadline(prepared), self._exchange(prepared) as (streamed, _):
-                announce_deprecation(prepared.context, streamed)
+                announce_deprecation(prepared.context, streamed, now=self._timing.wall_clock())
                 # The call's cap is for the answers it reads; an undeclared error keeps the client's, so it still
                 # raises as its status, not as a body too large for an answer it never asked for.
                 answer_cap = cap if streamed.is_success or streamed.status_code in spec.answers else None
@@ -868,8 +945,8 @@ class Client:
             return answer
 
     @contextlib.asynccontextmanager
-    async def _streamed(self, call: _Call) -> AsyncGenerator[Stream]:
-        """Open *call*'s response as a :class:`~headgate.streaming.Stream` (see :meth:`stream`).
+    async def _streamed(self, call: _Call, last_event_id: str | None = None) -> AsyncGenerator[Stream]:
+        """Open *call*'s response as a :class:`~headgate.streaming.Stream` (see :meth:`stream`), after *last_event_id*.
 
         The exchange is entered under the deadline and left open past it, on the exit stack, so the deadline bounds the
         send and the head checks while the breaker scope and the response last until the caller's block exits.
@@ -888,7 +965,7 @@ class Client:
                     streamed, verdict = await self._opened(prepared, held)
                     fail = functools.partial(self._network_failure, prepared, verdict)
                     try:
-                        yield OpenStream(streamed, self._site(prepared), fail)
+                        yield OpenStream(streamed, self._site(prepared), fail, last_event_id)
                     except Exception as exc:
                         raise _BlockError(exc) from exc
             except _BlockError as blocked:
@@ -906,7 +983,7 @@ class Client:
             streamed, verdict = await held.enter_async_context(self._exchange(prepared))
             # The origin answered: settle that now, as a verb would, rather than when the caller's block exits.
             verdict.mark_answered()
-            announce_deprecation(prepared.context, streamed)
+            announce_deprecation(prepared.context, streamed, now=self._timing.wall_clock())
             if (refused := _checked(self._response_check, streamed)) is not None:
                 head = await self._error_head(prepared, streamed, verdict)
                 raise refusal_error(refused, head, self._site(prepared)) from refused
@@ -934,19 +1011,18 @@ class Client:
 
         A stream's own read timeout may be longer than its deadline, which bounds only opening the stream.
 
-        Raises ``ValueError`` for a t-string value no path segment can hold, for a call that would follow redirects
-        on a client with a ``response_check`` and for a ``deadline=`` that is not positive and finite; ``TypeError``
-        for a URL that is neither a ``str``, a t-string nor an absolute
-        ``httpx2.URL``, and for a ``body=`` that is no ``Body``; and ``ClientError`` for a URL httpx2 cannot parse.
+        Raises ``ValueError`` for a t-string value no path segment can hold, a URL with a scheme and no host
+        (:func:`call_url_text`), a call that would follow redirects on a client with a ``response_check``,
+        a ``deadline=`` that is not positive and finite, and an ``idempotency_key=`` beside the key's header in the
+        call's own ``headers=``; ``TypeError`` for a URL that is neither a ``str``, a t-string nor an absolute
+        ``httpx2.URL``, a ``body=`` that is no ``Body``, and an ``idempotency_key=`` on a GET or a HEAD (a stream's);
+        and ``ClientError`` for a URL httpx2 cannot parse.
         Inside a test's ``fake_network`` block, a client built outside every block, on another network than the
         block's, raises :class:`~headgate.testing.UnmatchedRequestError`, so a test's credentials cannot leave for the
         real network; one on a fake of the testing kit's own reaches no network, and sends on it.
         """
-        _check_url(call.url)
-        if isinstance(call.url, Template):
-            url, route = render_path(call.url), route_template(call.url)
-        else:
-            url, route = str(call.url), None
+        url = call_url_text(call.url)
+        route = route_template(call.url) if isinstance(call.url, Template) else None
         log_url = loggable_url(url)
         if (
             self._outside_fake
@@ -1009,7 +1085,7 @@ class Client:
         context.follow_redirects = follow
         self._stamp_route(context, call, route_options, path)
         _mark_body(context, body, given=options.get("body") is not None)
-        self._stamp_idempotency_key(request, context, options.get("idempotency_key"))
+        self._stamp_idempotency_key(request, context, options)
         # The cache transport only setdefaults the client's own TTL, so a per-call TTL stamped here wins.
         if "cache_ttl" in options:
             self._refuse_uncached_ttl(request, route_policy, path)
@@ -1094,20 +1170,29 @@ class Client:
             return self._view.follow_redirects
         return self._http_client.follow_redirects
 
-    def _stamp_idempotency_key(self, request: httpx2.Request, context: CallContext, key: str | None) -> None:
+    def _stamp_idempotency_key(
+        self,
+        request: httpx2.Request,
+        context: CallContext,
+        options: CallOptions | RequestOptions | StreamOptions | EventOptions,
+    ) -> None:
         """Put the call's idempotency key on *request* once, before the retry layer, so every attempt carries it.
 
-        The key is the call's ``idempotency_key=``, else a fresh one from the policy's ``IdempotencyKeys`` for a POST
-        or PATCH, marked :data:`~headgate.retry._policy.FRESH_KEY`. A key the caller already set in ``headers=`` is
-        kept. Raises ``ValueError`` for an empty or blank key, and ``TypeError`` for a factory's key that is not a
-        ``str``.
+        The key is the call's ``idempotency_key=``, sent in place of the header a view's or the client's ``headers=``
+        set, as a call's own option wins over theirs; else, on a POST or PATCH, a key already in the request's headers,
+        kept, or a fresh one from the policy's ``IdempotencyKeys``, marked :data:`~headgate.retry._policy.FRESH_KEY`.
+
+        :raises TypeError: for an ``idempotency_key=`` on a GET or a HEAD (a stream's: ``get()`` and ``head()`` take
+            none), and a factory's key that is not a ``str``.
+        :raises ValueError: for an empty or blank key, the caller's or a factory's, and an ``idempotency_key=`` beside
+            the key's header in the call's own ``headers=``.
         """
         keys = self._policy.idempotency
         header = "Idempotency-Key" if keys is None else keys.header
-        if key is not None and not key.strip():
-            msg = f"idempotency_key= takes a key that is not empty or blank (got {key!r})"
-            raise ValueError(msg)
-        if key is None and keys is not None and request.method in KEYED_METHODS:
+        if (key := options.get("idempotency_key")) is not None:
+            _check_callers_key(key, request.method, header, options.get("headers") or {})
+            request.headers[header] = key
+        elif keys is not None and request.method in KEYED_METHODS:
             key = keys.factory()
             if not isinstance(key, str):
                 msg = f"IdempotencyKeys(factory=...) must return a key, a str (got {named(key)})"
@@ -1118,8 +1203,7 @@ class Client:
             check_header_value("IdempotencyKeys(factory=...)", key, header)
             if header not in request.headers:
                 context.put(FRESH_KEY, value=True)
-        if key is not None:
-            request.headers.setdefault(header, key)
+                request.headers[header] = key
         context.idempotency_key = request.headers.get(header)
 
     # Around the exchange: events and the deadline.
@@ -1448,6 +1532,22 @@ def _mark_body(context: CallContext, body: Lowered, *, given: bool) -> None:
         context.put(REPLAYABLE_BODY, value=False)
 
 
+def call_url_text(url: object) -> str:
+    """Return the text of a call's *url*, which httpx2 joins onto ``base_url``: a t-string rendered, escaped.
+
+    A ``str`` and an absolute ``httpx2.URL`` are taken as they are. :func:`headgate.testing.budget_for` reads a URL
+    with it too, so it takes what a call takes.
+
+    :raises TypeError: for a URL that is neither a ``str``, a t-string nor an absolute ``httpx2.URL``.
+    :raises ValueError: for a t-string value no path segment can hold, a URL with a scheme and no host, which is
+        neither a path nor an absolute URL, and one whose scheme is neither http nor https (:func:`_check_joinable`).
+    """
+    _check_url(url)
+    text = render_path(url) if isinstance(url, Template) else str(url)
+    _check_joinable(text)
+    return text
+
+
 def _check_url(url: object) -> None:
     """Refuse a call's *url* unless it is a ``str``, a t-string or an absolute ``httpx2.URL``.
 
@@ -1463,6 +1563,62 @@ def _check_url(url: object) -> None:
             f"pre-built fragment (got {loggable_url(str(url))!r})"
         )
         raise TypeError(msg)
+
+
+#: What a call's URL takes, for the refusal of one that is neither a path nor an absolute URL.
+_JOINABLE: Final = "url= takes a path, joined onto base_url, or an absolute http or https URL"
+
+
+def _check_joinable(text: str) -> None:
+    """Refuse a call URL, *text*, with a scheme and no host, neither a path nor an absolute URL, or another scheme.
+
+    httpx2 joins every URL without a host onto ``base_url``, less its scheme: ``mailto:ops@api.example`` went to
+    ``base_url``'s ``ops@api.example``, and ``ops:cancel`` (a first segment holding a ``:``) to its ``cancel``. And it
+    speaks http and https alone: ``ftp://files.example/x`` reached the network transport, which failed it as a
+    ``TransportError``. One httpx2 cannot parse is left to the request's build, which raises it.
+
+    :raises ValueError: naming the URL and its scheme, and what to write instead.
+    """
+    if ":" not in text:  # no scheme can be there
+        return
+    try:
+        url = httpx2.URL(text)
+    except httpx2.InvalidURL:
+        return
+    if not url.scheme:
+        return
+    if not url.host:
+        msg = (
+            f"{_JOINABLE} (got {loggable_url(text)!r}, which has the scheme {url.scheme!r} and no host): give an "
+            "absolute URL its host, as 'https://api.example/items', and write a path whose first segment holds a ':' "
+            "after './', as './ops:cancel'"
+        )
+        raise ValueError(msg)
+    if url.scheme not in {"http", "https"}:
+        msg = f"{_JOINABLE} (got {loggable_url(text)!r}, which has the scheme {url.scheme!r}): headgate speaks HTTP"
+        raise ValueError(msg)
+
+
+def _check_callers_key(key: str, method: str, header: str, own: Mapping[str, str]) -> None:
+    """Refuse the caller's idempotency *key* on a *method* call, or beside the key's *header* in the call's *own*.
+
+    :raises TypeError: on a GET or a HEAD, which is safe, so a key means nothing on it: a stream's, since ``get()`` and
+        ``head()`` take no ``idempotency_key=``.
+    :raises ValueError: for an empty or blank key, and one beside *header* in *own*, in any case: two spellings of one
+        key, of which one was dropped.
+    """
+    if method in _NO_BODY_HINTS:
+        msg = f"a {method} takes no idempotency_key=: {_SAFE_KEY.format(method=method)}"
+        raise TypeError(msg)
+    if not key.strip():
+        msg = f"idempotency_key= takes a key that is not empty or blank (got {key!r})"
+        raise ValueError(msg)
+    if any(name.lower() == header.lower() for name in own):
+        msg = (
+            f"idempotency_key= and headers= both set {header}: give the key once, as idempotency_key= or in headers=, "
+            "not both"
+        )
+        raise ValueError(msg)
 
 
 def _check_auth(auth: object) -> None:
@@ -1644,7 +1800,9 @@ def _cut_off_on_the_wire(context: CallContext) -> bool:
 def _checked(check: ResponseCheck | None, resp: httpx2.Response) -> RefusedError | None:
     """Run the client's *check* on *resp*, treating a ``RefusedError`` it raises like one it returns.
 
-    :raises TypeError: for a check that returns anything but a ``RefusedError`` or ``None``.
+    :raises TypeError: for a check that returns anything but a ``RefusedError`` or ``None``: a coroutine, what a plain
+        check hands on from an ``async def`` it calls, is closed unrun first. ``HttpOptions`` refuses an ``async def``
+        check where it is built.
     """
     if check is None:
         return None
@@ -1653,6 +1811,8 @@ def _checked(check: ResponseCheck | None, resp: httpx2.Response) -> RefusedError
     except RefusedError as raised:
         return raised
     if not isinstance(refused, RefusedError | None):
+        if isinstance(refused, Coroutine):
+            refused.close()  # nothing awaits it, so Python would warn that it never was
         msg = f"response_check= returns a RefusedError, or None to accept the response (got {named(refused)})"
         raise TypeError(msg)
     return refused

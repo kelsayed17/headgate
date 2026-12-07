@@ -471,6 +471,24 @@ def test_a_stream_refuses_an_old_body_keyword(name: str, value: object, hint: st
     assert str(raised.value) == f"stream() got an unexpected keyword argument {name!r}: {hint}"
 
 
+@pytest.mark.parametrize(("name", "value", "hint"), _OLD_BODIES, ids=[name for name, _, _ in _OLD_BODIES])
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_a_get_or_head_stream_points_an_old_body_keyword_at_the_read_with_a_body(
+    method: str, name: str, value: object, hint: str
+) -> None:
+    """Point a body keyword on a GET or HEAD stream at ``method="QUERY"``, the safe read with a body, and ``body=``.
+
+    It said to write ``body=Json(value)`` alone, which a GET or HEAD stream then refuses.
+    """
+    with pytest.raises(TypeError) as raised:
+        _client(Script()).stream("orders", method=cast("Any", method), **cast("dict[str, Any]", {name: value}))
+
+    assert str(raised.value) == (
+        f"stream() got an unexpected keyword argument {name!r}: a {method} has no body, and the cache does not key "
+        f"one: use method='QUERY', the safe read with a body, and {hint}"
+    )
+
+
 async def _one_shot() -> AsyncIterator[bytes]:
     """Yield a body once: a stream that cannot be read again."""
     yield b"once"

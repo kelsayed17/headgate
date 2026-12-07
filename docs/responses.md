@@ -191,8 +191,12 @@ built for a class that is not an `UpstreamStatusError`.
 
 A refusal written in the status line or headers rather than the body (a key-error redirect to a sign-in page) belongs
 to a host-wide `HttpOptions(response_check=...)`: a function of the response that returns a `RefusedError` (from
-`headgate.errors`) or `None` (its type is `ResponseCheck`; anything else raises `TypeError` naming `response_check=`). It sees only the final response, so it requires
-`follow_redirects=False`, and a call that asks to follow redirects on such a client raises `ValueError`.
+`headgate.errors`) or `None` (its type is `ResponseCheck`; anything else raises `TypeError` naming `response_check=`, and
+a coroutine, what a plain check hands on from an `async def` it calls, is closed unrun first, since nothing awaits it).
+The client calls it without awaiting, so an `async def` check, a `functools.partial` of one, or an object whose
+`__call__` is one raises `TypeError` where the `HttpOptions` is built: write `def check(response)`. It sees only the
+final response, so it requires `follow_redirects=False`, and a call that asks to follow redirects on such a client
+raises `ValueError`.
 
 ## Codecs
 

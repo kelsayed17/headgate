@@ -221,13 +221,82 @@ async def test_a_status_reply_reaches_the_status_ladder() -> None:
     assert caught.value.status_code == httpx2.codes.NOT_FOUND
 
 
-@pytest.mark.parametrize("status", [99, 600])
-def test_a_status_no_response_has_is_refused_where_it_is_written(status: int) -> None:
-    """Refuse a bare status, and a ``Respond``'s, outside 100-599, which the fakes answered with as if it were one."""
-    with pytest.raises(ValueError, match=rf"^reply\(\*replies\) takes an HTTP status, 100 to 599 \(got {status}\)$"):
+@pytest.mark.parametrize("status", [99, 100, 101, 103, 600])
+def test_a_status_no_answer_has_is_refused_where_it_is_written(status: int) -> None:
+    """Refuse a bare status, and a ``Respond``'s, outside 200-599, which the fakes answered with as if it were one.
+
+    A 1xx was taken, and handed back as the answer, where httpx2 reads past an interim one to the answer after it.
+    """
+    with pytest.raises(ValueError, match=rf"^reply\(\*replies\) takes a final status, 200 to 599 \(got {status}\)"):
         FakeTransport().reply("GET", "/v1/x", status)
-    with pytest.raises(ValueError, match=rf"^status_code= takes an HTTP status, 100 to 599 \(got {status}\)$"):
+    with pytest.raises(ValueError, match=rf"^status_code= takes a final status, 200 to 599 \(got {status}\)"):
         Respond(status)
+
+
+@pytest.mark.parametrize(
+    ("step", "content_type"),
+    [(Respond(json={"id": 7}), "application/json"), (Respond(content=b"id,price\n", headers={"X-Id": "7"}), None)],
+    ids=["json", "content"],
+)
+async def test_a_head_is_answered_with_the_head_of_its_respond_alone(step: Respond, content_type: str | None) -> None:
+    """Answer a HEAD with a ``Respond``'s status and headers and no body, as the network does.
+
+    The body was served, so a HEAD read the body a GET would get.
+    """
+    fake = FakeTransport().reply("HEAD", "/v1/series", step)
+
+    response = await _client(fake).head("series", expect=RESPONSE)
+
+    assert (response.status_code, response.headers.get("Content-Type"), response.content) == (200, content_type, b"")
+
+
+async def test_a_head_is_answered_with_the_head_of_a_copied_response_alone() -> None:
+    """Answer a HEAD with a copied ``httpx2.Response``'s status and headers and no body, as a ``Respond`` answers one.
+
+    The copied body was served, so a HEAD read the body a GET would get.
+    """
+    fake = FakeTransport().reply("HEAD", "/v1/series", httpx2.Response(200, json={"id": 7}))
+
+    response = await _client(fake).head("series", expect=RESPONSE)
+
+    assert (response.status_code, response.headers["Content-Type"], response.content) == (200, "application/json", b"")
+
+
+@pytest.mark.parametrize("status", [204, 304])
+def test_a_copied_response_with_no_body_status_and_a_body_is_refused_where_the_route_is_written(status: int) -> None:
+    """Refuse an ``httpx2.Response`` built with a body beside a 204 or a 304, as ``Respond`` refuses one.
+
+    The fake served the body, where the network sends none.
+    """
+    message = (
+        rf"^reply\(\*replies\) takes an httpx2.Response\({status}\) with no content=, json= or text=: a {status} has "
+        rf"no body \(RFC 9110\), so the network sends none$"
+    )
+    with pytest.raises(ValueError, match=message):
+        FakeTransport().reply("GET", "/v1/series", httpx2.Response(status, content=b"body"))
+
+
+async def test_a_copied_no_body_response_over_a_stream_is_refused_where_it_is_served() -> None:
+    """Refuse a 204 whose body, a stream no route can read, holds bytes, when it is served; serve an empty one.
+
+    The body of a response built over ``stream=`` is not read where the route is written, so it is told where served.
+    """
+    fake = (
+        FakeTransport()
+        .reply("GET", "/v1/full", httpx2.Response(204, stream=httpx2.ByteStream(b"body")))
+        .reply("GET", "/v1/empty", httpx2.Response(204, stream=httpx2.ByteStream(b"")))
+    )
+    client = _client(fake)
+
+    message = (
+        r"^the reply for GET /v1/full is an httpx2.Response\(204\) whose stream holds a body: a 204 has no body "
+        r"\(RFC 9110\), so the network sends none$"
+    )
+    with pytest.raises(ValueError, match=message):
+        await client.get("full", expect=RESPONSE)
+    response = await client.get("empty", expect=RESPONSE)
+
+    assert (response.status_code, response.content) == (204, b"")
 
 
 @pytest.mark.parametrize(
@@ -380,6 +449,29 @@ def test_a_route_that_could_never_match_is_refused_where_it_is_written(path: str
         FakeTransport().reply("GET", path, 200)
     with pytest.raises(ValueError, match=rf"{message}: .*{re.escape(fix)}"):
         FakeTransport().calls_to("GET", path)
+
+
+async def test_a_method_is_matched_in_any_case_of_ascii_letters() -> None:
+    """Match a route's method, and a ``calls_to``'s, in any case, as a request upper-cases its own."""
+    fake = FakeTransport().reply("post", "/v1/orders", 201)
+
+    await _client(fake).post("orders", expect=nothing)
+
+    assert [request.method for request in fake.calls_to("Post", "/v1/orders")] == ["POST"]
+
+
+@pytest.mark.parametrize("method", ["po\u017ft", "\u0131tems", "G\u00c9T"], ids=["long-s", "dotless-i", "accented"])
+def test_a_method_with_a_letter_outside_ascii_is_refused(method: str) -> None:
+    """Refuse a method with a letter outside ASCII, which no request carries, in a route and in ``calls_to`` alike.
+
+    ``str.upper()`` made ``POST`` of a ``post`` spelt with U+017F, so the route answered every POST, where
+    ``stream(method=)`` and ``RetryPolicy(methods=)`` refuse such a method.
+    """
+    message = rf"^method= takes an HTTP method, a str such as 'GET' \(got {re.escape(repr(method))}\): write it in "
+    with pytest.raises(ValueError, match=message):
+        FakeTransport().reply(method, "/v1/orders", 201)
+    with pytest.raises(ValueError, match=message):
+        FakeTransport().calls_to(method, "/v1/orders")
 
 
 @pytest.mark.parametrize(

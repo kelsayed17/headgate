@@ -71,7 +71,6 @@
   class RefusedError(Exception)(message: 'str', *, code: 'str | None' = None, kind: 'type[UpstreamStatusError]' = <class 'headgate.UpstreamStatusError'>) -> 'None'
       property code
       property kind
-      property message
   class ResponseParseError(ClientError)(message: 'str', *, status_code: 'int | None' = None, content_type: 'str | None' = None, **details: 'Unpack[ErrorDetails]') -> 'None'
       property content_type
       property status_code
@@ -359,7 +358,6 @@
       key deadline: float | None (optional)
       key retry: RetryPolicy | None (optional)
       key follow_redirects: bool (optional)
-      key idempotency_key: str (optional)
   class Stream(Protocol)(*args, **kwargs)
       def aiter_bytes(self, *, chunk_size: 'int | None' = None) -> 'AsyncIterator[bytes]'
       def aiter_events(self, *, max_event_size: 'int | None' = 1048576) -> 'AsyncIterator[httpx2.ServerSentEvent]'
@@ -377,8 +375,8 @@
       key deadline: float | None (optional)
       key retry: RetryPolicy | None (optional)
       key follow_redirects: bool (optional)
-      key idempotency_key: str (optional)
       key body: Body | None (optional)
+      key idempotency_key: str (optional)
   '''
 # ---
 # name: test_the_public_surface_matches_the_snapshot[headgate.testing]
@@ -450,7 +448,7 @@
       def wall_clock(self) -> 'float'
   class UnmatchedRequestError(AssertionError)(no signature)
   def breakers_of(client: 'Client') -> 'BreakerRegistry | None'
-  def budget_for(client: 'Client', url: 'str | None' = None) -> 'RateBudget'
+  def budget_for(client: 'Client', url: 'CallUrl | None' = None) -> 'RateBudget | None'
   def cache_of(client: 'Client') -> 'HttpCache | None'
   def check_codec(codec: 'Codec', *, record: 'TypeForm[object] | None' = None) -> 'None'
   def fake_network(transport: 'T') -> 'Generator[FakeNetwork[T]]'
@@ -512,7 +510,6 @@
       key deadline: float | None (optional)
       key retry: RetryPolicy | None (optional)
       key follow_redirects: bool (optional)
-      key idempotency_key: str (optional)
       key max_response_bytes: int (optional)
       key cache_ttl: float | None (optional)
   class CallPolicy(object)(*, rate: 'Rate | RateBudget | None' = None, retry: 'RetryPolicy | None' = <factory>, timeout: 'Timeouts' = <factory>, deadline: 'float | None' = 60.0, breaker: 'BreakerPolicy | BreakerRegistry | None' = <factory>, cache: 'HttpCache | None' = None, idempotency: 'IdempotencyKeys | None' = None, routes: 'Sequence[Route]' = ()) -> 'None'
@@ -537,7 +534,8 @@
       def post(self, url: 'CallUrl', *, expect: 'Reader[T] | Expect[T]', **options: 'Unpack[RequestOptions]') -> 'T'
       def put(self, url: 'CallUrl', *, expect: 'Reader[T] | Expect[T]', **options: 'Unpack[RequestOptions]') -> 'T'
       def query(self, url: 'CallUrl', *, expect: 'Reader[T] | Expect[T]', **options: 'Unpack[RequestOptions]') -> 'T'
-      def stream(self, url: 'CallUrl', *, method: 'Method' = 'GET', **options: 'Unpack[StreamOptions]') -> 'contextlib.AbstractAsyncContextManager[Stream]'
+      def stream(self, url: 'CallUrl', *, method: "Literal['GET', 'HEAD']" = 'GET', **options: 'Unpack[EventOptions]') -> 'contextlib.AbstractAsyncContextManager[Stream]'
+      def stream(self, url: 'CallUrl', *, method: "Literal['POST', 'PUT', 'PATCH', 'DELETE', 'QUERY']", **options: 'Unpack[StreamOptions]') -> 'contextlib.AbstractAsyncContextManager[Stream]'
       def with_options(self, **options: 'Unpack[ViewOptions]') -> 'Self'
   class ClientError(Exception)(message: 'str', **details: 'Unpack[ErrorDetails]') -> 'None'
       property attempts
@@ -641,9 +639,9 @@
       key deadline: float | None (optional)
       key retry: RetryPolicy | None (optional)
       key follow_redirects: bool (optional)
-      key idempotency_key: str (optional)
       key max_response_bytes: int (optional)
       key body: Body | None (optional)
+      key idempotency_key: str (optional)
   type ResponseCheck = Callable[[httpx2.Response], RefusedError | None]
   class RetryPolicy(object)(*, attempts: 'int' = 3, methods: 'Collection[str]' = frozenset({'DELETE', 'GET', 'HEAD', 'PUT', 'QUERY'}), statuses: 'Collection[int]' = frozenset({408, 425, 429, 500, 502, 503, 504}), backoff: 'Backoff' = <factory>, max_retry_after: 'float' = 30.0, budget: 'RetryShare | RetryBudget | None' = <factory>, respect_should_retry: 'bool' = True, hedge: 'Hedge | None' = None, min_attempt_time: 'float' = 0.05) -> 'None'
       field attempts: int = 3
@@ -694,6 +692,7 @@
   type UploadFile = UploadContent | tuple[str | None, UploadContent] | tuple[str | None, UploadContent, str | None] | tuple[str | None, UploadContent, str | None, Mapping[str, str]]
   type UploadFiles = Mapping[str, UploadFile] | Sequence[tuple[str, UploadFile]]
   class UpstreamStatusError(ClientError)(message: 'str', *, status_code: 'int | None', code: 'str | None' = None, body: 'str | None' = None, problem: 'Problem | None' = None, **details: 'Unpack[ErrorDetails]') -> 'None'
+      property body
       property code
       property problem
       property status_code

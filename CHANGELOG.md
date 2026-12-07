@@ -7,6 +7,244 @@ changes are listed under **Changed** and **Removed** with what to write instead.
 
 ## [Unreleased]
 
+### Security
+
+- An app's, a consumer's or a client's own secret or key in a query was shown in clear: an error message, an event and
+  httpx2's `HTTP Request:` log line showed `orders?api_secret=s3cr3t` as it was sent. `api_secret`, `app_secret`,
+  `consumer_secret` (OAuth 1.0's), `secret_key`, `access_key_secret`, `client_key` and `x-api-key` are now redacted
+  as `api_key=***` is, whatever their case or separator. Each name is listed, never matched in part, so
+  `access_key_id`, which is no secret, and `secret_key_hint` keep their values.
+
+### Added
+
+- `UpstreamStatusError.body`, read-only on every status error: the bounded, single-line snippet of the response body
+  that `UpstreamStatusError(body=)` takes and the message ends with, which no attribute kept, so reading the upstream's
+  reason meant cutting `str(error)` after its ` — `. It is `None` for a blank body. A status error the client raises
+  keeps it for an RFC 9457 problem detail too, whose title and detail the message names instead.
+
+### Changed
+
+- `stream()` given `body=` on a GET or HEAD, the GET it defaults to included, type-checked, though the call raised
+  `TypeError`, and `body=None` there was taken at runtime, so `client.stream(url, body=payload)` passed ty and failed
+  when run. `stream()` is now overloaded on its method, as `get()` and `head()` are apart from the verbs with a body: a
+  GET or HEAD stream takes `headgate.streaming.EventOptions`, a stream's options less the body, so ty refuses its
+  `body=`, and the runtime refuses `body=None` too, with the `TypeError` a body gets; `method="POST"`, `"PUT"`,
+  `"PATCH"`, `"DELETE"` and `"QUERY"` take `StreamOptions`, the body included. ty and the runtime now take and refuse
+  the same calls for every method ty takes. Leave `body=` out of a GET or HEAD stream, or write `method="QUERY"`, the
+  read with a body. A wrapper that passes a `Method` beside a body narrows it first, to `Literal["POST", "PUT", "PATCH",
+  "DELETE", "QUERY"]`, and one that forwards `StreamOptions` to a GET stream takes `EventOptions`.
+- A stream opened with `events(last_event_id="41")` read `last_event_id` as `None` until the server sent an id, where
+  a browser's `EventSource` keeps 41, so a loop that resumed with it after a stream that dropped or ended before its
+  first id started the feed over; and the streaming guide's example read the id after the `async for`, inside the
+  block, where a drop skipped it. A stream's `last_event_id` now starts at the `last_event_id=` it was opened with, and
+  each event before the server's first id carries that one as its `id`, as an `EventSource` has them; a `stream()`
+  starts at `None`, as before. The guide's example is now a loop that resumes across a drop, reading the id after the
+  iteration. Code that read `None` as a resumed stream having sent no id compares with the id it passed instead.
+- `aiter_events()` on a 204 raised `ResponseParseError` (`expected an event stream, got content type 'none'`), where a
+  browser's `EventSource` reads a 204 as the server saying to stop reconnecting. A 204 now has no events, whatever its
+  `Content-Type`: the iteration ends at once and the block ends cleanly, so a loop that re-opens the stream stops on
+  `stream.status_code == 204`, as the guide's does. Any other response that does not declare `text/event-stream` still
+  raises `ResponseParseError`.
+- `idempotency_key=` was sent on a GET, a HEAD and an `events()` stream, and on every page of a walk of GETs, where a
+  key means nothing: such a request is safe, so sending it again changes nothing. `get()`, `head()`, `events()` and
+  `paginate()` now refuse it with `TypeError` before anything is sent, as ty does, since `CallOptions` and
+  `EventOptions` no longer name it: `get() got an unexpected keyword argument 'idempotency_key': a GET is safe: sending
+  it again changes nothing, so a key means nothing on it; leave idempotency_key= out`; `events()` says it opens a GET
+  first, `events() opens a GET, and a GET is safe: ...`. A GET or HEAD `stream()` refuses it too, naming the method,
+  when its block is entered. A walk of POSTs, which refused it with `ValueError`, refuses it with that
+  `TypeError` (`IdempotencyKeys()` gives each of its pages a fresh key), and a fixed key in `headers=` still raises
+  `ValueError`. A POST, PUT, PATCH, DELETE or QUERY, a verb's or a stream's, sends the key as before. Drop
+  `idempotency_key=` from a read.
+- `idempotency_key=` beside the key's header in the call's own `headers=` (`headers={"Idempotency-Key": "a"},
+  idempotency_key="b"`) sent the header's key and dropped the other, and beside the header in a view's or the
+  client's headers it was dropped too, though a call's own option wins over theirs. Both at the call now raise
+  `ValueError` before anything is sent, naming both: `idempotency_key= and headers= both set Idempotency-Key: give the
+  key once, as idempotency_key= or in headers=, not both`, under the header `IdempotencyKeys(header=)` names, when it
+  names one. Over a view's or the client's header, the call's key is now the one sent. Give the key once.
+- `None` meant three things among the per-call options: off (`retry=None`, `deadline=None`), the option left out
+  (`timeout=None`, which ty refuses), or a `TypeError` that said nothing of what to write (`headers=None`,
+  `max_response_bytes=None`); and `idempotency_key=None` said to leave the option out for none, where
+  `IdempotencyKeys()` gives a POST a fresh key. One rule now holds, set out in the configuration guide's
+  [`None` is off](https://kelsayed17.github.io/headgate/configuration/#none-is-off): `None` turns off an option that
+  can be off (`retry=`, `deadline=`, `cache_ttl=`, `params=`, `body=`), and one that cannot (`headers=`, `timeout=`,
+  `follow_redirects=`, `max_response_bytes=`, `idempotency_key=`) refuses it with `TypeError`, as ty does, saying what
+  it takes and to leave it out to inherit: `timeout= takes a Timeouts, such as Timeouts(read=5.0); leave it out to
+  inherit, and set a phase to math.inf for no limit (got NoneType)`. So `timeout=None` on a call, a stream, an event
+  stream, a walk or a view now raises: leave it out, or set a phase to `math.inf` for no limit. The client-wide options
+  that cannot be off refuse `None` in the same words where they are written, where they said only what they take:
+  `CallPolicy(timeout=None)` says to leave it out to take `Timeouts.DEFAULT`, a `Route`'s `timeout=None` to inherit,
+  and `HttpOptions(headers=None)`, `follow_redirects=None` and `max_response_bytes=None` to add none, to follow
+  redirects and to cap a body at 32 MiB.
+- `headgate.testing.budget_for(client, url=)` took a `str` alone, where a call takes a `CallUrl`: a t-string failed in
+  httpx2 with `Invalid type for url`, and a URL a call refuses was read as any other. It now takes `url=` as a verb
+  does, a literal, a t-string (escaped) or an absolute `httpx2.URL`, and refuses what a verb refuses, in the verb's
+  words; a computed `str` is a type error under ty, as at a call: write a t-string. And it returned the budget the
+  rate layer keeps where nothing paces a request, `Rate.per_second(1_000_000)`, as though a million requests a second
+  were the client's rate: for a client given no `rate=`, a route's `rate=None`, and a client built under
+  `policy_disabled()`. It now returns `None` there, so its type is `RateBudget | None`: write `budget = budget_for(client)`
+  then `assert budget is not None and budget.rate == ...`, and `budget_for(client) is None` for a client that paces
+  nothing. Such a request still waits out the pauses a server asks for.
+- An `OpenTelemetryObserver` given to `Client()` as an observer or as a middleware alone half-worked without a word: in
+  `observers=` alone it recorded spans whose trace context no attempt carried, so the server's spans began a trace of
+  their own, and in `middleware=` alone it opened no span and wrote only the caller's current context. `Client()` now
+  raises `ValueError` for an instance given in either alone, or one instance in each, naming the place it is missing
+  from: `middleware= takes the OpenTelemetryObserver given to observers= too, since as a middleware it writes each
+  call's trace context onto every attempt (got it in observers= alone): pass the same instance in both,
+  observers=(otel,), middleware=(otel, ...), first among the middleware`. Pass the same instance as both. For spans
+  that send no trace context, build it with `propagator=CompositePropagator([])`; to send the caller's context on with
+  no span of the client's own, with `tracer_provider=NoOpTracerProvider()`.
+- `RefusedError.message` is gone. It held what `str(refused)` holds, a second name for an exception's message, which no
+  `ClientError` has: read `str(refused)`.
+- `RefusedError(code=)` took any value, so `code=42`, an `int` read from a JSON body, became the `UpstreamStatusError`'s
+  `code`, typed `str | None`. A code that is neither a `str` nor `None` now raises `TypeError` where the refusal is
+  built: `code= takes the provider's own code as a str, or None for none (got int): pass it as text, code=str(...)`.
+  Built in a reader's `refuse=` hook, it is raised from the call as it is, never as the body's fault.
+- An `UpstreamStatusError` built with `problem=` ended its message with `body=`, or nothing, whatever the problem said:
+  only the client's own status errors named a problem's title and detail, by passing them as `body=`. The constructor
+  now ends the message with the problem's title and detail when it names either, cut to 300 characters, and with
+  `body=` otherwise, as the class's documentation said. Pass the body's snippet as `body=`, which the error keeps.
+- A `Respond` with a 204 or a 304 took a body, `json=` or `content=`, and both fakes served it, where the network sends
+  none, so a test read a body no server sends. Either beside a 204 or a 304 now raises `ValueError` where the step is
+  built: `Respond(204) takes no json= or content=: a 204 has no body (RFC 9110), so the network sends none`; leave them
+  out. A `Respond` answering a HEAD, which both fakes served with its body, is now answered with its status and
+  headers alone, a `json=` body's `Content-Type` included, as the network answers one, under `FakeTransport` and
+  `FaultyTransport`, through a `Slow` or a `DropMidResponse` too. So is an `httpx2.Response` that `FakeTransport.reply`
+  copies for each request, and one of a 204 or a 304 built with a body raises `ValueError` where the route is written:
+  `reply(*replies) takes an httpx2.Response(204) with no content=, json= or text=: ...`; one built over `stream=`,
+  whose body is not read there, raises it where it is served, when its stream holds a body, and is served empty when
+  it holds none.
+- `Respond(103)`, and a bare 1xx status given to `FakeTransport.reply`, were taken and handed back as the answer,
+  where httpx2 reads past an interim 1xx to the answer after it, and hands back a 101 only with the connection it
+  switched to another protocol, which no fake has. A status outside 200-599 now raises `ValueError` where it is
+  written, naming it: `status_code= takes a final status, 200 to 599 (got 103): httpx2 reads past an interim 1xx to
+  the answer after it, so give that answer's status`, where one outside 100-599 was refused as `takes an HTTP status,
+  100 to 599`. Answer with the final status the server sends after it.
+- `FakeTransport.reply` and `calls_to` upper-cased a method with `str.upper()`, which makes `POST` of a `post` spelt
+  with a long s (U+017F), so such a route answered every POST, where `stream(method=)` and `RetryPolicy(methods=)`
+  refuse such a method since 0.17.0. A method with a character outside ASCII now raises `ValueError` there, naming it:
+  write it in ASCII; any case of ASCII letters is upper-cased, as before. `HttpCache(methods=)` folds ASCII letters
+  alone too, so its refusal of such a method names it as given, where it named the ASCII method `str.upper()` made of
+  it (`got POST`); no letter outside ASCII upper-cases onto `GET` or `HEAD`, so none was ever taken.
+- `EncodedBody(b"{}", content_type="json")` was taken, and sent as the call's `Content-Type`, though a writer refuses a
+  codec's `media_type` that is not `type/subtype` since 0.17.0. It now raises `ValueError` where the body is built, by
+  the writer's own check: `content_type= takes a media type, a type/subtype such as 'application/json' (got 'json')`.
+  Write the whole media type, `"application/json"`; parameters may follow, as in `"application/json; charset=utf-8"`.
+- `check_codec` failed a codec whose `media_type` is not `type/subtype` with an `AssertionError` of its own words, and
+  passed one whose parameters hold what no header can carry, a character outside ASCII, a NUL or a CR after its `;`
+  (`"application/json; charset=é"`), which a writer of the codec refuses. It now runs the writer's own check, so it
+  refuses what a writer refuses and raises what the writer raises, a `ValueError` naming `Codec.media_type`, as it
+  raises a writer's `TypeError` for a member that breaks the protocol. A test that caught `AssertionError` for a bad
+  media type catches `ValueError`.
+- `HttpCache(paths=)` took a path holding a `?` or a `#`, such as `"search?kind=full"`, which matched no call, since a
+  call's path is matched without its query, and a path another one covers, a repeat or `"/a/b"` beside `"/a"`, which
+  adds nothing, since a request is cached when any of the paths matches. Each now raises `ValueError` where the cache
+  is built, as `Route` and `CallPolicy(routes=)` refuse their like since 0.17.0: `paths= takes path segments, such as
+  '/exports', or a pattern (got 'search?kind=full'): a path rule matches a call's path, never its query or fragment, so
+  write 'search'`, and `paths= holds '/a/b', which adds nothing: '/a' matches every path it does; drop '/a/b'`,
+  whichever comes first. A `?` escaped inside a segment is `%3F`, which is taken.
+- `DeprecationNoticed.deprecated` was `True` for a `Deprecation` header naming a date to come (`@4102444800`, 2100),
+  which RFC 9745 reads as when the endpoint will be deprecated, so an observer that alerts on `deprecated` alerted on a
+  deprecation not yet in force. It is now `True` only once the client's wall clock reaches the date, and for
+  `Deprecation: true`; the event is still sent for a date to come, with `deprecated=False` and the date in
+  `deprecated_at`, a `Sunset` or not. Read `deprecated_at` to learn of a deprecation before it comes.
+
+### Fixed
+
+- `async for event in client.events(...)` and `await client.events(...)`, which leave out `async with`, failed naming
+  contextlib's private class (`'async for' requires an object with __aiter__ method, got
+  _AsyncGeneratorContextManager`), and so did `stream()`. Each now raises `TypeError` saying what to write, before
+  anything is sent: `client.events(...) opens with async with, not async for: write async with client.events(...) as
+  stream: and iterate stream.aiter_events() inside the block`. The `async with` spelling and its type are as they were.
+- The streaming guide said the reconnection time "holds across blocks, a `retry:` alone included, as a browser keeps
+  it", and `Stream.reconnect_after` that it holds "as a browser's `EventSource` keeps it", which read as holding from
+  one `events()` block to the next, as an `EventSource` keeps it across reconnects. It holds through one stream's
+  events, a `retry:` alone included, and each stream starts at `None` whatever an earlier one set. Both now say so,
+  and the guide's resume loop keeps the last one a stream set; the behavior is unchanged.
+- A plain `response_check=` that returns a coroutine, what an `async def` it calls returns, was refused at the call,
+  but the coroutine was left open, so Python still warned that it was never awaited. It is now closed unrun, a
+  stream's included, before the `TypeError` is raised.
+- `HttpOptions(response_check=)` took an `async def` check, a `functools.partial` of one, or an object whose `__call__`
+  is one, which the client calls without awaiting, so every call failed at its first response. It now raises
+  `TypeError` where the options are built, as `SecurityOptions(check=)` refuses an async check: `response_check= takes
+  a function of the response, or None (got check_key, which is async): the client calls it without awaiting, so write
+  def check(response)`.
+- A call URL with a scheme and no host, given as a `str` or a t-string, was joined onto `base_url` less its scheme:
+  `client.get("mailto:ops@api.example")` went to `base_url`'s `ops@api.example`, `ops:cancel` (a path whose first
+  segment holds a `:`) to its `cancel`, and `localhost:8080/items` to its `8080/items`. Each now raises `ValueError`
+  before anything is sent, naming it and its scheme, as a walk refuses such a next URL: `url= takes a path, joined onto
+  base_url, or an absolute http or https URL (got 'ops:cancel', which has the scheme 'ops' and no host): ...`. Write a
+  path whose first segment holds a `:` after `./` (`t"./{operation}:cancel"`), and an absolute URL with its host.
+  Under a walk, such a next URL a pager forwards as a `str` read from a body raises the `ClientError` naming the page
+  whose response named it, as one forwarded as an `httpx2.URL` does, not the call's `ValueError`, which blamed the
+  caller for the server's data.
+- A call URL with a host and a scheme other than http and https (`ftp://files.example/report.csv`, a `str`, a t-string
+  or an `httpx2.URL`) reached the network transport, which failed it as a `TransportError`. It now raises `ValueError`
+  before anything is sent, as a walk refuses such a next URL: `url= takes a path, joined onto base_url, or an absolute
+  http or https URL (got 'ftp://files.example/report.csv', which has the scheme 'ftp'): headgate speaks HTTP`.
+- A middleware that answered with a response of its own over a sync stream (`content=` given an iterator, or an
+  `httpx2.SyncByteStream`) failed above the network transport with httpx2's bare `AssertionError`, naming nothing. It
+  now raises `TypeError` naming the middleware and what to write, as a custom transport's does: `middleware Cache
+  answered with a response whose stream is IteratorByteStream, not an httpx2.AsyncByteStream: build it with content=,
+  text= or json=, or over an httpx2.AsyncByteStream, since the client reads the body without blocking`. The request is
+  not sent again, and the response the middleware dropped is closed.
+- The standards page listed OPTIONS among the methods headgate retries after an ambiguous failure and hedges, which no
+  verb sends. It now names the ones it does: GET, HEAD, PUT, DELETE and QUERY.
+- A `RefusedError` with a `kind=` that is no `UpstreamStatusError` subclass, built in a reader's `refuse=` hook or its
+  decode function, was reported as the server's unreadable body: `ResponseParseError: unreadable 200 body for GET x:
+  kind= takes ...`. The `TypeError` it raises is now marked as the caller's mistake, so the call raises it as it is,
+  as from a `response_check=`, and its message says what to write: `kind= takes the UpstreamStatusError subclass the
+  client raises the refusal as (got the class ValueError): write kind=AuthError for a credential, kind=RateLimitError
+  for a quota or a rate limit, or leave it out for UpstreamStatusError`.
+- A `RefusedError`'s `repr` showed its message alone, `RefusedError('quota')`, hiding its code and the kind the client
+  raises it as. It now shows the refusal as it is built: `RefusedError('quota', code='Q', kind=RateLimitError)`.
+- `ClientError.source`, `ErrorDetails` and the errors guide said `source` is the host of the client's `base_url`. It
+  is, with a port that is not the scheme's default (`api.example:8443`), for a failure of the call; for a failure of
+  the auth's own work it is the auth's class name (`ShopTokenAuth`): a request it sends of its own (a
+  `CachedTokenAuth` mint's hop, an `Auth.own_request`), the token response it reads, or a token or a rotated
+  credential it refuses. Each now says so, as do the README, the configuration guide and `Client`'s docstring.
+- Defining a subclass of an event class (`CallFinished`, `DeprecationNoticed`, ...) raised a `TypeError` that ended on
+  a reason, `headgate sends its events, and an observer reads them by their fields`, where every other final class
+  says what to write instead. It now ends `read the events headgate sends by their fields, in an observer's
+  notify(event)`.
+- `check_codec(codec, record="Row")`, a record given as its name, was told to write `decode_with(..., Row)`, the call
+  the check makes inside, which the caller never wrote. The refusal now names the call that was made: `write the type
+  itself, check_codec(..., record=Row), not its name`.
+- A codec whose `decoder()` returns a builtin class in place of a function was taken once 0.17.0 refused only a model
+  class there, and each body was handed to the class, which misread it: `str(b"{}")` is `"b'{}'"`, `list(b"ab")` is
+  `[97, 98]`, `bool(b"false")` is `True`, and `dict(b"{}")` raised its own `TypeError` at the first body. A builtin
+  class whose call does not read bytes as its value, a parametrized one (`list[int]`) included, now raises `TypeError`
+  where the reader is built, naming the member: `Codec.decoder(dict[str, int]) returns a function of the body's bytes
+  (got the class str, a builtin class whose call does not read the bytes as its value): return the function the
+  library builds for the type, not the type itself`. `bytes`, `bytearray` and `memoryview`, and `int` and `float`,
+  which read the number the bytes spell, are taken as before.
+- Under the curl transport, a GET whose body a middleware gave in a stream no header frames (no `Content-Length` or
+  `Transfer-Encoding`) was cached by its URL alone: curl frames such a body itself and sends it whole, where httpx2's
+  own transports send none of it, so the answer to one search was stored and served to the next, whatever its body.
+  The cache now reads such a stream before it looks the request up, and holds it for the send, so its bytes decide:
+  one that holds any is neither looked up nor stored, on any transport. A stream wrapped around a GET's empty body, to
+  count what it sends, holds none, and is cached as before.
+- The testing guide did not say that a cassette replay can hand a request the response recorded for another: vcrpy
+  matches a request as the filter leaves it, so two that differ only in what the filter redacts or drops, a secret
+  query value such as `signature=` or a parameter `params=` names, look the same to it, and each is handed the first
+  recording of either not yet played, in the order they were recorded. It now says so, and what to do: record each
+  such call in a cassette of its own, or tell the requests apart by what the filter keeps, such as the path or an
+  ordinary query parameter. The behavior is unchanged.
+- `paginate()` refused `limit=`, `expect=` and `pages=`, which it once took, with the bare `paginate() got an
+  unexpected keyword argument 'limit'`, though `body=` got a hint and its docstring said `limit=` did. Each now says
+  what replaced it: `limit=` that a walk's page budget is `max_pages=`, with `on_limit='stop'` to end the walk there
+  without raising, and that an API's own limit goes in `params=`; `expect=` that each pager carries the reader of its
+  pages, passed first, `Cursor(reader(Page), items=..., next=..., param=...)`; and `pages=` that the pager is `pager=`.
+- A body keyword on a GET or HEAD `stream()`, `stream("x", json=value)`, was told to write `body=Json(value)`, which a
+  GET or HEAD stream then refuses. It now says what its `body=` refusal says, and how the body is written: `stream() got
+  an unexpected keyword argument 'json': a GET has no body, and the cache does not key one: use method='QUERY', the
+  safe read with a body, and write body=Json(value)`. A stream of a method with a body is told `write body=Json(value)`,
+  as before.
+- `HttpCache(methods={"GTE"})`, a method no client sends, was refused with the reason for a method with a body: `the
+  cache keys an entry by its URL, so two requests with different bodies would share one`. Such a method now gets its
+  own reason, as `RetryPolicy(methods=)` gives one, and is named before a method with a body: `methods= may name only
+  GET and HEAD (got GTE): no client sends such a method, so it would match no request; a client sends DELETE, GET,
+  HEAD, PATCH, POST, PUT and QUERY`.
+
 ## [0.17.0] - 2026-11-29
 
 An auth flow's own requests, and the rest of the reviews of 0.15.0 and 0.16.0. A flow marks a request it sends of its

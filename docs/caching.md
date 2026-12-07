@@ -36,17 +36,26 @@ statuses=frozenset({200}))`:
   matches, so `"series"` keeps `/v1/series/GDP` but not `/v1/timeseries`. A compiled pattern is searched for in the
   path, for what segments cannot say, such as a file name's prefix or extension:
   `paths=[re.compile(r"/fut_fin_txt_\d{4}\.zip$")]`. Neither looks at the query string. A fragment that names no
-  segment, or a pattern that matches an empty path, would match every path, and raises `ValueError`.
-- **`methods` names `GET` and `HEAD` only.** An entry is keyed by its URL, so two POSTs with different bodies would
-  share one; any other method raises `ValueError`. A POST is never cached, and neither is any request with a body:
+  segment, or a pattern that matches an empty path, would match every path, and raises `ValueError`. So does a
+  fragment that holds a `?` or a `#`, as a `Route` does, since a path is matched without its query (write `"search"`
+  for `"search?kind=full"`; a `?` escaped inside a segment is `%3F`, which is taken), and one another fragment there
+  covers, which adds nothing, since a request is cached when any of them matches: a repeat, or `"/a/b"` beside `"/a"`,
+  which matches every path it does, whichever comes first.
+- **`methods` names `GET` and `HEAD` only**, in any case of ASCII letters: `"get"` is `"GET"`, and a letter outside
+  ASCII is not upper-cased, as `stream(method=)` folds one. An entry is keyed by its URL, so two POSTs with different
+  bodies would share one; any other method raises `ValueError`, and one no client sends (a typo such as `"GTE"`) says
+  so, naming the methods a client sends. A POST is never cached, and neither is any request with
+  a body:
   `get()`, `head()` and a GET or HEAD `stream()` take no `body=`, and a call given one goes straight to the network,
   never looked up or stored, on every hop and whatever method a middleware sends it with. Nor is any hop of a call
   whose method is unsafe (a POST, PUT, PATCH or DELETE, with a body or without): the GET a 303 makes of it reads what
   the write changed, which a cache invalidates (RFC 9111 section 4.4), so it is fetched fresh. Nor is any request that
-  reaches the cache with a body, whoever wrote it: one in memory that is not empty, or one it is framed as carrying (a
-  `Content-Length` above 0, or a `Transfer-Encoding`), such as a body a middleware adds to a GET the call sent without
-  one, is part of what the request asks, which its URL does not say. A stream a middleware wraps around a GET's empty
-  body, to count what it sends, frames none, so that GET is cached as any is.
+  reaches the cache with a body, whoever wrote it: one it is framed as carrying (a `Content-Length` above 0, or a
+  `Transfer-Encoding`), or bytes it holds, in memory or in a stream nothing frames, such as a body a middleware adds to
+  a GET the call sent without one, is part of what the request asks, which its URL does not say. Such a stream is read
+  to tell, and held for the send, since the curl transport sends what it holds where httpx2's own send none of it. A
+  stream a middleware wraps around a GET's empty body, to count what it sends, holds no bytes, so that GET is cached as
+  any is.
 - **`statuses` names 2xx statuses other than 206 only.** hishel stores no other response, and a 206 holds part of a
   body; any other status raises `ValueError`, rather than being accepted and never stored.
 - **A request the three do not name is sent straight past hishel**: never looked up, never stored. A cache shows

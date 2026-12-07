@@ -37,7 +37,7 @@ _SCHEMALESS: Final = re.compile(r"<class '([^']+)'>")
 _UNSERIALIZABLE: Final = re.compile(r"Unable to serialize unknown type: <class '([^']+)'>")
 
 #: How many of a validation's failures a ``DecodeError`` message names; the count of the rest follows them.
-_ERRORS_SHOWN = 5
+_ERRORS_SHOWN: Final = 5
 
 #: What a message shows in place of the input: a key in a failure's location, or a value its reason would quote.
 _REDACTED: Final = "[...]"
