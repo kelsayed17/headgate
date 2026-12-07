@@ -21,7 +21,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanContext, SpanKind, StatusCode, format_span_id, format_trace_id
 
-from headgate import CallPolicy, HttpOptions, QueryParamAuth, TransportError, UpstreamStatusError, nothing
+from headgate import CallPolicy, QueryParamAuth, TransportError, UpstreamStatusError, nothing
 from headgate._user_agent import headgate_version
 from headgate.errors import ResponseParseError
 from headgate.events import AttemptFinished, CallFinished, CallInfo, CallStarted, RetryScheduled
@@ -252,17 +252,40 @@ async def test_the_call_span_is_a_child_of_the_callers_and_parent_of_the_transpo
     assert network.parent.span_id == _context(call).span_id
 
 
-async def test_as_middleware_alone_it_propagates_the_callers_context(telemetry: Telemetry) -> None:
-    """Write the caller's current span on a request of a call it did not observe, and nothing outside a span."""
-    fake = FakeTransport().reply("GET", "/v1/x")
-    built = client(fake, http=HttpOptions(), middleware=(telemetry.observer,))
-    await built.get("x", expect=nothing)
-    with telemetry.tracer.start_as_current_span("caller"):
-        await built.get("x", expect=nothing)
+def test_as_an_observer_alone_it_is_refused(telemetry: Telemetry) -> None:
+    """Refuse it in ``observers=`` alone, where its spans would never reach the server as trace context."""
+    alone = r"^middleware= takes the OpenTelemetryObserver .*\(got it in observers= alone\): pass the same instance"
+    with pytest.raises(ValueError, match=alone):
+        client(FakeTransport(), telemetry.observer)
 
-    outside, inside = fake.calls
-    assert "traceparent" not in outside.headers
-    assert inside.headers["traceparent"] == _traceparent(telemetry.span("caller"))
+
+def test_as_a_middleware_alone_it_is_refused(telemetry: Telemetry) -> None:
+    """Refuse it in ``middleware=`` alone, where it would open no span to write the trace context of."""
+    alone = r"^observers= takes the OpenTelemetryObserver .*\(got it in middleware= alone\): pass the same instance"
+    with pytest.raises(ValueError, match=alone):
+        client(FakeTransport(), middleware=(telemetry.observer,))
+
+
+def test_one_instance_as_the_observer_and_another_as_the_middleware_is_refused(telemetry: Telemetry) -> None:
+    """Refuse two instances, one in each: the middleware writes the spans its own instance opened, which are none."""
+    other = OpenTelemetryObserver(tracer_provider=telemetry.tracer_provider, meter_provider=telemetry.meter_provider)
+    with pytest.raises(ValueError, match=r"the same instance in both"):
+        client(FakeTransport(), telemetry.observer, middleware=(other,))
+
+
+async def test_a_request_of_no_call_it_saw_carries_the_callers_context(telemetry: Telemetry) -> None:
+    """Write the caller's current span on a request of no call it observed (a token mint's hop, say)."""
+    sent: list[httpx2.Request] = []
+
+    async def call_next(request: httpx2.Request) -> httpx2.Response:
+        """Record *request* and answer it."""
+        sent.append(request)
+        return httpx2.Response(200, request=request)
+
+    with telemetry.tracer.start_as_current_span("caller"):
+        await telemetry.observer(httpx2.Request("GET", "https://auth.example.test/token"), call_next)
+
+    assert sent[0].headers["traceparent"] == _traceparent(telemetry.span("caller"))
 
 
 def test_install_is_gone(telemetry: Telemetry) -> None:

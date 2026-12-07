@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Final, Protocol, override
 import httpx2
 
 from headgate._auth import SIGNER_EXT, SigningAuth, signed, unsigned
-from headgate._core import CallContext, CredentialCarrier, callable_name
+from headgate._core import CallContext, CredentialCarrier, callable_name, named
 from headgate.security._transport import VETTED_ORIGIN
 
 if TYPE_CHECKING:
@@ -84,7 +84,9 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
     What the middleware returns must be a response: anything else (``None`` from a forgotten ``return``, the unawaited
     ``call_next(request)``, a task running it) is a mistake, refused with ``TypeError`` rather than taken for a network
     failure and sent again. A coroutine it returned is closed first, so Python does not warn that it was never awaited,
-    and a task is cancelled, so the response it would get never holds a slot.
+    and a task is cancelled, so the response it would get never holds a slot. So is a response whose body is a sync
+    stream (``content=`` given an iterator, or an ``httpx2.SyncByteStream``), which the client cannot read without
+    blocking, as a custom transport's is.
 
     What it passes on must carry the call's state in ``request.extensions`` (its :class:`~headgate._core.CallContext`
     and the headers the call set), which the cache, the credential guard, the breaker and the call's options read: a
@@ -140,6 +142,14 @@ def _link(middleware: Middleware, call_next: Next) -> Next:
             msg = (
                 f"middleware {callable_name(middleware)} returned {type(result).__name__}, not an httpx2.Response: "
                 "write return await call_next(request), or return a response of its own"
+            )
+            raise TypeError(msg)
+        if not isinstance(result.stream, httpx2.AsyncByteStream):
+            # httpx2 asserts this above the network transport, so it raised a bare AssertionError naming nothing.
+            msg = (
+                f"middleware {callable_name(middleware)} answered with a response whose stream is "
+                f"{named(result.stream)}, not an httpx2.AsyncByteStream: build it with content=, text= or json=, or "
+                "over an httpx2.AsyncByteStream, since the client reads the body without blocking"
             )
             raise TypeError(msg)
         return result

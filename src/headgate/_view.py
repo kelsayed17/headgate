@@ -30,6 +30,9 @@ __all__ = ["KEEP", "ROOT_DEFAULTS", "VIEW_KEYS", "Keep", "ViewDefaults", "ViewOp
 class ViewOptions(TypedDict, total=False, closed=True):
     """The defaults :meth:`~headgate.Client.with_options` changes; an option left out keeps the outer one.
 
+    ``None`` turns off ``deadline`` and ``retry``; ``headers``, ``timeout`` and ``follow_redirects``, which cannot be
+    off, refuse it with ``TypeError``, as a call's do.
+
     * ``headers``: sent on every call of the view, over the client's; a call's ``headers=`` still wins a clash. Each
       is named once, and none is a header the client's auth sets, as for the client's.
     * ``timeout``: :class:`~headgate.Timeouts` whose set phases replace the client's; the others are kept.
@@ -85,7 +88,8 @@ class ViewDefaults:
     def layered(self, options: ViewOptions) -> ViewDefaults:
         """Return these defaults with a further view's *options* laid over them; an option left out keeps a setting.
 
-        :raises TypeError: for a ``retry`` or ``follow_redirects`` of the wrong kind (see
+        :raises TypeError: for ``headers``, a ``retry`` or ``follow_redirects`` of the wrong kind, and ``None`` for
+            ``headers``, ``timeout`` or ``follow_redirects``, which cannot be off (see
             :func:`~headgate._call_options.check_overrides`).
         :raises ValueError: for a deadline that is not positive and finite, and headers that name a header twice.
         """

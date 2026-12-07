@@ -39,8 +39,8 @@ from headgate._core import (
     check_int,
     check_kind,
     check_number,
-    check_status,
     current_timing,
+    option_text,
     refuse_subclass,
     sealed,
 )
@@ -99,6 +99,34 @@ class _NoJson(enum.Enum):
 #: ``Respond(json=)`` when it is given none: no JSON body.
 _NO_JSON: Final = _NoJson.NO_JSON
 
+#: The statuses whose response has no body, whatever its head says (RFC 9110): it is complete once its head arrives.
+NO_BODY: Final = frozenset({204, 304})
+
+#: The statuses of an answer, and the interim ones httpx2 reads past to the answer after them.
+_FINAL: Final = range(200, 600)
+_INTERIM: Final = range(100, 200)
+
+
+def check_final_status(option: str, value: object, wanted: str) -> None:
+    """Refuse a *value* for *option* that is no final status, the status of an answer: an ``int`` from 200 to 599.
+
+    httpx2 reads past an interim 1xx to the answer after it, and hands back a 101 only with the connection it switched
+    to another protocol, which no fake has, so neither fake answers with a 1xx.
+
+    :raises TypeError: for a value that is not an ``int``, a ``bool`` included, naming the option and *wanted*.
+    :raises ValueError: for an ``int`` outside 200-599, naming it, and saying why for a 1xx.
+    """
+    check_int(option, value, wanted)
+    if value in _FINAL:
+        return
+    why = ""
+    if value == httpx2.codes.SWITCHING_PROTOCOLS:
+        why = ": a 101 switches the connection to another protocol, which no fake can"
+    elif value in _INTERIM:
+        why = ": httpx2 reads past an interim 1xx to the answer after it, so give that answer's status"
+    msg = f"{option_text(option)} takes a final status, 200 to 599 (got {value}){why}"
+    raise ValueError(msg)
+
 
 @final
 class _HeaderLines:
@@ -132,17 +160,19 @@ class _HeaderLines:
 class Respond:
     """Answer with ``status_code``, ``headers``, and a body: ``json``, sent as ``application/json``, or ``content``.
 
-    Every field but ``status_code`` is given by keyword. ``status_code`` is an HTTP status, 100 to 599: any other
-    raises ``ValueError``. ``headers`` is held as the lines it was given, each repeated line kept, and read as a new
-    ``httpx2.Headers`` of them each time, so an edit to it, or to what was given, changes nothing the step answers.
-    ``retry_after`` adds a ``Retry-After`` header with that many seconds, in plain digits: whole seconds as RFC 9110's
-    delta-seconds, and a fraction as a decimal, which headgate reads too. A negative or non-finite one raises
-    ``ValueError``, and so does one beside a ``Retry-After`` in ``headers``. ``json`` must be builtins JSON can carry,
-    as a :class:`~headgate.Json` body's value must, ``None`` sent as ``null``: anything else raises ``TypeError``, and
-    ``NaN``, an infinity or a value that holds itself ``ValueError``, where the step is built. It is encoded each time
-    the step answers, and sent as the ``Content-Type`` that ``headers`` sets, if it sets one
+    Every field but ``status_code`` is given by keyword. ``status_code`` is a final status, 200 to 599: any other, a
+    1xx included, raises ``ValueError``, since httpx2 hands back no interim 1xx as an answer, and a 101 only with a
+    connection switched to another protocol, which no fake has. ``headers`` is held as the lines it was given, each
+    repeated line kept, and read as a new ``httpx2.Headers`` of them each time, so an edit to it, or to what was given,
+    changes nothing the step answers. ``retry_after`` adds a ``Retry-After`` header with that many seconds, in plain
+    digits: whole seconds as RFC 9110's delta-seconds, and a fraction as a decimal, which headgate reads too. A negative
+    or non-finite one raises ``ValueError``, and so does one beside a ``Retry-After`` in ``headers``. ``json`` must be
+    builtins JSON can carry, as a :class:`~headgate.Json` body's value must, ``None`` sent as ``null``: anything else
+    raises ``TypeError``, and ``NaN``, an infinity or a value that holds itself ``ValueError``, where the step is built.
+    It is encoded each time the step answers, and sent as the ``Content-Type`` that ``headers`` sets, if it sets one
     (``application/problem+json``, say). A body is given one way: a ``json`` beside a ``content`` raises
-    ``ValueError``.
+    ``ValueError``, and so does either beside a 204 or a 304, which has no body (RFC 9110). A HEAD is answered with the
+    step's status and headers alone, a ``json`` body's ``Content-Type`` included, as the network answers one.
     """
 
     status_code: int = 200
@@ -153,9 +183,15 @@ class Respond:
     retry_after: float | None = None
 
     def __post_init__(self) -> None:
-        """Refuse a field of the wrong kind, and a ``retry_after`` no ``Retry-After`` can say: negative or infinite."""
-        check_status("status_code", self.status_code, "a status, an int")
+        """Refuse a field of the wrong kind, a body its status has none of, and a ``retry_after`` no header can say."""
+        check_final_status("status_code", self.status_code, "a status, an int")
         check_kind("content", self.content, bytes, "the body's bytes")
+        if self.status_code in NO_BODY and (self.content or self.json is not _NO_JSON):
+            msg = (
+                f"Respond({self.status_code}) takes no json= or content=: a {self.status_code} has no body (RFC 9110), "
+                "so the network sends none"
+            )
+            raise ValueError(msg)
         if self.json is not _NO_JSON:
             if self.content:
                 msg = (
@@ -394,10 +430,6 @@ async def _lost(request: httpx2.Request) -> None:
     raise httpx2.ReadError(msg, request=request)
 
 
-#: The statuses whose response has no body, whatever its head says (RFC 9110): it is complete once its head arrives.
-_NO_BODY: Final = frozenset({204, 304})
-
-
 @dataclass(slots=True)
 class _Write:
     """How much of a request a send wrote, and whether that was all of it."""
@@ -554,7 +586,7 @@ def _complete(request: httpx2.Request, status: int, headers: list[tuple[bytes, b
     One to a HEAD, or with a 204 or a 304, has no body, whatever its head says (RFC 9110), and one whose head declares
     one ``Content-Length`` has all of its body once that many bytes arrived.
     """
-    if request.method == "HEAD" or status in _NO_BODY:
+    if request.method == "HEAD" or status in NO_BODY:
         return True
     declared = [value.strip() for name, value in headers if name.lower() == b"content-length"]
     return declared == [str(len(content)).encode()]
@@ -565,9 +597,12 @@ def _respond(
 ) -> httpx2.Response:
     """Return the response *step* describes, whose body records its close in *call*, and is cut short by *cut*.
 
-    A response complete as its framing says is never cut: the drop after it loses nothing, as on the network.
+    A response complete as its framing says is never cut: the drop after it loses nothing, as on the network. A HEAD's
+    has no body, whatever the step's, as the network sends none.
     """
     headers, content = response_parts(step)
+    if request.method == "HEAD":
+        content = b""
     whole = cut is None or _complete(request, step.status_code, headers, content)
     body = _TrackedBody(content, call, cut=None if whole else cut)
     response = httpx2.Response(step.status_code, headers=headers, stream=body, request=request)

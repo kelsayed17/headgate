@@ -169,8 +169,8 @@ _UNFETCHABLE: Final = [
 
 @pytest.mark.parametrize(
     "pager",
-    [_HeaderUrl(), NextUrl(_INTS, items=_items, next=_next), LinkHeader(_INTS, items=_items)],
-    ids=["own", "next-url", "link-header"],
+    [_HeaderUrl(), _BodyStr(), NextUrl(_INTS, items=_items, next=_next), LinkHeader(_INTS, items=_items)],
+    ids=["own", "own-str", "next-url", "link-header"],
 )
 @pytest.mark.parametrize(("target", "named"), _UNFETCHABLE, ids=["file", "mailto", "data", "javascript", "urn", "ftp"])
 async def test_a_next_url_the_walk_cannot_fetch_is_the_servers_bad_data(
@@ -179,6 +179,7 @@ async def test_a_next_url_the_walk_cannot_fetch_is_the_servers_bad_data(
     """Raise ``ClientError`` for a next URL from the wire that is no http or https URL with a host, sending nothing.
 
     The URL is the server's bad data, not the caller's mistake, so it is named with the page whose response named it.
+    One a pager forwards as a ``str`` with a scheme and no host raised the call's ``ValueError``, blaming the caller.
     """
     sent: list[httpx2.Request] = []
     answers = {
@@ -214,6 +215,25 @@ async def test_an_https_next_url_with_no_host_is_refused_on_an_http_walk() -> No
         "fetches only http and https URLs with a host"
     )
     assert len(fake.calls) == 1
+
+
+async def test_a_str_next_url_with_a_host_and_no_scheme_resolves_against_the_answering_url() -> None:
+    """Resolve a ``str`` next URL ``//cdn.example/...`` against the page that named it, as an ``httpx2.URL`` is.
+
+    A call refuses a URL with a host and no scheme as the caller's mistake; from the wire it is a reference to another
+    host, which the walk follows over the answering page's scheme, as it does an absolute next URL.
+    """
+    sent: list[httpx2.Request] = []
+    answers = {
+        "/v1/things": httpx2.Response(200, json={"items": [1], "next": "//cdn.example/v1/page2"}),
+        "/v1/page2": httpx2.Response(200, json={"items": [2]}),
+    }
+    async with _client(answers, sent) as client:
+        items = await client.paginate("things", pager=_BodyStr()).collect()
+
+    assert items == [1, 2]
+    assert str(sent[-1].url) == "https://cdn.example/v1/page2"
+    assert "authorization" not in sent[-1].headers
 
 
 async def test_a_str_next_url_that_does_not_parse_names_the_page_that_named_it() -> None:

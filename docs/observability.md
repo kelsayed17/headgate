@@ -73,8 +73,9 @@ client = Client(base_url="https://api.example", observers=(otel,), middleware=(o
 ```
 
 It is both an observer, which turns a call's events into its span, and a middleware, which writes the span's trace
-context onto every attempt, so it is passed as both. Put it first among the middleware, so every other middleware runs
-inside its span. Every call then gets:
+context onto every attempt, so the same instance is passed as both. Either alone half-works, so `Client()` raises
+`ValueError` for one given in `observers=` or `middleware=` alone, naming the other. Put it first among the middleware,
+so every other middleware runs inside its span. Every call then gets:
 
 - **one CLIENT span per logical call**, named `GET` or `GET series/{series_id}`, covering every attempt, backoff wait,
   token mint and the body read, with the stable HTTP semantic-convention attributes: `http.request.method`,
@@ -85,7 +86,9 @@ inside its span. Every call then gets:
   `http.request.resend_count`;
 - **W3C Trace Context on every attempt**: `traceparent` (and `tracestate`) is written onto each send, re-sends included,
   and the call's span is current while an attempt is in flight. Baggage is not sent unless you pass a propagator that
-  sends it.
+  sends it, and no context at all with `propagator=CompositePropagator([])` (`opentelemetry.propagators.composite`),
+  for spans that stay your own. With `tracer_provider=NoOpTracerProvider()` (`opentelemetry.trace`) it records no
+  span and sends the caller's own context on.
 
 It works with any SDK `TracerProvider`, with Logfire, and with Sentry's OpenTelemetry integration. For a span per
 physical send as well, add `opentelemetry-instrumentation-httpx`'s `HTTPX2ClientInstrumentor().instrument()`: it
@@ -103,6 +106,9 @@ provider's own header first if it uses another.
 A provider retiring an endpoint says so on its responses. When a response carries a valid `Deprecation` header (RFC
 9745's `@<epoch>` date, or the older `true` or HTTP-date forms) or a `Sunset` date (RFC 8594), the call emits a
 `DeprecationNoticed` event with the parsed dates and the `rel="deprecation"` and `rel="sunset"` links, resolved and redacted.
+Its `deprecated` is whether the endpoint is deprecated now: `True` for `Deprecation: true` and for a date the client's
+wall clock has reached, and `False` for a date to come, which RFC 9745 reads as when the endpoint will be deprecated,
+and for a `Sunset` alone; `deprecated_at` holds the date either way.
 An observer that alerts on it finds every endpoint a client depends on that is going away, before it does.
 
 ## User-Agent

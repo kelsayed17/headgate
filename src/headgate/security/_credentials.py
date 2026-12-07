@@ -42,7 +42,8 @@ A redirect off that origin is refused as :class:`~headgate.errors.ForbiddenDesti
 trusted origin's included, rather than followed with what the guard cannot tell apart from the rest of the request (a
 client secret in a header of the auth's own, or in the form body, which httpx2 sends again on a 307 or 308): the
 trusted origins are trusted with the call's credentials, not with an auth's own. Only a request its auth prepared gets
-that trust, never one that sets the extensions itself.
+that trust: one a flow marks itself, with these extensions, or a mint's hop it moves to another origin, is refused as
+``TypeError`` before it is sent (:func:`~headgate.cache._credentials.mark_caller_credentials`).
 
 **A body an auth's hook or flow wrote** (marked with :data:`BODY_STAMPED`: a token an ``attach`` put in the form, a
 session a flow wrote into the call's body) goes to trusted origins only, for the same reason: a hop to any other origin

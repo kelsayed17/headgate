@@ -9,13 +9,14 @@ unknown-field promise, a record type of the codec's own kind.
 """
 
 import traceback
+from collections.abc import Callable
 from typing import Final
 
 from typing_extensions import TypeForm
 
-from headgate._codec import MEDIA_TYPE, Codec, _encoder, check_is_codec, decode_with
-from headgate._core import check_kind
+from headgate._codec import Codec, _decoder, _encoder, _translated, check_is_codec
 from headgate._failures import is_reader_misuse
+from headgate._request_body import check_content_type
 from headgate.errors import DecodeError
 
 __all__ = ["check_codec"]
@@ -24,10 +25,10 @@ __all__ = ["check_codec"]
 _PLANTED: Final = "hg-secret-0b7f3a9c"
 
 
-def _refused(codec: Codec, content: bytes, type_: TypeForm[object], what: str) -> DecodeError:
-    """Return the :class:`DecodeError` *codec* raises reading *content* as *type_*, or fail saying it took *what*."""
+def _refused(codec: Codec, read: Callable[[bytes], object], content: bytes, what: str) -> DecodeError:
+    """Return the :class:`DecodeError` *codec*'s *read* raises for *content*, or fail saying it took *what*."""
     try:
-        value = decode_with(codec, content, type_)
+        value = read(content)
     except DecodeError as exc:
         return exc
     except Exception as exc:
@@ -62,7 +63,6 @@ def _refuses_unknown_classes(codec: Codec) -> None:
 def check_codec(codec: Codec, *, record: TypeForm[object] | None = None) -> None:
     """Check that *codec* keeps the promises headgate's own codecs keep; raise ``AssertionError`` at the first broken.
 
-    * its ``media_type`` is a media type;
     * a value it writes reads back equal;
     * building a decoder for a class it cannot decode (a plain class with no fields) raises ``TypeError``, so a reader
       of a type the codec does not support fails where it is built, not at its first body as an unreadable response;
@@ -82,25 +82,27 @@ def check_codec(codec: Codec, *, record: TypeForm[object] | None = None) -> None
         member that breaks the protocol, naming it, as a reader or a writer of the codec raises it: a ``media_type``
         that is not a ``str``, a ``decoder`` or an ``encoder`` that is async or returns no synchronous function, an
         encoder's function that writes anything but ``bytes``, and a ``describe`` that raises or returns anything but a
-        ``str``.
+        ``str``; and for a *record* the codec refuses, such as a type's name, which is told to write
+        ``check_codec(..., record=Row)``.
+    :raises ValueError: for a ``media_type`` a writer of the codec refuses, as it refuses it: one that is empty, that
+        no header can carry (a line break, a NUL, or a character outside ASCII, its parameters' included), or that is
+        not ``type/subtype``.
     """
     check_is_codec(codec)
     name = type(codec).__name__
-    check_kind(f"{name}.media_type", codec.media_type, str, "a media type, such as 'application/json'")
-    if not MEDIA_TYPE.fullmatch(codec.media_type):
-        msg = f"{name}.media_type {codec.media_type!r} is not a media type, such as 'application/json'"
-        raise AssertionError(msg)
+    check_content_type(f"{name}.media_type", codec.media_type)
 
     # First, so a decoder() or an encoder() that breaks the protocol is named as such, for a type the codec reads.
     counts = _encoder(codec, dict[str, int])({"a": 1})
-    if (read := decode_with(codec, counts, dict[str, int])) != {"a": 1}:
+    ints = _reading(codec, dict[str, int])
+    if (read := ints(counts)) != {"a": 1}:
         msg = f"{name} wrote {{'a': 1}} and read back {read!r}"
         raise AssertionError(msg)
     _refuses_unknown_classes(codec)
 
     for planted in ({"a": _PLANTED}, {_PLANTED: "a"}):
         mistyped = _encoder(codec, dict[str, str])(planted)
-        refusal = _refused(codec, mistyped, dict[str, int], "a string where an int is declared")
+        refusal = _refused(codec, ints, mistyped, "a string where an int is declared")
         if _PLANTED in str(refusal):
             msg = f"{name}.describe() repeats the input ({str(refusal)!r}): a body's value or key may be a credential"
             raise AssertionError(msg)
@@ -112,14 +114,15 @@ def check_codec(codec: Codec, *, record: TypeForm[object] | None = None) -> None
             raise AssertionError(msg)
 
     numeric = _encoder(codec, dict[str, str])({"a": "1"})
-    _refused(codec, numeric, dict[str, int], "a numeric string where an int is declared")
+    _refused(codec, ints, numeric, "a numeric string where an int is declared")
 
-    _refused(codec, counts[: len(counts) // 2], dict[str, int], "a cut-short body")
+    _refused(codec, ints, counts[: len(counts) // 2], "a cut-short body")
 
     if record is not None:
+        records = _reading(codec, record, "check_codec(..., record={})")
         extra = _encoder(codec, dict[str, object])({"value": 1, "added_by_the_provider": "x"})
         try:
-            decoded = decode_with(codec, extra, record)
+            decoded = records(extra)
         except DecodeError as exc:
             msg = f"{name} refused a body with a field {record!r} does not declare: it must ignore it"
             raise AssertionError(msg) from exc
@@ -127,9 +130,17 @@ def check_codec(codec: Codec, *, record: TypeForm[object] | None = None) -> None
             msg = f"{name} read {decoded!r} from a body with a field {record!r} does not declare: it must ignore it"
             raise AssertionError(msg)
         mistyped = _encoder(codec, dict[str, str])({"value": "1"})
-        _refused(codec, mistyped, record, "a record whose int field holds a numeric string")
+        _refused(codec, records, mistyped, "a record whose int field holds a numeric string")
         array = _encoder(codec, list[dict[str, int]])([{"value": 1}])
-        _refused(codec, array, record, "an array where a record is declared")
+        _refused(codec, records, array, "an array where a record is declared")
+
+
+def _reading[T](codec: Codec, type_: TypeForm[T], asked_by: str | None = None) -> Callable[[bytes], T]:
+    """Return *codec*'s decoder for *type_*, built once, raising its ``errors`` as ``DecodeError``, as a reader does.
+
+    *asked_by* spells the call it is built for, which a flavor's refusal of a type's name says to write in.
+    """
+    return _translated(codec, _decoder(codec, type_, asked_by))
 
 
 def _listed(errors: type[Exception] | tuple[type[Exception], ...]) -> tuple[type[Exception], ...]:

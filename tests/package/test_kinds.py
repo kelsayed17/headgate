@@ -321,12 +321,15 @@ _CASES: Final = [case for case in _EVERY_CASE if case[0] not in _ANY_VALUE]
 
 
 async def _as_written(result: object) -> None:
-    """Use *result* as the code that made the call goes on: await it, or enter and leave it."""
-    if inspect.isawaitable(result):
-        await result
-    elif isinstance(result, contextlib.AbstractAsyncContextManager):
+    """Use *result* as the code that made the call goes on: enter and leave it, or await it.
+
+    A stream's opener is entered, not awaited: it has an ``__await__`` only to refuse an ``await`` in words.
+    """
+    if isinstance(result, contextlib.AbstractAsyncContextManager):
         async with result:
             pass
+    elif inspect.isawaitable(result):
+        await result
     elif isinstance(result, contextlib.AbstractContextManager):
         with result:
             pass

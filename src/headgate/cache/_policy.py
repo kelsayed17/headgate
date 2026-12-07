@@ -34,8 +34,11 @@ from headgate._core import (
     check_number,
     check_statuses,
     path_has_fragment,
+    path_segments,
     refuse_subclass,
+    segments_hold,
 )
+from headgate.retry._policy import SENT_METHODS
 
 __all__ = ["HttpCache", "Partition", "caches_request", "stores_status"]
 
@@ -79,10 +82,10 @@ class HttpCache:
     ``partition`` decides who sees an entry (:class:`Partition`); entries are per credential unless it says otherwise.
 
     What is stored: a request whose method is in ``methods`` (``GET`` by default; ``GET`` and ``HEAD`` only, since the
-    URL is the key) and whose path matches one of ``paths`` (any path by default), answered with a status in
-    ``statuses`` (200 by default). A string in ``paths`` is one or more whole segments, matched as
-    :class:`~headgate.Route` matches; a compiled pattern is searched for in the path, for what segments cannot say,
-    such as a file name's prefix or extension. An empty collection, which would store nothing, is refused:
+    URL is the key, in any case of ASCII letters) and whose path matches one of ``paths`` (any path by default),
+    answered with a status in ``statuses`` (200 by default). A string in ``paths`` is one or more whole segments,
+    matched as :class:`~headgate.Route` matches; a compiled pattern is searched for in the path, for what segments
+    cannot say, such as a file name's prefix or extension. An empty collection, which would store nothing, is refused:
     ``cache=None`` is a client without a cache.
 
     :raises TypeError: for a ``storage`` that is not a hishel ``AsyncBaseStorage``, a ``partition`` that is not a
@@ -90,8 +93,11 @@ class HttpCache:
         (read one letter at a time), a number or a one-shot iterator; and for an entry of the wrong kind in one, a
         path that is neither a ``str`` nor a pattern compiled from one included, naming it.
     :raises ValueError: for a ``ttl`` that is not a positive finite number, a method in ``methods`` other than ``GET``
-        and ``HEAD``, a status in ``statuses`` outside 2xx or a 206, a fragment in ``paths`` that names no segment or
-        a pattern that matches an empty path, and an empty ``methods``, ``paths`` or ``statuses``.
+        and ``HEAD`` (one no client sends, a typo such as ``GTE``, named as such first), a status in ``statuses``
+        outside 2xx or a 206, a fragment in ``paths`` that names no segment, holds a ``?`` or a ``#`` (a query's or a
+        fragment's, which no path holds; ``%3F`` is a ``?`` inside a segment), or adds nothing to another one there,
+        which matches every path it does (a repeat, or ``"/a/b"`` beside ``"/a"``), a pattern that matches an empty
+        path, and an empty ``methods``, ``paths`` or ``statuses``.
     """
 
     storage: AsyncBaseStorage
@@ -115,14 +121,9 @@ class HttpCache:
             raise ValueError(msg)
         _refuse_none("methods", self.methods, "('GET',)", "GET")
         check_names("methods", self.methods, "a collection of methods, such as ('GET',)")
-        methods = frozenset(method.upper() for method in self.methods)
+        methods = frozenset(map(_folded, self.methods))
         _refuse_empty("methods", methods)
-        if bodied := sorted(methods - _URL_KEYED_METHODS):
-            msg = (
-                f"methods= may name only GET and HEAD (got {', '.join(bodied)}): the cache keys an entry by its "
-                f"URL, so two requests with different bodies would share one"
-            )
-            raise ValueError(msg)
+        _refuse_unkeyed(methods)
         object.__setattr__(self, "methods", methods)
         if self.paths is not None:
             check_names(
@@ -135,6 +136,7 @@ class HttpCache:
             _refuse_empty("paths", paths)
             for path in paths:
                 _check_path(path)
+            _refuse_covered([path for path in paths if isinstance(path, str)])
             object.__setattr__(self, "paths", paths)
         _refuse_none("statuses", self.statuses, "(200,)", "200")
         check_statuses("statuses", self.statuses, "a collection of statuses, such as (200,)")
@@ -162,9 +164,40 @@ def caches_request(cache: HttpCache, method: str, path: str) -> bool:
 
     ``paths`` left ``None`` matches any path. Any other request is sent past the cache: never looked up, never stored.
     """
-    if method.upper() not in cache.methods:
+    if _folded(method) not in cache.methods:
         return False
     return cache.paths is None or any(_matches(path, rule) for rule in cache.paths)
+
+
+def _refuse_unkeyed(methods: frozenset[str]) -> None:
+    """Refuse a method among *methods*, folded, that a URL cannot key: first one no client sends, then one with a body.
+
+    :raises ValueError: naming them, and why: a method no client sends (a typo, ``GTE``) would match no request, as
+        ``RetryPolicy(methods=)`` says of one; one with a body would have two requests with different bodies share an
+        entry.
+    """
+    others = methods - _URL_KEYED_METHODS
+    if unsent := sorted(others - SENT_METHODS):
+        sent = sorted(SENT_METHODS)
+        msg = (
+            f"methods= may name only GET and HEAD (got {', '.join(unsent)}): no client sends such a method, so it "
+            f"would match no request; a client sends {', '.join(sent[:-1])} and {sent[-1]}"
+        )
+        raise ValueError(msg)
+    if bodied := sorted(others):
+        msg = (
+            f"methods= may name only GET and HEAD (got {', '.join(bodied)}): the cache keys an entry by its URL, so "
+            "two requests with different bodies would share one"
+        )
+        raise ValueError(msg)
+
+
+def _folded(method: str) -> str:
+    """Return *method* upper-cased in ASCII alone, as ``stream(method=)`` folds one; one outside ASCII, as it is.
+
+    ``str.upper()`` makes ``POST`` of a ``post`` spelt with U+017F, a long s, which no client sends.
+    """
+    return method.upper() if method.isascii() else method
 
 
 def stores_status(cache: HttpCache, status: int) -> bool:
@@ -203,9 +236,19 @@ def _storable(status: int) -> bool:
 def _check_path(path: str | re.Pattern[str]) -> None:
     """Refuse a fragment naming no segment, and a pattern matching an empty path: each would match every path.
 
-    A pattern compiled from bytes, which no path is, is refused too.
+    A fragment holding a ``?`` or a ``#`` is refused too, as ``Route`` refuses one: a path is matched as it is sent,
+    percent-encoded, so it holds neither, and what follows one is a query or a fragment, which no path rule matches.
+    So is a pattern compiled from bytes, which no path is.
     """
     if isinstance(path, str):
+        if (cut := next((index for index, char in enumerate(path) if char in "?#"), None)) is not None:
+            head = path[:cut]
+            instead = f", so write {head!r}" if head.strip("/") else ""
+            msg = (
+                f"paths= takes path segments, such as '/exports', or a pattern (got {path!r}): a path rule matches a "
+                f"call's path, never its query or fragment{instead}"
+            )
+            raise ValueError(msg)
         check_fragment(path)
     elif isinstance(path.pattern, bytes):
         msg = f"paths= takes patterns of str, as a path is (got the bytes pattern {path.pattern!r})"
@@ -213,6 +256,30 @@ def _check_path(path: str | re.Pattern[str]) -> None:
     elif path.search("") is not None:
         msg = f"a path pattern must not match an empty path, or it matches every path (got {path.pattern!r})"
         raise ValueError(msg)
+
+
+def _refuse_covered(fragments: list[str]) -> None:
+    """Refuse a fragment another one among *fragments* covers: one whose segments it holds matches every path it does.
+
+    A request is cached when any of ``paths`` matches, so such a fragment adds nothing, whichever comes first: a
+    repeat, or ``"/a/b"`` beside ``"/a"``, as ``CallPolicy(routes=)`` refuses a route that never applies.
+
+    :raises ValueError: naming both, and what to write instead.
+    """
+    for index, fragment in enumerate(fragments):
+        segments = path_segments(fragment)
+        for other_index, other in enumerate(fragments):
+            if other_index == index or not segments_hold(segments, other):
+                continue
+            if path_segments(other) != segments:
+                msg = (
+                    f"paths= holds {fragment!r}, which adds nothing: {other!r} matches every path it does; drop "
+                    f"{fragment!r}"
+                )
+                raise ValueError(msg)
+            if other_index < index:  # the same paths: named once, at the second of the two
+                msg = f"paths= holds {other!r} and {fragment!r}, which match the same paths: keep one"
+                raise ValueError(msg)
 
 
 def _matches(path: str, rule: str | re.Pattern[str]) -> bool:

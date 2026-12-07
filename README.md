@@ -395,9 +395,10 @@ Every option, its validation and the precedence of call, view, route and policy:
 Every verb (`get`, `post`, `put`, `patch`, `delete`, `head`, `query`) takes the URL and `expect=`, which every verb
 requires (`head(url, expect=nothing)` for a HEAD, which reads no body), and optionally `retry=` (a `RetryPolicy`, or
 `None` to send once), `follow_redirects=`, `cache_ttl=` (on a `get` or `head`, the only verbs a cache stores),
-`timeout=`, `deadline=`, `idempotency_key=`, `max_response_bytes=`, and the request options `params=`, `headers=` and
-`body=` (what a flavor's `writer` wrote, `Json`, `Form`, `Multipart` or `Raw`); an option left out takes the view's or
-the client's.
+`timeout=`, `deadline=`, `max_response_bytes=`, and the request options `params=` and `headers=`; a verb with a body
+(`post`, `put`, `patch`, `delete`, `query`) takes `body=` too (what a flavor's `writer` wrote, `Json`, `Form`,
+`Multipart` or `Raw`) and `idempotency_key=`, which a GET or HEAD, being safe, refuses. An option left out takes the
+view's or the client's.
 `client.with_options(headers=..., timeout=..., deadline=..., retry=..., follow_redirects=...)` returns a view with other
 defaults that shares the pool, the budgets and the breakers; the client it came from owns the pool.
 
@@ -420,7 +421,8 @@ ClientError                      also: an unparsable URL, a pagination loop
 └── ClientConfigurationError     our own setup is wrong
 ```
 
-Every error carries `source` (the client's host), `method`, `url` (credentials redacted), `request_id`, `attempts`,
+Every error carries `source` (who failed: the host of the client's `base_url`, with a port that is not the default, or
+the auth's class name for a failure of the auth's own work), `method`, `url` (credentials redacted), `request_id`, `attempts`,
 `retryable`, `retry_after`, `sent` (whether any byte can have reached the network) and a note per attempt (`attempt 2/3: 503 Service Unavailable (Retry-After 2.0s) after 0.41s`). An `UpstreamStatusError`
 adds `status_code`, the provider's `code` and its RFC 9457 `problem`. All of them pickle.
 

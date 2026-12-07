@@ -487,6 +487,90 @@ async def test_an_idempotency_key_the_caller_set_in_headers_is_kept() -> None:
     assert script.sent[0].headers["idempotency-key"] == _KEY
 
 
+@pytest.mark.parametrize(
+    ("keys", "header", "shown"),
+    [
+        (None, "idempotency-KEY", "Idempotency-Key"),
+        (IdempotencyKeys(header="X-Request-Key"), "x-request-key", "X-Request-Key"),
+    ],
+    ids=["standard-header", "policy-header"],
+)
+async def test_an_idempotency_key_given_twice_at_the_call_is_refused(
+    keys: IdempotencyKeys | None, header: str, shown: str
+) -> None:
+    """Refuse ``idempotency_key=`` beside the key's header in the call's own ``headers=``, in any case, unsent.
+
+    The header's key was sent, and ``idempotency_key=`` silently dropped.
+    """
+    script = Script()
+    client = _client(script, policy=CallPolicy(idempotency=keys))
+    message = rf"^idempotency_key= and headers= both set {shown}: give the key once, as idempotency_key= or in "
+    with pytest.raises(ValueError, match=message + "headers=, not both$"):
+        await client.post("orders", expect=nothing, headers={header: "a"}, idempotency_key="b")
+    with pytest.raises(ValueError, match=message):
+        async with client.stream("orders", method="PUT", headers={header: "a"}, idempotency_key="b"):
+            pass
+
+    assert script.sent == []
+
+
+async def test_a_calls_idempotency_key_wins_over_a_views_and_the_clients_header() -> None:
+    """Send the call's ``idempotency_key=`` over the header a view or the client sets, as every call option wins.
+
+    The view's or the client's header was sent, and the call's own key silently dropped.
+    """
+    script = Script()
+    client = _client(script, http=HttpOptions(headers={"Idempotency-Key": "client"}))
+    await client.post("orders", expect=nothing, idempotency_key=_KEY)
+    await client.with_options(headers={"Idempotency-Key": "view"}).post("orders", expect=nothing, idempotency_key=_KEY)
+    await client.post("orders", expect=nothing)
+
+    assert [request.headers.get_list("idempotency-key") for request in script.sent] == [[_KEY], [_KEY], ["client"]]
+
+
+#: Why a GET or a HEAD takes no idempotency key, as each refusal says it.
+_SAFE = "{method} is safe: sending it again changes nothing, so a key means nothing on it; leave idempotency_key= out$"
+
+
+async def test_a_get_or_a_head_refuses_an_idempotency_key_where_it_is_given() -> None:
+    """Refuse ``idempotency_key=`` on a GET or a HEAD, a verb's or a stream's, naming the method, unsent.
+
+    A key was sent on each, where it means nothing: re-sending a safe request is safe without one.
+    """
+    script = Script()
+    client = _client(script, policy=CallPolicy(idempotency=IdempotencyKeys()))
+    key: Any = {"idempotency_key": _KEY}
+    unexpected = "got an unexpected keyword argument 'idempotency_key': a "
+    with pytest.raises(TypeError, match=rf"^get\(\) {unexpected}" + _SAFE.format(method="GET")):
+        await client.get("orders", expect=nothing, **key)
+    with pytest.raises(TypeError, match=rf"^head\(\) {unexpected}" + _SAFE.format(method="HEAD")):
+        await client.head("orders", expect=nothing, **key)
+    # The generic refusal named nothing: an event stream is a GET, so it takes no key, as get() says.
+    events = r"^events\(\) got an unexpected keyword argument 'idempotency_key': events\(\) opens a GET, and a "
+    with pytest.raises(TypeError, match=events + _SAFE.format(method="GET")):
+        client.events("feed", **key)
+    # Refused at the call, naming stream(), where it was refused only once the block was entered, naming nothing.
+    for method in ("GET", "HEAD"):
+        with pytest.raises(TypeError, match=rf"^stream\(\) {unexpected}" + _SAFE.format(method=method)):
+            client.stream("orders", method=cast("Any", method), idempotency_key=_KEY)
+    with pytest.raises(TypeError, match=rf"^stream\(\) {unexpected}" + _SAFE.format(method="GET")):
+        client.stream("orders", **key)
+
+    assert script.sent == []
+
+
+async def test_every_method_that_is_not_a_get_or_a_head_sends_the_key_it_is_given() -> None:
+    """Send ``idempotency_key=`` as given on a POST, PUT, PATCH, DELETE and QUERY, a verb's or a stream's."""
+    script = Script()
+    client = _client(script)
+    for send in (client.post, client.put, client.patch, client.delete, client.query):
+        await send("orders", expect=nothing, idempotency_key=_KEY)
+    async with client.stream("orders", method="DELETE", idempotency_key=_KEY):
+        pass
+
+    assert [request.headers.get_list("idempotency-key") for request in script.sent] == [[_KEY]] * 6
+
+
 async def test_the_default_idempotency_keys_are_random_uuids() -> None:
     """Generate a different UUID for each call by default."""
     script = Script()
@@ -881,12 +965,11 @@ async def test_a_policy_of_no_retries_sends_once_and_a_calls_own_policy_wins() -
 
 @pytest.mark.parametrize("rate", [None, "absent"], ids=["none", "absent"])
 def test_no_rate_paces_nothing_of_its_own(rate: str | None) -> None:
-    """Build an unpaced budget of the client's own for ``rate=None`` and for no ``rate=`` at all, the same budget."""
+    """Pace nothing of the client's own for ``rate=None`` and for no ``rate=`` at all, alike: no budget reads back."""
     given: dict[str, Any] = {} if rate == "absent" else {"rate": None}
     client = Client(base_url=_BASE, policy=CallPolicy(**given))
 
-    budget = budget_for(client)
-    assert (budget.rate, budget.max_in_flight) == (Rate.per_second(1_000_000), None)
+    assert budget_for(client) is None
 
 
 #: ``True`` where a value of another kind goes, typed so the call type-checks.

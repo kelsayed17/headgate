@@ -8,7 +8,7 @@ The client marks a one-shot body with ``REPLAYABLE_BODY``; the retry layer and t
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import httpx2
 import pytest
@@ -20,7 +20,8 @@ from tests.integration._support import client
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from headgate import Method
+#: The methods a stream with a body is opened with: a GET or HEAD takes none.
+type _WithBody = Literal["POST", "PUT", "PATCH", "DELETE", "QUERY"]
 
 _CHUNKS = (b"first,", b"second,", b"third")
 _BODY = b"".join(_CHUNKS)
@@ -33,7 +34,7 @@ async def _chunks() -> AsyncIterator[bytes]:
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT"])
-async def test_a_one_shot_body_answered_503_is_not_sent_again(method: Method) -> None:
+async def test_a_one_shot_body_answered_503_is_not_sent_again(method: _WithBody) -> None:
     """Send a one-shot stream once, though the 503 is retryable, and raise it rather than ``StreamConsumed``."""
     fake = FakeTransport().reply(method, "/v1/upload", 503, 200)
     built = client(fake)
@@ -48,7 +49,7 @@ async def test_a_one_shot_body_answered_503_is_not_sent_again(method: Method) ->
 
 
 @pytest.mark.parametrize("method", ["POST", "PUT"])
-async def test_a_factory_body_is_sent_whole_on_every_attempt(method: Method) -> None:
+async def test_a_factory_body_is_sent_whole_on_every_attempt(method: _WithBody) -> None:
     """Build the body afresh for each send, so a retried POST or PUT sends all of it again."""
     fake = FakeTransport().reply(method, "/v1/upload", 503, 200)
     built = client(fake)
@@ -62,7 +63,7 @@ async def test_a_factory_body_is_sent_whole_on_every_attempt(method: Method) -> 
 @pytest.mark.parametrize(
     ("status", "method"), [(307, "POST"), (308, "POST"), (301, "PUT"), (302, "QUERY"), (307, "QUERY")]
 )
-async def test_a_redirect_asking_for_a_one_shot_body_again_is_not_followed(status: int, method: Method) -> None:
+async def test_a_redirect_asking_for_a_one_shot_body_again_is_not_followed(status: int, method: _WithBody) -> None:
     """Return the redirect as the final answer, with a note, instead of failing in httpx2 with ``StreamConsumed``.
 
     A QUERY keeps its method on a 301 or 302, as a PUT does, so it sends its body again; a GET or HEAD takes no body.
@@ -128,7 +129,7 @@ def _status(response: httpx2.Response, /) -> int:
     ("status", "method"),
     [(303, "PUT"), (302, "POST"), (302, "PUT"), (302, "PATCH"), (302, "DELETE"), (301, "POST")],
 )
-async def test_a_redirect_that_drops_the_body_is_followed(status: int, method: Method) -> None:
+async def test_a_redirect_that_drops_the_body_is_followed(status: int, method: _WithBody) -> None:
     """Follow a redirect httpx2 turns into a body-less GET, since nothing is sent twice."""
     moved = httpx2.Response(status, headers={"Location": "/v1/done"})
     fake = FakeTransport().reply(method, "/v1/upload", moved).reply("GET", "/v1/done", 200)

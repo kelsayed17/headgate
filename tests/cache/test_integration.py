@@ -24,8 +24,10 @@ import time_machine
 from headgate import CallOptions, CallPolicy, HttpCache, HttpOptions, Json, Rate, Raw, RequestOptions, as_bytes, as_json
 from headgate._client import Client
 from headgate.cache._transport import served_from_cache
-from headgate.testing import FakeTransport
+from headgate.curl import AsyncCurlTransport
+from headgate.testing import FakeTransport, instant_waits
 from tests.cache._helpers import CloseCountingStorage, series_rules, stamped_ttl, stub_client
+from tests.security._servers import serving
 from tests.support.responses import RESPONSE
 
 if TYPE_CHECKING:
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
     from hishel import AsyncSqliteStorage
 
     from headgate import Next
+    from tests.security._servers import Answer, Seen
 
 _CLIENT_TTL = 3600.0
 _CALL_TTL = 99.0
@@ -234,6 +237,7 @@ class _Rewrites:
         pytest.param(_wrapped(b"q=1", {"Transfer-Encoding": "chunked"}), 3, id="chunked-body"),
         pytest.param(_wrapped(b"q=1", {"Content-Length": "3"}), 3, id="sized-body"),
         pytest.param(_in_memory(b"q=1"), 3, id="unframed-body-in-memory"),
+        pytest.param(_wrapped(b"q=1"), 3, id="unframed-body-in-a-stream"),
     ],
 )
 async def test_a_get_a_middleware_rewrites_is_cached_unless_it_carries_a_body(
@@ -241,8 +245,8 @@ async def test_a_get_a_middleware_rewrites_is_cached_unless_it_carries_a_body(
 ) -> None:
     """Cache a GET whose empty body a middleware wrapped, and keep one out that carries a body.
 
-    A wrapped stream is no body by itself: a body is one in memory that is not empty, or one a ``Content-Length`` above
-    0 or a ``Transfer-Encoding`` frames.
+    A wrapped stream is no body by itself: a body is one a ``Content-Length`` above 0 or a ``Transfer-Encoding`` frames,
+    or bytes the request holds, in memory or in a stream nothing frames, which the curl transport sends.
     """
     calls: list[str] = []
 
@@ -261,6 +265,125 @@ async def test_a_get_a_middleware_rewrites_is_cached_unless_it_carries_a_body(
 
     assert len(calls) == sends
     assert answers == [{"n": 1}] * 3 if sends == 1 else [{"n": n} for n in (1, 2, 3)]
+
+
+async def test_a_get_whose_unframed_stream_curl_sends_is_not_cached(storage: AsyncSqliteStorage) -> None:
+    """Keep a GET out of the cache when a middleware gives it a body in a stream that no header frames.
+
+    httpx2's own transports send none of such a body (HTTP/1.1 refuses it, HTTP/2 drops it), but curl frames it itself
+    and sends it whole: the answer to the first search was stored under the URL alone, and served to the second.
+    """
+    searches = iter((b"q=apples", b"q=oranges"))
+
+    def search(request: httpx2.Request) -> None:
+        request.stream = _Passed(request.stream, next(searches))
+
+    def echo(seen: Seen) -> Answer:
+        return 200, {}, b"found " + seen.body
+
+    async with serving(echo) as server:
+        client = Client(
+            base_url=server.url("/"),
+            policy=CallPolicy(cache=HttpCache(storage=storage, ttl=None), rate=Rate.per_second(1000)),
+            http=HttpOptions(transport=AsyncCurlTransport(impersonate="chrome")),
+            middleware=(_Rewrites(search),),
+        )
+        try:
+            found = [await client.get("/search", expect=as_bytes) for _ in range(2)]
+        finally:
+            await client.aclose()
+
+    assert found == [b"found q=apples", b"found q=oranges"]
+    assert [seen.body for seen in server.requests] == [b"q=apples", b"q=oranges"]
+
+
+class _Counted(httpx2.AsyncByteStream):
+    """A request body of *chunks*, counting the chunks read, which reads afresh each time it is iterated."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        """Yield *chunks* in order."""
+        self.chunks, self.read = chunks, 0
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self.chunks:
+            self.read += 1
+            yield chunk
+
+
+class _ReadAtSend(httpx2.AsyncBaseTransport):
+    """The network leg: records how many of *body*'s chunks were read before the send, and echoes what it is sent."""
+
+    def __init__(self, body: _Counted, statuses: list[int]) -> None:
+        """Answer each send with the next of *statuses*."""
+        self._body, self._statuses = body, iter(statuses)
+        self.read_at_send: list[int] = []
+        self.sent: list[bytes] = []
+
+    @override
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        self.read_at_send.append(self._body.read)
+        self.sent.append(b"".join([chunk async for chunk in cast("httpx2.AsyncByteStream", request.stream)]))
+        return httpx2.Response(next(self._statuses), content=self.sent[-1])
+
+
+class _SetsOnce:
+    """A middleware that gives the first request it sends *stream* as its body, framed by no header, and no other."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self, stream: httpx2.AsyncByteStream) -> None:
+        """Give *stream* once."""
+        self._stream: httpx2.AsyncByteStream | None = stream
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Send *request*, with the stream if it is the first."""
+        if self._stream is not None:
+            request.stream, self._stream = self._stream, None
+        return await call_next(request)
+
+
+async def test_an_unframed_stream_is_read_only_until_a_chunk_holds_bytes(storage: AsyncSqliteStorage) -> None:
+    """Read a stream no header frames only up to its first chunk with bytes before the send, then send it whole.
+
+    The cache read it whole, and held it in memory, to tell whether it held a body: a large upload sat in memory.
+    """
+    body = _Counted([b"", b"q=", b"1", b"&page=2"])
+    network = _ReadAtSend(body, [200, 200])
+    client = Client(
+        base_url="https://x",
+        policy=CallPolicy(cache=HttpCache(storage=storage, ttl=None), rate=Rate.per_second(1000)),
+        http=HttpOptions(transport=network),
+        middleware=(_Rewrites(lambda request: setattr(request, "stream", body)),),
+    )
+
+    answers = [await client.get("/search", expect=as_bytes) for _ in range(2)]
+
+    assert answers == [b"q=1&page=2"] * 2
+    assert network.read_at_send == [2, 6]
+
+
+async def test_a_retry_resends_the_whole_of_an_unframed_stream(storage: AsyncSqliteStorage) -> None:
+    """Re-send the whole body on a retry, the cache having read its head: a stream read again reads as it would.
+
+    The layers above read the stream again, as they would with no cache: one that reads afresh is sent whole again, and
+    never as the rest the first send left.
+    """
+    body = _Counted([b"", b"q=", b"1", b"&page=2"])
+    network = _ReadAtSend(body, [503, 200])
+    client = Client(
+        base_url="https://x",
+        policy=CallPolicy(cache=HttpCache(storage=storage, ttl=None), rate=Rate.per_second(1000)),
+        http=HttpOptions(transport=network),
+        middleware=(_SetsOnce(body),),
+    )
+
+    with instant_waits():
+        answer = await client.get("/search", expect=as_bytes)
+
+    assert answer == b"q=1&page=2"
+    assert network.sent == [b"q=1&page=2"] * 2
 
 
 class _QueryIntoBody:

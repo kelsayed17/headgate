@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Khaled Elsayed
 # SPDX-License-Identifier: MIT
 
-"""The open response :meth:`Client.stream <headgate.Client.stream>` hands its block.
+"""The open response :meth:`Client.stream <headgate.Client.stream>` hands its block, and the opener it returns.
 
 Its iterators read the body as it arrives, after content-decoding, and map a failure mid-body onto the
 ``ClientError`` tree where it happens, so a caller catching ``TransportError`` around its loop catches it. The
@@ -9,9 +9,11 @@ mapping (and the breaker charge that goes with a network failure) is the client'
 """
 
 import codecs
+import contextlib
 import functools
 from collections.abc import AsyncIterator, Callable, Iterator
-from typing import Final, Protocol, final
+from types import TracebackType
+from typing import Final, Never, Protocol, final
 
 import httpx2
 
@@ -22,7 +24,7 @@ from headgate._sse import EventParser, EventTooLargeError, text_decoder
 from headgate.errors import ResponseTooLargeError
 from headgate.retry._policy import NETWORK_ERRORS
 
-__all__ = ["DEFAULT_MAX_EVENT_SIZE", "NetworkFailure", "OpenStream", "Stream"]
+__all__ = ["DEFAULT_MAX_EVENT_SIZE", "NetworkFailure", "OpenStream", "Opener", "Stream"]
 
 type NetworkFailure = Callable[[httpx2.HTTPError | OSError], ClientError]
 """Turns a network failure mid-body into the ``ClientError`` to raise, charging the origin's breaker."""
@@ -77,22 +79,26 @@ class Stream(Protocol):
 
     @property
     def last_event_id(self) -> str | None:
-        """The event id the server last set, as of what :meth:`aiter_events` has read; ``None`` before it sets one.
+        """The id to resume after: the server's last, as of what :meth:`aiter_events` has read, or the one opened with.
 
-        It is ``""`` once the server reset it with an empty ``id``, and a block without data (an ``id:`` alone) sets
-        it too, as a browser's ``EventSource`` keeps it. Pass it as ``events(last_event_id=)`` when re-opening the
-        stream, so the server resumes after it.
+        Until the server sets one, it is the ``events(last_event_id=)`` the stream was opened with, as a browser's
+        ``EventSource`` keeps it across a reconnect, and ``None`` without one (a :meth:`~headgate.Client.stream` is
+        opened with none). It is ``""`` once the server reset it with an empty ``id``, and a block without data (an
+        ``id:`` alone) sets it too. Pass it as ``events(last_event_id=)`` when re-opening the stream, so the server
+        resumes after it: read it once the iteration has ended, whether the stream ended or dropped.
         """
         ...
 
     @property
     def reconnect_after(self) -> float | None:
-        """The seconds to wait before re-opening the stream, as the server's last ``retry:`` set them.
+        """The seconds to wait before re-opening the stream, as this stream's last ``retry:`` set them.
 
         It is the reconnection time the server sends in milliseconds, in seconds like every other duration, as of what
         :meth:`aiter_events` has read, and ``None`` before a ``retry:`` sets one. A ``retry:`` alone, in a block
-        without data, sets it too, and it holds until another replaces it, as a browser's ``EventSource`` keeps it;
-        an event's own ``retry`` is only the field its block named, in milliseconds.
+        without data, sets it too, and it holds through the stream's later events until another replaces it. A stream
+        starts at ``None`` whatever an earlier one set, where a browser's ``EventSource`` keeps one reconnection time
+        across its reconnects: keep the last one a stream set. An event's own ``retry`` is only the field its block
+        named, in milliseconds.
         """
         ...
 
@@ -120,9 +126,12 @@ class Stream(Protocol):
         Each event is an ``httpx2.ServerSentEvent`` carrying ``event``, ``data``, ``id`` and the ``retry`` its block
         named, parsed by the WHATWG grammar: the body is UTF-8 whatever its ``charset`` says, a leading byte order mark
         is skipped, and a block without data (an ``event: ping`` heartbeat, a ``retry:`` or ``id:`` alone) is not an
-        event. An event past *max_event_size* bytes (``None`` for no limit) raises ``ResponseTooLargeError``.
+        event. An event past *max_event_size* bytes (``None`` for no limit) raises ``ResponseTooLargeError``. A 204
+        has no events, whatever its ``Content-Type``: a server answers one to say there is nothing more to stream, which
+        a browser's ``EventSource`` reads as the server saying to stop reconnecting.
 
-        :raises ResponseParseError: at once, for a response that does not declare ``text/event-stream``.
+        :raises ResponseParseError: at once, for a response other than a 204 that does not declare
+            ``text/event-stream``.
         """
         ...
 
@@ -131,14 +140,17 @@ class Stream(Protocol):
 class OpenStream:
     """The :class:`Stream` :meth:`Client.stream <headgate.Client.stream>` opens."""
 
-    __slots__ = ("_events", "_fail", "_request_id", "_response", "_site")
+    __slots__ = ("_events", "_fail", "_last_event_id", "_request_id", "_response", "_site")
 
-    def __init__(self, response: httpx2.Response, site: CallSite, fail: NetworkFailure) -> None:
-        """Wrap the streamed *response* of the call at *site*, mapping a mid-body failure through *fail*."""
+    def __init__(
+        self, response: httpx2.Response, site: CallSite, fail: NetworkFailure, last_event_id: str | None = None
+    ) -> None:
+        """Wrap the streamed *response* of the call at *site*, opened after *last_event_id*; *fail* maps a failure."""
         self._response = response
         self._site = site
         self._fail = fail
         self._request_id = site.details(response).get("request_id")
+        self._last_event_id = last_event_id
         self._events: EventParser | None = None
 
     @property
@@ -158,22 +170,26 @@ class OpenStream:
 
     @property
     def last_event_id(self) -> str | None:
-        """The event id the server last set, as of what :meth:`aiter_events` has read; ``None`` before it sets one.
+        """The id to resume after: the server's last, as of what :meth:`aiter_events` has read, or the one opened with.
 
-        It is ``""`` once the server reset it with an empty ``id``, and a block without data (an ``id:`` alone) sets
-        it too, as a browser's ``EventSource`` keeps it. Pass it as ``events(last_event_id=)`` when re-opening the
-        stream, so the server resumes after it.
+        Until the server sets one, it is the ``events(last_event_id=)`` the stream was opened with, as a browser's
+        ``EventSource`` keeps it across a reconnect, and ``None`` without one (a :meth:`~headgate.Client.stream` is
+        opened with none). It is ``""`` once the server reset it with an empty ``id``, and a block without data (an
+        ``id:`` alone) sets it too. Pass it as ``events(last_event_id=)`` when re-opening the stream, so the server
+        resumes after it: read it once the iteration has ended, whether the stream ended or dropped.
         """
-        return None if self._events is None else self._events.last_event_id
+        return self._last_event_id if self._events is None else self._events.last_event_id
 
     @property
     def reconnect_after(self) -> float | None:
-        """The seconds to wait before re-opening the stream, as the server's last ``retry:`` set them.
+        """The seconds to wait before re-opening the stream, as this stream's last ``retry:`` set them.
 
         It is the reconnection time the server sends in milliseconds, in seconds like every other duration, as of what
         :meth:`aiter_events` has read, and ``None`` before a ``retry:`` sets one. A ``retry:`` alone, in a block
-        without data, sets it too, and it holds until another replaces it, as a browser's ``EventSource`` keeps it;
-        an event's own ``retry`` is only the field its block named, in milliseconds.
+        without data, sets it too, and it holds through the stream's later events until another replaces it. A stream
+        starts at ``None`` whatever an earlier one set, where a browser's ``EventSource`` keeps one reconnection time
+        across its reconnects: keep the last one a stream set. An event's own ``retry`` is only the field its block
+        named, in milliseconds.
         """
         retry = None if self._events is None else self._events.retry
         return None if retry is None else retry / 1000
@@ -212,16 +228,19 @@ class OpenStream:
         Each event is an ``httpx2.ServerSentEvent`` carrying ``event``, ``data``, ``id`` and the ``retry`` its block
         named, parsed by the WHATWG grammar: the body is UTF-8 whatever its ``charset`` says, a leading byte order mark
         is skipped, and a block without data (an ``event: ping`` heartbeat, a ``retry:`` or ``id:`` alone) is not an
-        event. An event past *max_event_size* bytes (``None`` for no limit) raises ``ResponseTooLargeError``.
+        event. An event past *max_event_size* bytes (``None`` for no limit) raises ``ResponseTooLargeError``. A 204
+        has no events, whatever its ``Content-Type``: a server answers one to say there is nothing more to stream, which
+        a browser's ``EventSource`` reads as the server saying to stop reconnecting.
 
-        :raises ResponseParseError: at once, for a response that does not declare ``text/event-stream``.
+        :raises ResponseParseError: at once, for a response other than a 204 that does not declare
+            ``text/event-stream``.
         """
         _check_size("max_event_size", max_event_size, "a number of bytes, an int of at least 1, or None for no limit")
         media_type = self._response.headers.get("content-type", "").partition(";")[0].strip().lower()
-        if media_type != _EVENT_STREAM:
+        if media_type != _EVENT_STREAM and self._response.status_code != httpx2.codes.NO_CONTENT:
             error = ValueError(f"expected an event stream, got content type {media_type or 'none'!r}")
             raise parse_error(error, self._response, self._site)
-        self._events = EventParser(max_event_size)
+        self._events = EventParser(max_event_size, last_event_id=self._last_event_id)
         chunks = _Guarded(self._response.aiter_bytes(), self._fail)
         too_large = functools.partial(self._too_large, f"server-sent event over {max_event_size} bytes")
         return _Events(chunks, self._events, too_large)
@@ -230,6 +249,50 @@ class OpenStream:
         """Return the error for *what* outgrew its limit: the body's fault, so it charges no breaker."""
         message = f"{what} from {self._site.method} {self._site.url}"
         return ResponseTooLargeError(message, **self._site.details(self._response))
+
+
+@final
+class Opener:
+    """What ``client.stream(...)`` and ``client.events(...)`` return: the *opening* of a stream, for ``async with``.
+
+    Entering and leaving it enters and leaves *opening*. ``async for`` over it and ``await`` of it raise ``TypeError``
+    saying to write ``async with client.<entry>(...) as stream:`` and to iterate *reads* in the block, where Python's
+    own refusal named contextlib's private class.
+    """
+
+    __slots__ = ("_entry", "_opening", "_reads")
+
+    def __init__(self, opening: contextlib.AbstractAsyncContextManager[Stream], entry: str, reads: str) -> None:
+        """Open *opening* in ``async with``; a misuse names ``client.<entry>(...)`` and what to iterate, *reads*."""
+        self._opening = opening
+        self._entry = entry
+        self._reads = reads
+
+    async def __aenter__(self) -> Stream:
+        """Open the stream."""
+        return await self._opening.__aenter__()
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None
+    ) -> bool | None:
+        """Close the stream, as *opening* does."""
+        return await self._opening.__aexit__(exc_type, exc_value, traceback)
+
+    def __aiter__(self) -> Never:
+        """Refuse ``async for``: a stream is iterated by its ``aiter_...()`` inside ``async with``."""
+        raise TypeError(self._misused("async for"))
+
+    def __await__(self) -> Never:
+        """Refuse ``await``: a stream is opened by ``async with``."""
+        raise TypeError(self._misused("await"))
+
+    def _misused(self, spelling: str) -> str:
+        """Say that ``client.<entry>(...)`` opens with ``async with``, not *spelling*, and what to write instead."""
+        entry = f"client.{self._entry}(...)"
+        return (
+            f"{entry} opens with async with, not {spelling}: write async with {entry} as stream: and iterate "
+            f"{self._reads} inside the block"
+        )
 
 
 async def _lines(

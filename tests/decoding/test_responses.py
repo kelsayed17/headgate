@@ -281,10 +281,18 @@ def test_decode_is_the_bytes_level_primitive() -> None:
 
 
 def test_refused_defaults_to_a_plain_upstream_refusal() -> None:
-    """Default to no code and the plain ``UpstreamStatusError`` kind."""
+    """Default to no code and the plain ``UpstreamStatusError`` kind; its message is its ``str``, as any error's."""
     refused = RefusedError("the provider said no")
-    assert (refused.message, refused.code, refused.kind) == ("the provider said no", None, UpstreamStatusError)
-    assert str(refused) == "the provider said no"
+    assert (str(refused), refused.code, refused.kind) == ("the provider said no", None, UpstreamStatusError)
+    assert not hasattr(refused, "message")
+
+
+def test_a_refusals_repr_shows_its_code_and_kind() -> None:
+    """Show the message, the code and the kind, as the refusal is built."""
+    assert repr(RefusedError("quota spent", code="Q", kind=RateLimitError)) == (
+        "RefusedError('quota spent', code='Q', kind=RateLimitError)"
+    )
+    assert repr(RefusedError("no")) == "RefusedError('no', code=None, kind=UpstreamStatusError)"
 
 
 # --- Expect ---

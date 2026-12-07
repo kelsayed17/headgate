@@ -163,6 +163,91 @@ def test_a_name_that_only_holds_a_one_time_codes_name_is_kept(name: str) -> None
     assert redact_secrets(f"failed to reach '{url}'") == f"failed to reach '{url}'"
 
 
+#: An API's or an app's secret, and a client's key, each as an API spells it.
+_KEYS_AND_SECRETS: Final = pytest.mark.parametrize(
+    "name",
+    [
+        "api_secret",
+        "apiSecret",
+        "app_secret",
+        "APP-SECRET",
+        "consumer_secret",
+        "consumerSecret",
+        "secret_key",
+        "SecretKey",
+        "access_key_secret",
+        "AccessKeySecret",
+        "client_key",
+        "clientKey",
+        "x-api-key",
+        "X_API_KEY",
+        "oauth_signature",
+        "oauth_token",
+        "private_token",
+        "PRIVATE-TOKEN",
+        "api_token",
+        "apiToken",
+        "auth_key",
+        "subscription-key",
+        "Subscription-Key",
+        "hapikey",
+        "application_key",
+        "applicationKey",
+        "app_key",
+        "APP-KEY",
+    ],
+)
+
+
+@_KEYS_AND_SECRETS
+def test_an_apps_secret_or_a_clients_key_is_redacted(name: str) -> None:
+    """Redact an API's, an app's or a consumer's secret, a secret or access key secret, a client key and ``x-api-key``.
+
+    Each was shown in clear in a message, an event and httpx2's ``HTTP Request:`` log line, as it was sent.
+    """
+    assert sanitize_url(f"https://api.example.test/orders?user=1&{name}=s3cr3t") == (
+        f"https://api.example.test/orders?user=1&{name}=***"
+    )
+
+
+@_KEYS_AND_SECRETS
+def test_an_apps_secret_or_a_clients_key_is_redacted_in_free_text(name: str) -> None:
+    """Redact the same names in a message and in a fragment."""
+    assert redact_secrets(f"failed to reach 'https://api.example.test/orders?{name}=s3cr3t'") == (
+        f"failed to reach 'https://api.example.test/orders?{name}=***'"
+    )
+    assert sanitize_url(f"https://api.example.test/cb#{name}=s3cr3t") == f"https://api.example.test/cb#{name}=***"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "access_key_id",
+        "client_key_id",
+        "secret_key_hint",
+        "api_secret_rotated_at",
+        "x-api-key-name",
+        "keys",
+        "oauth_signature_method",
+        "oauth_token_type",
+        "private_token_expires",
+        "api_token_name",
+        "auth_key_id",
+        "subscription-key-name",
+        "hapikey_owner",
+        "application_key_id",
+        "app_key_id",
+        "snapp_key",
+    ],
+)
+def test_a_name_that_only_holds_a_secrets_name_is_kept(name: str) -> None:
+    """Keep a name that holds a secret's or a key's name but names none: an access key id is not secret, nor a hint."""
+    url = f"https://api.example.test/keys?{name}=AKIA0001"
+
+    assert sanitize_url(url) == url
+    assert redact_secrets(f"failed to reach '{url}'") == f"failed to reach '{url}'"
+
+
 def test_a_parameter_named_code_is_kept() -> None:
     """Keep ``code``, though an authorization code rides under it: the name is far too common to redact everywhere.
 

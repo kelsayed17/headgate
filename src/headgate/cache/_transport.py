@@ -52,7 +52,7 @@ import uuid
 from collections.abc import Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final, cast, override
 
 import httpx2
 from hishel import AsyncBaseStorage, Entry, Request, Response
@@ -378,17 +378,55 @@ UNCACHED = Slot[bool]("uncached")
 _SAFE_METHODS: Final = frozenset({"GET", "HEAD", "OPTIONS", "QUERY", "TRACE"})
 
 
-def _carries_body(request: httpx2.Request) -> bool:
+async def _carries_body(request: httpx2.Request) -> bool:
     """Return whether *request* carries a body, which its URL does not key.
 
-    It does when its body is in memory and not empty, or when it is framed as carrying one: a ``Content-Length`` above
-    0, or a ``Transfer-Encoding``. A stream wrapped around an empty body (a middleware's that counts what it sends)
-    frames none, so it is none.
+    It does when it is framed as carrying one, by a ``Content-Length`` above 0 or a ``Transfer-Encoding``, or when the
+    bytes it holds are not empty. A stream nothing frames is read here up to its first chunk that holds bytes, since
+    its bytes decide: httpx2's own transports send none of them (HTTP/1.1 refuses them, HTTP/2 drops them), but the curl
+    transport frames and sends them all. So a stream wrapped around an empty body (a middleware's that counts what it
+    sends) is none, and one that adds bytes to it is one, sent on from that chunk as it arrives (:class:`_Peeked`),
+    never held whole in memory.
     """
-    stream, headers = request.stream, request.headers
+    headers = request.headers
     # A length of nothing but zeros is none; any other, a number or not, frames a body.
-    framed = "transfer-encoding" in headers or bool(headers.get("content-length", "").strip(" \t0"))
-    return framed or (isinstance(stream, httpx2.ByteStream) and any(stream))
+    if "transfer-encoding" in headers or headers.get("content-length", "").strip(" \t0"):
+        return True
+    if isinstance(request.stream, httpx2.ByteStream):
+        return any(request.stream)
+    stream = cast("httpx2.AsyncByteStream", request.stream)
+    chunks = aiter(stream)
+    async for chunk in chunks:
+        if chunk:
+            request.stream = _Peeked(stream, chunk, chunks)
+            return True
+    request.stream = httpx2.ByteStream(b"")
+    return False
+
+
+class _Peeked(httpx2.AsyncByteStream):
+    """A request's stream whose head :func:`_carries_body` read: that chunk, then the rest of it, as it arrives.
+
+    Read again (a retry of a request a middleware did not give a stream afresh, a redirect re-sending its body), it is
+    the stream itself read again, as with no cache: one that reads afresh is sent whole again, never the rest one send
+    left.
+    """
+
+    def __init__(self, stream: httpx2.AsyncByteStream, head: bytes, rest: AsyncIterator[bytes]) -> None:
+        """Send *head*, then *rest*, which is what remains of reading *stream* once."""
+        self._stream = stream
+        self._unread: tuple[bytes, AsyncIterator[bytes]] | None = (head, rest)
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._unread is None:
+            async for chunk in self._stream:
+                yield chunk
+            return
+        (head, rest), self._unread = self._unread, None
+        yield head
+        async for chunk in rest:
+            yield chunk
 
 
 #: The request extension naming the headers a tracer stamps on each attempt (OpenTelemetry's ``traceparent``, say),
@@ -720,8 +758,9 @@ class ResilientCacheTransport(AsyncCacheTransport):
     or without): the GET a 303 makes of it reads what the write changed, which a cache invalidates (RFC 9111 section
     4.4), so it is fetched fresh, never looked up or stored. **Nor is any request that reaches this layer with a body**
     (:func:`_carries_body`), whoever wrote it: one a middleware added to a GET the call sent without one is part of what
-    the request asks, which its URL does not say. A stream a middleware wraps around a GET's empty body, to count what
-    it sends, is no body by itself, so that GET is cached as any is. **Nor is an auth's exchange**
+    the request asks, which its URL does not say. A stream no header frames is read to tell, since the curl transport
+    sends what it holds: a stream a middleware wraps around a GET's empty body, to count what it sends, is no body by
+    itself, so that GET is cached as any is. **Nor is an auth's exchange**
     (:data:`~headgate.security._credentials.AUTH_HOP`, a ``CachedTokenAuth`` mint's hop included): its answer is a
     credential, which an entry a call stored for its URL would answer stale.
     """
@@ -756,20 +795,16 @@ class ResilientCacheTransport(AsyncCacheTransport):
             stamp_ttl(request, self._ttl, keep=True)
         context = CallContext.find(request)
         uncached = (
-            (
-                context is not None
-                and bool(
-                    context.get(UNCACHED) or context.get(HAS_BODY) or context.info.method.upper() not in _SAFE_METHODS
-                )
-            )
-            or _carries_body(request)
-            or bool(request.extensions.get(AUTH_HOP))
-        )
-        # A Range asks for part of a body, which no stored whole one answers and whose 206 is never stored.
+            context is not None
+            and bool(context.get(UNCACHED) or context.get(HAS_BODY) or context.info.method.upper() not in _SAFE_METHODS)
+        ) or bool(request.extensions.get(AUTH_HOP))
+        # A Range asks for part of a body, which no stored whole one answers and whose 206 is never stored. The body is
+        # asked about last, since a stream nothing frames is read to tell.
         if (
             uncached
             or not caches_request(self._cache, request.method, url_path(request.url))
             or "range" in request.headers
+            or await _carries_body(request)
         ):
             # Neither looked up nor stored, so nothing here needs its body: it goes up as it arrives.
             return await self._live.handle_async_request(request)

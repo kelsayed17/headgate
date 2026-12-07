@@ -591,6 +591,39 @@ def test_a_body_no_pager_can_rewrite_is_refused(body: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
+    ("keyword", "hint"),
+    [
+        (
+            "limit",
+            (
+                "a walk's page budget is max_pages=, and on_limit='stop' ends the walk there without raising; an API's "
+                "own limit goes in params="
+            ),
+        ),
+        (
+            "expect",
+            (
+                "a walk's reader is its pager's, which reads every page: pass it first, as in Cursor(reader(Page), "
+                "items=..., next=..., param=...)"
+            ),
+        ),
+        ("pages", "a walk's pager is pager=, as in pager=Cursor(reader(Page), items=..., next=..., param=...)"),
+    ],
+)
+def test_a_keyword_paginate_no_longer_takes_says_what_to_write(keyword: str, hint: str) -> None:
+    """Refuse ``limit=``, ``expect=`` and ``pages=``, which ``paginate()`` once took, saying what replaced each.
+
+    Each was refused with the bare unexpected-keyword ``TypeError``, though ``body=`` got a hint.
+    """
+    client = _Api(_by_cursor).client()
+    old: dict[str, Any] = {keyword: 10}
+    with pytest.raises(TypeError, match=rf"^paginate\(\) got an unexpected keyword argument '{keyword}': ") as raised:
+        client.paginate("items", pager=LinkHeader(reader(Page), items=items_of), **old)
+
+    assert str(raised.value).partition(f"'{keyword}': ")[2] == hint
+
+
+@pytest.mark.parametrize(
     "build",
     [
         lambda: Cursor(reader(Page), items=items_of, next=cursor_of, param=""),

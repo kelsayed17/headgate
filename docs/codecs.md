@@ -76,11 +76,14 @@ await. A member that breaks the protocol raises `TypeError` naming it as it was 
 
 - a `decoder` or an `encoder` that is async, returns no function (a forgotten `return`, or a model class in its place,
   such as the one it was asked for, which takes its fields, not bytes: return the function the library builds for the
-  type) or returns an async one, where the reader or the writer is built. A class that takes the bytes, such as
-  `bytes` or `int`, is a function of them, and is taken;
-- a `media_type` that is not a `str`, where the writer is built and in `check_codec`, or `ValueError` where the writer
-  is built for one that is empty, is not `type/subtype` (parameters may follow), or holds a line break, a NUL or a
-  character outside ASCII;
+  type) or returns an async one, where the reader or the writer is built. So is a `decoder` that returns a builtin
+  class whose call does not read bytes as its value: `str(b"{}")` is `"b'{}'"`, `list(b"ab")` is `[97, 98]`, and
+  `bool`, `dict`, `tuple` and the rest misread them too. A builtin class whose call does read them, `bytes`,
+  `bytearray` and `memoryview`, and `int` and `float`, which read the number the bytes spell (`int(b"42")` is `42`),
+  is a function of them, and is taken;
+- a `media_type` that is not a `str`, where the writer is built and in `check_codec`, or `ValueError` there for one
+  that is empty, is not `type/subtype` (parameters may follow), or holds a line break, a NUL or a character outside
+  ASCII, its parameters included, as an `EncodedBody` refuses such a `content_type`;
 - an encoder's function that writes anything but `bytes`, text included, when the writer is called;
 - a `describe` that raises, or returns anything but a `str`, at the first error it describes, which a call raises as it
   is. What it raised is chained, so the traceback shows where it failed, but not the codec's error it was describing,
@@ -173,8 +176,8 @@ depends on.
 
 A writer is a function of a value returning an `EncodedBody`: the bytes and the `Content-Type` they are sent with,
 `application/json` unless it names another. `EncodedBody` raises `ValueError` where it is built for a `content_type`
-that is empty or blank, or that no header can carry, as a codec's `media_type` is refused. A body written without a
-codec is a plain function of that shape:
+that is empty or blank, that no header can carry, or that is not `type/subtype` (`"json"`), as a codec's `media_type`
+is refused. A body written without a codec is a plain function of that shape:
 
 <!-- docs-test: run -->
 ```python
@@ -214,7 +217,6 @@ def test_the_codec_keeps_headgates_promises() -> None:
 
 It raises `AssertionError` naming the first promise broken:
 
-- `media_type` is a media type;
 - a value it writes reads back equal;
 - `decoder()` raises `TypeError` for a class it cannot decode, so a reader of a type the codec does not support fails
   where it is built, not at its first body as an unreadable response;
@@ -228,4 +230,6 @@ It raises `AssertionError` naming the first promise broken:
 
 A member that breaks the protocol, as listed [above](#bringing-your-own-library), raises the `TypeError` a reader or a
 writer of the codec raises, naming it: an encoder that writes text fails here, though a decode reads text as its UTF-8
-bytes. Every body it reads is one the codec wrote itself, so the check works for any format.
+bytes. A `media_type` a writer refuses raises the writer's `ValueError`, and a `record=` the codec refuses its
+`TypeError`, a type's name told to write `check_codec(..., record=Reading)`. Every body it reads is one the codec wrote
+itself, so the check works for any format.

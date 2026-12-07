@@ -80,7 +80,7 @@ async def test_a_get_or_head_stream_refuses_a_body(method: Method) -> None:
     fake = FakeTransport()
     async with Client(base_url="https://api.example", http=HttpOptions(transport=fake)) as client:
         with pytest.raises(TypeError, match=rf"^stream\(\) takes no body= for a {method}: .*method='QUERY'"):
-            async with client.stream("x", method=method, body=Json({"q": "alice"})):
+            async with client.stream("x", method=cast("Any", method), body=Json({"q": "alice"})):
                 pass
 
     assert fake.calls == ()

@@ -32,7 +32,7 @@ _JSON_ENCODER: Final = msgspec.json.Encoder()
 #: The msgspec diagnoses that quote the input: an unknown enum value or tag (``Invalid enum value 'x'``, ``Invalid value
 #: 'x'``) and an unknown field's name (``Object contains unknown field `x```). What they quote runs, whatever it holds,
 #: up to the path msgspec ends the message with when there is one (`` - at `$.a` ``, `` - at `key` in `$` ``).
-_QUOTED_INPUT = re.compile(
+_QUOTED_INPUT: Final = re.compile(
     r"(Invalid (?:enum )?value|Object contains unknown field) .*?(?=(?: - at `[^`]*`(?: in `[^`]*`)?)?\Z)", re.DOTALL
 )
 

@@ -77,26 +77,31 @@ fake = (
 )
 ```
 
-- A route matches the method (case-insensitively) and the path **exactly as sent**: with the client's base path, and
-  percent-encoded as a t-string escapes it (`/v1/series/A%2FB`), on any host. A character a URL escapes, a space or a
-  non-ASCII one, is escaped in the route as in a URL, so `/v1/a b` matches `/v1/a%20b`. A route written as an absolute
-  URL, `reply("POST", "https://auth.example.com/oauth/token", ...)`, matches that origin alone, and before a route of
-  the bare path, so a token host and the API host answer apart, and an SDK that sends a token request to the wrong host
-  matches nothing. The query and the fragment are not part of the match: a route with either, a relative path
+- A route matches the method (in any case of ASCII letters) and the path **exactly as sent**: with the client's base
+  path, and percent-encoded as a t-string escapes it (`/v1/series/A%2FB`), on any host. A character a URL escapes, a
+  space or a non-ASCII one, is escaped in the route as in a URL, so `/v1/a b` matches `/v1/a%20b`. A route written as an
+  absolute URL, `reply("POST", "https://auth.example.com/oauth/token", ...)`, matches that origin alone, and before a
+  route of the bare path, so a token host and the API host answer apart, and an SDK that sends a token request to the
+  wrong host matches nothing. The query and the fragment are not part of the match: a route with either, a relative path
   (`v1/series`), or an absolute URL that is malformed or neither `http` nor `https` raises `ValueError` saying what
-  to write.
+  to write, and so does a method with a character outside ASCII, as `stream(method=)` refuses one: `str.upper()` makes
+  `POST` of a `post` spelt with a long s (U+017F).
 - A route's replies are served in order, the last repeating, so a retry sequence is one route. A second `reply` for the
   same method and path, or URL, replaces the route, even one already answered: its replies are served from the first.
 - A reply is a `Respond` (the step `FaultyTransport` answers with), an `httpx2.Response` built with `content=`, `json=`
   or `text=` (copied for each request), a bare status, or a function of the request returning a response, sync or
-  async (the type `Reply` names all four). A status, bare or a `Respond`'s, is 100 to 599: any other raises
-  `ValueError` where it is written. A function can raise an httpx2 error to simulate a network failure; one that
-  returns anything but a response (`None`, the body as a dict, a `Respond`) fails the call with `TypeError`, naming
-  its route and what it returned.
+  async (the type `Reply` names all four). A status, bare or a `Respond`'s, is a final status, 200 to 599: any other
+  raises `ValueError` where it is written, a 1xx included, since httpx2 hands back no interim 1xx as the answer, and a
+  101 only with a connection switched to another protocol, which no fake has. A function can raise an httpx2 error to
+  simulate a network failure; one that returns anything but a response (`None`, the body as a dict, a `Respond`) fails
+  the call with `TypeError`, naming its route and what it returned.
 - The body of a `Respond`, a bare status or a copied response arrives as the network's does, still to be read: it is
   read once (a second read raises `httpx2.StreamConsumed`) and before its response is closed (`httpx2.StreamClosed`
   after), so a `stream()` or `events()` block over it holds its rate budget's `max_in_flight` slot until the block
-  ends, and a call that waits for the slot meanwhile waits in the test as it would in production.
+  ends, and a call that waits for the slot meanwhile waits in the test as it would in production. A `Respond` or a
+  copied response answers a HEAD with its status and headers alone, as the network does. A 204 or a 304 has no body: a
+  copied one built with a body raises `ValueError` where the route is written, as a `Respond` does, and one over a
+  stream (`stream=`) that holds a body raises it where it is served.
 - The fake reports no progress of a send, as a transport that writes to no network: a failure a reply function raises
   is judged by its type. A `ConnectError`, `ConnectTimeout` or `PoolTimeout` came before anything was written, so a
   POST is sent again after one, as after `ConnectFail`; any other may have reached the server, so a POST is not.
@@ -218,10 +223,10 @@ built, which `fake_network`'s handle holds: `net.clients`, so the test never rea
 the `HttpCache` it was built with (or `None`), whose `methods`, `paths` and `statuses` say what it stores.
 `budget_for(client, url)` returns the `RateBudget` a request to `url` spends from: that of the first `Route` that
 matches it, when that route sets `rate=`, or the default; without a `url`, the default budget, built from the policy's
-`rate=`. A client given no rate (`rate=None`, the default) still has a default budget, which waits out the pauses a
-server asks for and paces nothing of its own: its `rate` is `Rate.per_second(1_000_000)`, and its `max_in_flight`
-`None`. Neither sends anything. Whether a response is served from the cache shows through the front door too: a
-second call that a fake network never sees.
+`rate=`. It returns `None` where nothing paces the request: on a client given no rate (`rate=None`, the default), on a
+route's `rate=None`, and on a client built under `policy_disabled()`. Such a request still waits out the pauses a
+server asks for. Neither sends anything. Whether a response is served from the cache shows through the front door too:
+a second call that a fake network never sees.
 
 <!-- docs-test: run -->
 ```python
@@ -237,7 +242,8 @@ def test_candles_have_a_budget_of_their_own() -> None:
         ExchangeClient(api_key="test")
     [client] = net.clients
     assert budget_for(client, "products/BTC-USD/candles") is not budget_for(client)
-    assert budget_for(client).rate == Rate.per_second(10)
+    budget = budget_for(client)
+    assert budget is not None and budget.rate == Rate.per_second(10)
 
 
 async def test_only_the_archives_are_cached() -> None:
@@ -296,7 +302,7 @@ headers, whether it connected, `bytes_sent`, the response, whether that response
 | --- | --- |
 | `ConnectFail(timeout=False)` | raises `ConnectError` (`ConnectTimeout` with `timeout=True`); nothing sent |
 | `PoolFull()` | raises `PoolTimeout`; nothing sent |
-| `Respond(status_code=200, *, headers=..., json=..., content=..., retry_after=None)` | answers with `json`, encoded at each send and sent as `application/json` unless `headers` sets a `Content-Type` (`json=None` is JSON's `null`), or with `content` as given (both raises `ValueError`); `retry_after` adds `Retry-After` in plain digits (whole seconds as delta-seconds, a fraction as a decimal headgate also reads), and a negative or non-finite one, or one beside a `Retry-After` in `headers`, raises `ValueError`. Every field but `status_code` is given by keyword, and `headers` is held as the lines it was given, each repeated line kept, and read as a new `httpx2.Headers` of them each time, so an edit to it, or to what was given, changes nothing the step answers; each line is sent as the bytes it was given, as a server sends them, a value outside ASCII given as bytes in an `httpx2.Headers` included |
+| `Respond(status_code=200, *, headers=..., json=..., content=..., retry_after=None)` | answers with a final status, 200 to 599 (any other, a 1xx included, raises `ValueError`), and with `json`, encoded at each send and sent as `application/json` unless `headers` sets a `Content-Type` (`json=None` is JSON's `null`), or with `content` as given (both raises `ValueError`, and so does either beside a 204 or a 304, which has no body); a HEAD gets the status and headers alone, as on the network; `retry_after` adds `Retry-After` in plain digits (whole seconds as delta-seconds, a fraction as a decimal headgate also reads), and a negative or non-finite one, or one beside a `Retry-After` in `headers`, raises `ValueError`. Every field but `status_code` is given by keyword, and `headers` is held as the lines it was given, each repeated line kept, and read as a new `httpx2.Headers` of them each time, so an edit to it, or to what was given, changes nothing the step answers; each line is sent as the bytes it was given, as a server sends them, a value outside ASCII given as bytes in an `httpx2.Headers` included |
 | `DropMidBody(after_bytes)` | writes that many request bytes, then loses the connection; `0` writes nothing, and any more counts the whole head as written, as httpx2's trace does |
 | `DropMidResponse(respond=Respond(), *, timeout=False)` | writes the request, answers with `respond`'s status, headers and body, then loses the connection: a read past that body raises `ReadError`, which the call's `FaultCall` records as its error. With `timeout=True` the server stops sending instead: the read waits out the read timeout, then raises `ReadTimeout` (`ClientTimeoutError` from a call), and without one waits until cancelled, as `Slow(math.inf)` does. A response its framing says is complete before the drop is answered whole, as on the network, so the drop after it fails nothing: one with no body (to a HEAD, a 204 or a 304), and one whose body reaches the `Content-Length` its head declares, `Content-Length: 0` included |
 | `Slow(seconds, then=Respond())` | waits (honoring the read timeout), then takes `then`; `math.inf` never answers: past a read timeout it times out, and without one it waits until the call is cancelled, on a test clock and under `instant_waits()` too |
@@ -390,6 +396,13 @@ whatever it sends (the hops it yields, and a request a vendor SDK's client sends
 response is a credential and the request carries the secret: the auth marks what it sends for as long as it mints. The
 configuration alone does all of it, so a client an SDK builds is tested as it is, with no middleware of the filter's;
 giving the filter to the client as middleware too, as earlier releases needed, still works.
+
+vcrpy matches a request against the cassette as the filter leaves it, so two requests that differ only in what it
+redacts or drops, a secret query value such as `signature=` or a parameter `params=` names, look the same to it: a
+replay hands each the first recording of either it has not played yet, in the order they were recorded, and with
+vcrpy's `allow_playback_repeats=True` the first one every time. A test that sends them in another order than the
+recording did reads one request's answer for the other's. Record each such call in a cassette of its own, or tell
+the requests apart by something the filter keeps, such as the path or an ordinary query parameter.
 
 A [request of its own](auth.md#requests-of-the-flows-own) an auth of yours sends is never recorded: the filter refuses it,
 recording or replaying, with an `AssertionError` before vcrpy sends it on, since its secret and its token may not go

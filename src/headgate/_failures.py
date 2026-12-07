@@ -28,12 +28,15 @@ import httpx2
 
 from headgate._core import BodyLengthError, retry_after_of
 from headgate._errors import (
+    SNIPPET_LIMIT,
     AuthError,
     ClientError,
     ClientTimeoutError,
     RateLimitError,
     TransportError,
     UpstreamStatusError,
+    is_reader_misuse,
+    reader_misuse,
 )
 from headgate._url import redact_secrets, sanitize_url
 from headgate.errors import DecodeError, ErrorDetails, Problem, ResponseParseError
@@ -67,10 +70,6 @@ __all__ = [
     "transport_error",
 ]
 
-#: Cap on the error-body snippet folded into a ClientError message: enough for a provider's structured reason, not
-#: enough to turn an HTML error page into a payload.
-_BODY_SNIPPET_LIMIT = 300
-
 #: How much of an error body is decoded to find the snippet. Bounds the work on a body up to the response cap, while
 #: leaving room for the whitespace an HTML page spends before its text.
 _SNIPPET_SCAN_BYTES = 16 * 1024
@@ -101,27 +100,6 @@ _MINT_JUDGE: Final = RetryPolicy()
 #: index past the end, or indexing the wrong container; or nesting too deep to parse, which ``json.loads`` raises as
 #: ``RecursionError``).
 SHAPE_ERRORS: tuple[type[Exception], ...] = (DecodeError, ValueError, LookupError, TypeError, RecursionError)
-
-
-#: The mark on a ``TypeError`` a reader raised for its own hook's broken contract (see :func:`reader_misuse`).
-_READER_MISUSE: Final = "headgate.reader_misuse"
-
-
-def reader_misuse(message: str) -> TypeError:
-    """Return a ``TypeError`` for a reader's own hook that broke its contract: the caller's bug, never the body's.
-
-    A ``TypeError`` is otherwise a shape error (a decode function's ``Model(**data)`` raises one for a body of another
-    shape), so it is marked, and the client and the token mint raise a marked one as it is (:func:`is_reader_misuse`).
-    The class is ``TypeError`` itself, so no private name reaches a traceback.
-    """
-    error = TypeError(message)
-    vars(error)[_READER_MISUSE] = True
-    return error
-
-
-def is_reader_misuse(error: BaseException) -> bool:
-    """Return whether *error* is a reader's misuse, from :func:`reader_misuse`."""
-    return vars(error).get(_READER_MISUSE) is True
 
 
 #: What every reader says of a body nested too deeply for its parser, whichever parser it is and whatever its format: a
@@ -269,8 +247,8 @@ def body_snippet(resp: httpx2.Response) -> str | None:
     text = " ".join(head.split())
     if not text:
         return None
-    if len(text) > _BODY_SNIPPET_LIMIT:
-        return text[:_BODY_SNIPPET_LIMIT] + "…"
+    if len(text) > SNIPPET_LIMIT:
+        return text[:SNIPPET_LIMIT] + "…"
     return text
 
 
@@ -320,34 +298,20 @@ def _text_member(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _summary(resp: httpx2.Response, problem: Problem | None) -> str | None:
-    """Return what a message says of *resp*'s body: the problem's title and detail if it has them, else a snippet.
-
-    Bounded and whitespace-collapsed like :func:`body_snippet`.
-    """
-    members = () if problem is None else (problem.title, problem.detail)
-    named = [text for text in members if text is not None and text.strip()]
-    if not named:
-        return body_snippet(resp)
-    text = " ".join(": ".join(named).split())
-    return text if len(text) <= _BODY_SNIPPET_LIMIT else text[:_BODY_SNIPPET_LIMIT] + "…"
-
-
 def status_error(resp: httpx2.Response, site: CallSite) -> UpstreamStatusError:
     """Build the ``ClientError`` for a non-success status the call did not declare: the status ladder.
 
     401/403 become :class:`~headgate.AuthError`, because a bad credential is this client's configuration
     failing against the upstream, not the caller's request. Any other status becomes
     :class:`~headgate.UpstreamStatusError`. Both carry the real status, the problem detail if the body is one,
-    and a bounded summary of the body.
+    and a bounded snippet of the body, which the message names unless the problem's title and detail replace it.
     """
     kind = AuthError if resp.status_code in _AUTH_STATUSES else UpstreamStatusError
-    problem = problem_of(resp)
     return kind(
         f"http error for {site.method} {site.url}",
         status_code=resp.status_code,
-        body=_summary(resp, problem),
-        problem=problem,
+        body=body_snippet(resp),
+        problem=problem_of(resp),
         **site.details(resp),
     )
 
@@ -360,7 +324,7 @@ def refusal_error(refused: RefusedError, resp: httpx2.Response, site: CallSite) 
     carries 200, and a host's key-error redirect carries its 302.
     """
     return refused.kind(
-        f"{refused.message} ({site.url})",
+        f"{refused} ({site.url})",
         status_code=resp.status_code,
         code=refused.code,
         body=body_snippet(resp),
@@ -432,7 +396,7 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
 
     A 429 becomes :class:`~headgate.RateLimitError`, anything else
     :class:`~headgate.UpstreamStatusError`. *resp* carries a bounded head of the body, which becomes the
-    summary, as it does for :func:`status_error`. The message calls the status ``transient`` when the retry policy
+    snippet, as it does for :func:`status_error`. The message calls the status ``transient`` when the retry policy
     counts it as a failure to re-send (:meth:`CallSite.retries_status`), and ``upstream`` otherwise (a 501, a 505). The
     error is retryable when the retry policy would re-send the call after *resp* (see :meth:`CallSite.details`): a 5xx
     outside its ``statuses`` is not, nor is a 503 on a POST without a key the caller gave it. When a policy that allows
@@ -446,7 +410,6 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
     """
     code = resp.status_code
     kind = RateLimitError if code == httpx2.codes.TOO_MANY_REQUESTS else UpstreamStatusError
-    problem = problem_of(resp)
     details = site.details(resp, retry_after=retry_after_of(resp, now=site.wall_clock()))
     failure = site.retries_status(resp)
     message = f"{'transient' if failure else 'upstream'} {code} for {site.method} {site.url}"
@@ -455,7 +418,7 @@ def transient_status_error(resp: httpx2.Response, site: CallSite) -> UpstreamSta
     said_no = resp.headers.get("x-should-retry", "").strip().lower() == "false"
     if failure and site.max_attempts > 1 and not details["retryable"] and not site.resends(resp) and not said_no:
         message += f", not re-sent: the retry policy re-sends a {site.method} only with an idempotency key"
-    return kind(message, status_code=code, body=_summary(resp, problem), problem=problem, **details)
+    return kind(message, status_code=code, body=body_snippet(resp), problem=problem_of(resp), **details)
 
 
 def mint_error(exc: Exception, *, source: str, reading: httpx2.Request | None = None) -> Exception:

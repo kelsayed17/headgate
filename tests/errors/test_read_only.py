@@ -20,14 +20,14 @@ _CALL = ("source", "method", "url", "request_id", "attempts", "retryable", "retr
 _ERRORS: list[tuple[BaseException, tuple[str, ...]]] = [
     (ClientError("m", source="S", url="u", attempts=1, retryable=True, retry_after=1.0), _CALL),
     (
-        UpstreamStatusError("m", status_code=503, code="c", problem=Problem()),
-        (*_CALL, "status_code", "code", "problem"),
+        UpstreamStatusError("m", status_code=503, code="c", body="b", problem=Problem()),
+        (*_CALL, "status_code", "code", "body", "problem"),
     ),
-    (RateLimitError("m", status_code=429), (*_CALL, "status_code", "code", "problem")),
-    (AuthError("m", status_code=401), (*_CALL, "status_code", "code", "problem")),
+    (RateLimitError("m", status_code=429), (*_CALL, "status_code", "code", "body", "problem")),
+    (AuthError("m", status_code=401), (*_CALL, "status_code", "code", "body", "problem")),
     (ResponseParseError("m", status_code=200, content_type="text/html"), (*_CALL, "status_code", "content_type")),
     (PageLimitError("m", pages=3), (*_CALL, "pages")),
-    (RefusedError("m", code="c", kind=AuthError), ("message", "code", "kind")),
+    (RefusedError("m", code="c", kind=AuthError), ("code", "kind")),
 ]
 
 

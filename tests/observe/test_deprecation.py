@@ -13,7 +13,7 @@ import pytest
 from headgate import as_bytes, nothing
 from headgate._deprecation import parse_deprecation, parse_http_date
 from headgate.events import DeprecationNoticed
-from headgate.testing import FakeTransport
+from headgate.testing import FakeTransport, TestClock
 from tests.observe._support import client
 from tests.support.events import Recorder
 
@@ -102,6 +102,34 @@ async def test_link_relations_are_read_as_rfc_8288_writes_them(links: list[str])
 
     (event,) = recorder.of(DeprecationNoticed)
     assert (event.link, event.sunset_link) == ("https://api.example.test/d", "https://api.example.test/d")
+
+
+@pytest.mark.parametrize(
+    ("wall_clock", "deprecated"),
+    [(_EPOCH - 1, False), (_EPOCH, True)],
+    ids=["date-to-come", "date-come"],
+)
+@pytest.mark.parametrize("streamed", [False, True], ids=["verb", "stream"])
+async def test_a_date_is_deprecated_once_the_clients_wall_clock_reaches_it(
+    wall_clock: float, *, deprecated: bool, streamed: bool
+) -> None:
+    """Report a ``Deprecation`` date the client's wall clock has not reached as the date the deprecation begins.
+
+    RFC 9745 reads a date to come as when the endpoint will be deprecated, but ``deprecated`` was ``True`` for it. The
+    event is still sent without a ``Sunset``, so an observer learns of the date before it comes.
+    """
+    fake = FakeTransport().reply("GET", "/v1/old", httpx2.Response(200, headers={"Deprecation": f"@{_EPOCH}"}))
+    recorder = Recorder()
+    with TestClock(epoch=wall_clock).install():
+        sdk = client(fake, recorder)
+    if streamed:
+        async with sdk.stream("old"):
+            pass
+    else:
+        await sdk.get("old", expect=nothing)
+
+    (event,) = recorder.of(DeprecationNoticed)
+    assert (event.deprecated, event.deprecated_at, event.sunset_at) == (deprecated, _WHEN, None)
 
 
 async def test_a_sunset_alone_is_reported_without_deprecation() -> None:

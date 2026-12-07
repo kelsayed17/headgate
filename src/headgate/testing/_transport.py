@@ -16,7 +16,6 @@ from headgate._core import (
     CallContext,
     SendProgress,
     check_kind,
-    check_status,
     named,
     origin_text,
     progress_of,
@@ -30,7 +29,7 @@ from headgate._stack import (
     sends_on_the_network,
 )
 from headgate._url import sanitize_url
-from headgate.testing._faults import FaultyTransport, Respond, response_parts
+from headgate.testing._faults import NO_BODY, FaultyTransport, Respond, check_final_status, response_parts
 
 __all__ = ["FakeNetwork", "FakeTransport", "Reply", "UnmatchedRequestError", "fake_network"]
 
@@ -57,6 +56,20 @@ type Reply = Respond | httpx2.Response | int | Callable[[httpx2.Request], httpx2
 def _path(request: httpx2.Request) -> str:
     """Return *request*'s path as it goes on the wire: percent-encoded, without the query."""
     return request.url.raw_path.partition(b"?")[0].decode("ascii")
+
+
+def _method(method: str) -> str:
+    """Return *method* upper-cased, as a request holds its own, in ASCII alone, as ``stream(method=)`` takes one.
+
+    :raises TypeError: for a *method* that is not a ``str``.
+    :raises ValueError: for one with a character outside ASCII, which ``str.upper()`` would make ASCII (``POST`` of a
+        ``post`` spelt with U+017F, a long s), or keep, so that it matched no request.
+    """
+    check_kind("method", method, str, _METHOD_WANTED)
+    if not method.isascii():
+        msg = f"method= takes {_METHOD_WANTED} (got {method!r}): write it in ASCII letters, as a request sends it"
+        raise ValueError(msg)
+    return method.upper()
 
 
 def _route(path: str) -> tuple[str, str]:
@@ -113,6 +126,40 @@ class _Route:
         return reply
 
 
+def _held_body(reply: httpx2.Response) -> bytes:
+    """Return the body *reply* was built with, ``content=``, ``json=`` or ``text=``; none for one over ``stream=``.
+
+    A response over a stream is not read until it is served, so its body is told there (:func:`_copied`).
+    """
+    try:
+        return reply.content
+    except httpx2.ResponseNotRead:
+        return b""
+
+
+async def _copied(reply: httpx2.Response, request: httpx2.Request, route: str) -> httpx2.Response:
+    """Return a copy of *reply* answering *request* on *route*, as the network answers: no body for a HEAD.
+
+    A response built with ``content=`` holds an in-memory stream, which can be iterated again and again. A 204 or a
+    304 has no body (RFC 9110): one over a stream whose body :meth:`FakeTransport.reply` could not read is read here,
+    and served empty, or refused.
+
+    :raises ValueError: for a 204 or a 304 whose stream holds a body, naming the route.
+    """
+    stream = reply.stream
+    if request.method == "HEAD":
+        stream = httpx2.ByteStream(b"")
+    elif reply.status_code in NO_BODY and isinstance(stream, httpx2.AsyncByteStream):
+        if b"".join([chunk async for chunk in stream]):
+            msg = (
+                f"the reply for {route} is an httpx2.Response({reply.status_code}) whose stream holds a body: a "
+                f"{reply.status_code} has no body (RFC 9110), so the network sends none"
+            )
+            raise ValueError(msg)
+        stream = httpx2.ByteStream(b"")
+    return httpx2.Response(reply.status_code, headers=reply.headers, stream=stream, request=request)
+
+
 async def _snapshot(request: httpx2.Request) -> httpx2.Request:
     """Return a copy of *request* as it is sent now: its headers, and its body read from its stream on this send.
 
@@ -146,17 +193,21 @@ class FakeTransport(httpx2.AsyncBaseTransport):
     escaped in the route too, so ``/v1/a b`` matches ``/v1/a%20b``. A route written as an absolute ``http`` or
     ``https`` URL (``https://auth.example/oauth/token``) matches that origin's path alone, before a route of the path,
     so a token host and an API host answer apart, and an SDK that sends to the wrong host matches nothing. Neither form
-    has a query or a fragment, which no route matches. A method is matched case-insensitively. A request with no route
-    raises :class:`UnmatchedRequestError`, naming the request and the routes there are.
+    has a query or a fragment, which no route matches. A method is matched in any case of ASCII letters, as a request
+    upper-cases its own; one with a character outside ASCII raises ``ValueError``, as ``stream(method=)`` does. A
+    request with no route raises :class:`UnmatchedRequestError`, naming the request and the routes there are.
 
     A reply is a :class:`~headgate.testing.Respond`, the step :class:`~headgate.testing.FaultyTransport` answers with
     too; an ``httpx2.Response`` built with ``content=``, ``json=`` or ``text=`` (copied for each request, so it can be
-    served many times; a response over a one-shot async stream cannot); a status for an empty response; or a
-    function of the request returning a response, possibly awaitable, for a reply that depends on what was sent or
-    that raises an ``httpx2`` error to simulate a network failure. A function that returns anything else (``None``, a
-    body, a ``Respond``) fails the call with ``TypeError``, naming its route and what it returned. The body of a
-    ``Respond``, a status or a copied response arrives as the network's does, still to be read: once, before the
-    response is closed, so a stream over it holds its rate budget's ``max_in_flight`` slot until it is.
+    served many times; a response over a one-shot async stream cannot); a final status, 200 to 599, for an empty
+    response; or a function of the request returning a response, possibly awaitable, for a reply that depends on what
+    was sent or that raises an ``httpx2`` error to simulate a network failure. A function that returns anything else
+    (``None``, a body, a ``Respond``) fails the call with ``TypeError``, naming its route and what it returned. The
+    body of a ``Respond``, a status or a copied response arrives as the network's does, still to be read: once, before
+    the response is closed, so a stream over it holds its rate budget's ``max_in_flight`` slot until it is. A
+    ``Respond`` or a copied response answers a HEAD with its status and headers alone, as the network does. A 204 or a
+    304 has no body (RFC 9110): a copied one built with a body raises ``ValueError`` where the route is written, and one
+    over a stream that holds a body, where it is served.
 
     Every send is logged as a snapshot of the request as it went out: its headers then, and its body read from the
     request's stream on that send, as a network transport reads it. A request changed between attempts therefore
@@ -180,10 +231,12 @@ class FakeTransport(httpx2.AsyncBaseTransport):
 
         :raises TypeError: for a *method* or a *path* that is not a ``str``, and a reply of none of a reply's kinds, a
             class such as ``Respond`` itself included.
-        :raises ValueError: for a *path* with a query or a fragment, a relative path, an absolute URL that is malformed
-            or neither ``http`` nor ``https``, and a status outside 100-599, which no response has.
+        :raises ValueError: for a *method* with a character outside ASCII, a *path* with a query or a fragment, a
+            relative path, an absolute URL that is malformed or neither ``http`` nor ``https``, a status outside
+            200-599, which no answer has: a 1xx included, as for a ``Respond``; and an ``httpx2.Response`` of a 204 or
+            a 304 built with a body, which no such answer has.
         """
-        check_kind("method", method, str, _METHOD_WANTED)
+        method = _method(method)
         origin, matched = _route(path)
         for reply in replies:
             # A class is callable, but calling it with the request builds no response.
@@ -192,8 +245,14 @@ class FakeTransport(httpx2.AsyncBaseTransport):
             ):
                 check_kind("reply(*replies)", reply, (), _REPLIES_WANTED)
             if isinstance(reply, int):
-                check_status("reply(*replies)", reply, _REPLIES_WANTED)
-        self._routes[method.upper(), origin, matched] = _Route(f"{method.upper()} {origin}{matched}", replies)
+                check_final_status("reply(*replies)", reply, _REPLIES_WANTED)
+            if isinstance(reply, httpx2.Response) and reply.status_code in NO_BODY and _held_body(reply):
+                msg = (
+                    f"reply(*replies) takes an httpx2.Response({reply.status_code}) with no content=, json= or text=: "
+                    f"a {reply.status_code} has no body (RFC 9110), so the network sends none"
+                )
+                raise ValueError(msg)
+        self._routes[method, origin, matched] = _Route(f"{method} {origin}{matched}", replies)
         return self
 
     @property
@@ -210,11 +269,10 @@ class FakeTransport(httpx2.AsyncBaseTransport):
         """Return the requests sent to *method* *path*, in order: a path on any host, or an absolute URL's alone.
 
         :raises TypeError: for a *method* or a *path* that is not a ``str``.
-        :raises ValueError: for a *path* :meth:`reply` refuses.
+        :raises ValueError: for a *method* or a *path* :meth:`reply` refuses.
         """
-        check_kind("method", method, str, _METHOD_WANTED)
+        wanted = _method(method)
         origin, matched = _route(path)
-        wanted = method.upper()
         return tuple(
             request
             for request in self._calls
@@ -237,12 +295,13 @@ class FakeTransport(httpx2.AsyncBaseTransport):
         # A body still to arrive, as the network's: read once, closed with its response, which holds its slot till then.
         if isinstance(reply, Respond):
             headers, body = response_parts(reply)
-            return httpx2.Response(reply.status_code, headers=headers, stream=httpx2.ByteStream(body), request=request)
+            # The network sends a HEAD's answer without a body, whatever the step's.
+            stream = httpx2.ByteStream(b"" if request.method == "HEAD" else body)
+            return httpx2.Response(reply.status_code, headers=headers, stream=stream, request=request)
         if isinstance(reply, int):
             return httpx2.Response(reply, stream=httpx2.ByteStream(b""), request=request)
         if isinstance(reply, httpx2.Response):
-            # A response built with ``content=`` holds an in-memory stream, which can be iterated again and again.
-            return httpx2.Response(reply.status_code, headers=reply.headers, stream=reply.stream, request=request)
+            return await _copied(reply, request, route.name)
         answer: object = reply(sent)
         if inspect.isawaitable(answer):
             answer = await answer

@@ -31,6 +31,7 @@ from headgate._core._events import (
 from headgate._core._home import rehome
 from headgate._core._kinds import (
     FRAMING,
+    HEADERS_WANTED,
     NEVER_CREDENTIALS,
     UNDECLARABLE,
     BodyLengthError,
@@ -56,6 +57,7 @@ from headgate._core._kinds import (
     is_type,
     named,
     option_text,
+    refuse_none,
     refuse_pickle,
     refuse_subclass,
     refuse_undeclarable,
@@ -93,6 +95,7 @@ __all__ = [
     "BREAKER_GATE",
     "EXPLICIT_HEADERS",
     "FRAMING",
+    "HEADERS_WANTED",
     "NEVER_CREDENTIALS",
     "OBSERVER_FAILURES",
     "SENDING",
@@ -163,6 +166,7 @@ __all__ = [
     "policy_disabled",
     "policy_is_disabled",
     "progress_of",
+    "refuse_none",
     "refuse_pickle",
     "refuse_subclass",
     "refuse_undeclarable",

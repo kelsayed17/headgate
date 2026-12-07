@@ -14,6 +14,8 @@ import enum
 import functools
 import gc
 import io
+import json
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, Self, TypedDict, cast, override
 
 import httpx2
@@ -680,11 +682,64 @@ async def test_a_refuse_that_returns_a_coroutine_closes_it_unrun() -> None:
 
 def test_a_refusal_is_raised_as_an_upstream_status_error() -> None:
     """Refuse a ``kind`` that is no ``UpstreamStatusError``, which the client could not raise the refusal as."""
-    with pytest.raises(TypeError, match=r"^kind= takes an UpstreamStatusError subclass, such as AuthError .*\(got"):
+    with pytest.raises(
+        TypeError,
+        match=r"^kind= takes the UpstreamStatusError subclass .* \(got the class ValueError\): write kind=AuthError ",
+    ):
         RefusedError("no", kind=cast("Any", ValueError))
-    with pytest.raises(TypeError, match=r"^kind= takes an UpstreamStatusError subclass"):
+    with pytest.raises(TypeError, match=r"^kind= takes the UpstreamStatusError subclass .* \(got str\): write "):
         RefusedError("no", kind=cast("Any", "auth"))
     assert RefusedError("no", kind=UpstreamStatusError).kind is UpstreamStatusError
+
+
+@pytest.mark.parametrize("code", [4.2, True, b"Q"], ids=["float", "bool", "bytes"])
+def test_a_refusals_code_is_text_or_a_number(code: object) -> None:
+    """Refuse a ``code`` that is neither a ``str``, an ``int`` nor ``None``, which no provider's code is."""
+    with pytest.raises(
+        TypeError,
+        match=rf"^code= takes the provider's own code, a str or an int, or None for none \(got {type(code).__name__}\)",
+    ):
+        RefusedError("no", code=cast("Any", code))
+    assert RefusedError("no", code="").code == ""
+
+
+def test_a_refusals_numeric_code_is_kept_as_its_text() -> None:
+    """Keep an ``int`` code, read from a JSON body, as its text, the ``str`` the error it becomes carries."""
+    assert RefusedError("no", code=42).code == "42"
+    assert RefusedError("no", code=HTTPStatus.NOT_FOUND).code == "404"
+    assert repr(RefusedError("no", code=42)) == "RefusedError('no', code='42', kind=UpstreamStatusError)"
+
+
+async def test_a_numeric_code_from_a_body_is_a_handled_refusal() -> None:
+    """Raise a refusal whose code a ``refuse=`` hook read from the body as a number as the status error, code as text.
+
+    ``RefusedError("bad", code=body["code"])`` over ``{"code": 42}`` raised a bare ``TypeError`` out of the call, past
+    ``except ClientError``, where 0.17.0 raised ``UpstreamStatusError`` with ``code=42``.
+    """
+
+    def refuse(body: bytes) -> RefusedError:
+        return RefusedError("bad", code=json.loads(body)["code"])
+
+    read = body_reader(lambda body: body, refuse=refuse)
+    async with _client(httpx2.Response(200, content=b'{"code": 42}')) as client:
+        with pytest.raises(UpstreamStatusError) as raised:
+            await client.get("x", expect=read)
+    assert raised.value.code == "42"
+
+
+@pytest.mark.parametrize("built", [{"kind": ValueError}, {"code": 4.2}], ids=["kind-of-another-class", "code-not-text"])
+async def test_a_refusal_built_wrong_in_a_refuse_hook_is_the_callers_bug(built: dict[str, object]) -> None:
+    """Raise the ``TypeError`` a ``RefusedError`` built wrong raises in ``refuse=`` as it is, not as the body's."""
+
+    def refuse(body: bytes) -> RefusedError:
+        del body
+        return RefusedError("no", **cast("Any", built))
+
+    read = body_reader(lambda body: body, refuse=refuse)
+    async with _client(httpx2.Response(200, content=b"x")) as client:
+        with pytest.raises(TypeError, match=r"^(kind|code)= takes ") as raised:
+            await client.get("x", expect=read)
+    assert is_reader_misuse(raised.value)
 
 
 async def test_a_response_check_that_returns_no_refusal_is_the_callers_bug() -> None:

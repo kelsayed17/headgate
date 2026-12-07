@@ -44,7 +44,7 @@ from tests.security._web import BASE, Web
 from tests.support.wire import Script
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable
+    from collections.abc import AsyncIterator, Awaitable, Iterator
 
     from headgate import Middleware, Next
     from headgate.events import CallView, Event
@@ -546,6 +546,71 @@ async def test_an_unawaited_call_next_a_middleware_returns_is_refused_and_closed
     assert inspect.iscoroutine(coroutine)
     assert inspect.getcoroutinestate(coroutine) == inspect.CORO_CLOSED
     assert fake.calls == ()
+
+
+class _SyncBody(httpx2.SyncByteStream):
+    """A body that can only be read without awaiting."""
+
+    @override
+    def __iter__(self) -> Iterator[bytes]:
+        yield b"cached"
+
+
+class _AnswersOverASyncStream:
+    """A middleware that answers with a response of its own, whose body is a sync stream, after asking the network."""
+
+    credential_headers: ClassVar = frozenset[str]()
+    credential_params: ClassVar = frozenset[str]()
+
+    def __init__(self, *, iterated: bool) -> None:
+        """Build the body from a generator of chunks when *iterated*, else over a ``SyncByteStream`` of its own."""
+        self._iterated = iterated
+        self.asked: list[httpx2.Response] = []
+
+    async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
+        """Ask the network, drop its answer, and answer with a body read without awaiting."""
+        self.asked.append(await call_next(request))
+        if self._iterated:
+            return httpx2.Response(200, content=iter([b"cached"]), request=request)
+        return httpx2.Response(200, stream=_SyncBody(), request=request)
+
+
+@pytest.mark.parametrize("iterated", [True, False], ids=["content-iterator", "sync-byte-stream"])
+@pytest.mark.parametrize("streamed", [False, True], ids=["verb", "stream"])
+async def test_a_middleware_that_answers_over_a_sync_stream_is_refused_naming_it(
+    *, iterated: bool, streamed: bool
+) -> None:
+    """Refuse a middleware's response whose body is a sync stream, naming the middleware, and close what it dropped.
+
+    It failed above the network transport with httpx2's bare ``AssertionError``, naming nothing.
+    """
+    middleware = _AnswersOverASyncStream(iterated=iterated)
+    fake = FakeTransport().reply("GET", "/x", 200)
+    client = Client(
+        base_url=BASE,
+        policy=CallPolicy(rate=Rate.per_second(1000), retry=RetryPolicy(attempts=_ATTEMPTS)),
+        http=HttpOptions(transport=fake),
+        middleware=(cast("Middleware", middleware),),
+    )
+    message = (
+        r"^middleware _AnswersOverASyncStream answered with a response whose stream is (IteratorByteStream|_SyncBody), "
+        r"not an httpx2\.AsyncByteStream: build it with content=, text= or json=, or over an httpx2\.AsyncByteStream, "
+        r"since the client reads the body without blocking$"
+    )
+
+    async def call() -> None:
+        if streamed:
+            async with client.stream("x"):
+                pass
+        else:
+            await client.get("x", expect=as_bytes)
+
+    async with client:
+        with pytest.raises(TypeError, match=message):
+            await call()
+
+    assert len(fake.calls) == 1, "a mistake, not a network failure: never re-sent"
+    assert [response.is_closed for response in middleware.asked] == [True]
 
 
 class _LosesTheCallsExtensions:

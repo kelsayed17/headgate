@@ -33,6 +33,7 @@ from headgate._core import (
     check_number,
     check_statuses,
     current_timing,
+    refuse_none,
     refuse_pickle,
     refuse_subclass,
     sealed,
@@ -56,6 +57,7 @@ __all__ = [
     "RETRY_POLICY",
     "RETRY_STATUSES",
     "SEND_ONCE",
+    "SENT_METHODS",
     "UNRETRYABLE_ERRORS",
     "Backoff",
     "Hedge",
@@ -124,7 +126,7 @@ _UNMEANT: Final = (
 _UNHEDGEABLE_METHODS: Final = frozenset({"POST", "PATCH"})
 
 #: Every method a client sends, the ones ``headgate.Method`` names: the idempotent ones, and POST and PATCH.
-_SENT_METHODS: Final = IDEMPOTENT_METHODS | _UNHEDGEABLE_METHODS
+SENT_METHODS: Final = IDEMPOTENT_METHODS | _UNHEDGEABLE_METHODS
 
 #: The largest exponent the backoff raises 2 to. ``2.0 ** 1024`` overflows a float, so a budget of more than 1023
 #: retries would otherwise raise ``OverflowError`` instead of waiting; the clamp leaves every smaller exponent exact.
@@ -308,7 +310,9 @@ class RetryPolicy:
         """Validate every option, freeze the methods (upper-cased) and statuses, and refuse an unsafe hedge.
 
         A bare ``str`` where a collection goes (``methods="GET"``) is refused, as are a number and a one-shot iterator.
+        ``None`` is refused for each option that cannot be off, saying what leaving it out does.
         """
+        self._refuse_none()
         check_int("attempts", self.attempts, "a number of sends, an int of at least 1")
         if self.attempts < 1:
             msg = f"attempts must be >= 1 (got {self.attempts})"
@@ -331,6 +335,30 @@ class RetryPolicy:
         if self.hedge is not None and (unsafe := methods & _UNHEDGEABLE_METHODS):
             msg = f"a hedge may not be configured for non-idempotent methods ({', '.join(sorted(unsafe))})"
             raise ValueError(msg)
+
+    def _refuse_none(self) -> None:
+        """Refuse ``None`` for each option that cannot be off, in a call option's words: what leaving it out does.
+
+        ``budget=None`` and ``hedge=None`` are off: no cap and no hedging.
+        """
+        finite = "a finite number of 0 or more"
+        refuse_none("attempts", self.attempts, "a number of sends, an int of at least 1", "send 3 at most")
+        refuse_none(
+            "methods",
+            self.methods,
+            "a collection of methods, such as ('GET', 'PUT')",
+            "re-send DELETE, GET, HEAD, PUT and QUERY",
+        )
+        refuse_none(
+            "statuses",
+            self.statuses,
+            "a collection of statuses, such as (429, 503)",
+            "retry 408, 425, 429, 500, 502, 503 and 504",
+        )
+        refuse_none("backoff", self.backoff, "a Backoff, such as Backoff(factor=1.0)", "take Backoff()")
+        refuse_none("max_retry_after", self.max_retry_after, finite, "wait a Retry-After of 30 seconds at most")
+        refuse_none("respect_should_retry", self.respect_should_retry, "a bool", "follow x-should-retry")
+        refuse_none("min_attempt_time", self.min_attempt_time, finite, "start a retry with 0.05 seconds left at least")
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Refuse a subclass: the retry layer reads the fields, and would call no override."""
@@ -355,7 +383,7 @@ def _refuse_unmeant(statuses: Collection[int]) -> None:
 
 
 def _refuse_unsent(methods: Collection[str]) -> None:
-    """Refuse a method among *methods*, in any case, that no client sends (:data:`_SENT_METHODS`), so none matches.
+    """Refuse a method among *methods*, in any case, that no client sends (:data:`SENT_METHODS`), so none matches.
 
     Case is ASCII's alone: ``str.upper()`` makes ``POST`` of a ``post`` spelt with U+017F, a long s, which no client
     sends.
@@ -364,7 +392,7 @@ def _refuse_unsent(methods: Collection[str]) -> None:
     """
     unsent = next((method for method in sorted(methods) if not _sent(method)), None)
     if unsent is not None:  # an empty name is one no client sends too
-        names = sorted(_SENT_METHODS)
+        names = sorted(SENT_METHODS)
         msg = (
             f"methods= takes the methods a client sends: {', '.join(names[:-1])} and {names[-1]} (got {unsent!r}), "
             "which no request it sends would match"
@@ -373,8 +401,8 @@ def _refuse_unsent(methods: Collection[str]) -> None:
 
 
 def _sent(method: str) -> bool:
-    """Return whether *method*, in ASCII and any case, is one a client sends (:data:`_SENT_METHODS`)."""
-    return method.isascii() and method.upper() in _SENT_METHODS
+    """Return whether *method*, in ASCII and any case, is one a client sends (:data:`SENT_METHODS`)."""
+    return method.isascii() and method.upper() in SENT_METHODS
 
 
 def backoff_delay(backoff: Backoff, retry: int, draw: float) -> float:

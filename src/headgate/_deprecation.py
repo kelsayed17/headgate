@@ -8,8 +8,10 @@ announces into a :class:`~headgate.events.DeprecationNoticed` event, and :func:`
 call's observers, once per call, from the final response's head.
 
 Both formats of ``Deprecation`` are read: RFC 9745's structured-field date (``@1688169599``, seconds since the epoch)
-and the older drafts' ``true`` or HTTP-date. ``Sunset`` is an HTTP-date. A header whose value is neither, or names a
-date ``datetime`` cannot hold in UTC, is ignored, as RFC 9745 asks of an invalid one. The ``Link`` targets with
+and the older drafts' ``true`` or HTTP-date. A date the client's wall clock has not reached is when the endpoint will
+be deprecated, as RFC 9745 reads it, so it is announced as not deprecated yet. ``Sunset`` is an HTTP-date. A header
+whose value is neither, or names a date ``datetime`` cannot hold in UTC, is ignored, as RFC 9745 asks of an invalid
+one. The ``Link`` targets with
 ``rel="deprecation"`` and ``rel="sunset"`` are reported when either header is, resolved against the request URL and
 with any credential in them redacted; a target that is no URL is skipped.
 """
@@ -87,22 +89,24 @@ def _link(response: httpx2.Response, rel: str) -> str | None:
     return None
 
 
-def deprecation_of(response: httpx2.Response, call: CallInfo) -> DeprecationNoticed | None:
+def deprecation_of(response: httpx2.Response, call: CallInfo, *, now: float) -> DeprecationNoticed | None:
     """Return the :class:`~headgate.events.DeprecationNoticed` event *response* announces for *call*, or ``None``.
 
-    ``None`` unless the response carries a valid ``Deprecation`` or ``Sunset`` header.
+    ``None`` unless the response carries a valid ``Deprecation`` or ``Sunset`` header. The endpoint is deprecated once
+    *now*, Unix seconds on the client's wall clock, reaches the date ``Deprecation`` names: RFC 9745 reads a date to
+    come as when it will be.
     """
     deprecation = response.headers.get("Deprecation")
     sunset = response.headers.get("Sunset")
     if deprecation is None and sunset is None:
         return None
-    deprecated, deprecated_at = (False, None) if deprecation is None else parse_deprecation(deprecation)
+    valid, deprecated_at = (False, None) if deprecation is None else parse_deprecation(deprecation)
     sunset_at = None if sunset is None else parse_http_date(sunset)
-    if not deprecated and sunset_at is None:
+    if not valid and sunset_at is None:
         return None
     return DeprecationNoticed(
         call=call,
-        deprecated=deprecated,
+        deprecated=valid and (deprecated_at is None or deprecated_at.timestamp() <= now),
         deprecated_at=deprecated_at,
         sunset_at=sunset_at,
         link=_link(response, "deprecation"),
@@ -110,7 +114,10 @@ def deprecation_of(response: httpx2.Response, call: CallInfo) -> DeprecationNoti
     )
 
 
-def announce_deprecation(context: CallContext, response: httpx2.Response) -> None:
-    """Emit the :class:`~headgate.events.DeprecationNoticed` event *response* announces, when the call has observers."""
-    if context.observed and (event := deprecation_of(response, context.info)) is not None:
+def announce_deprecation(context: CallContext, response: httpx2.Response, *, now: float) -> None:
+    """Emit the :class:`~headgate.events.DeprecationNoticed` event *response* announces, when the call has observers.
+
+    *now* is the client's wall clock, in Unix seconds, which a ``Deprecation`` date is read against.
+    """
+    if context.observed and (event := deprecation_of(response, context.info, now=now)) is not None:
         context.emit(event)

@@ -3,6 +3,7 @@
 
 """The implementation of :mod:`headgate.otel`, which exports it and documents it."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import ClassVar, Final, final
 from urllib.parse import urlsplit
@@ -27,7 +28,21 @@ from headgate._middleware import Next
 from headgate._user_agent import headgate_version
 from headgate.cache._transport import TRACE_HEADERS
 
-__all__ = ["OpenTelemetryObserver"]
+__all__ = ["OpenTelemetryObserver", "check_halves"]
+
+#: What ``Client()`` says of an observer given in ``observers=`` and not in ``middleware=``.
+_OBSERVER_ALONE: Final = (
+    "middleware= takes the OpenTelemetryObserver given to observers= too, since as a middleware it writes each call's "
+    "trace context onto every attempt (got it in observers= alone): pass the same instance in both, "
+    "observers=(otel,), middleware=(otel, ...), first among the middleware"
+)
+
+#: What ``Client()`` says of an observer given in ``middleware=`` and not in ``observers=``.
+_MIDDLEWARE_ALONE: Final = (
+    "observers= takes the OpenTelemetryObserver given to middleware= too, since as an observer it opens the span "
+    "whose trace context it writes (got it in middleware= alone): pass the same instance in both, "
+    "observers=(otel,), middleware=(otel, ...)"
+)
 
 #: The instrumentation scope's name, for the tracer and the meter.
 _SCOPE: Final = "headgate"
@@ -109,8 +124,9 @@ def _error_type(status: int | None, error: str | None) -> str | None:
 class OpenTelemetryObserver:
     """Report each call as an OpenTelemetry CLIENT span and duration, and propagate its trace context. See the module.
 
-    One instance can serve any number of clients. It keeps the spans of the calls in flight, keyed by call id. As
-    middleware it stamps trace context, which is no credential, so it declares none.
+    A client takes one instance as an observer and as a middleware at once, and ``Client()`` raises ``ValueError`` for
+    one given as either alone. One instance can serve any number of clients. It keeps the spans of the calls in flight,
+    keyed by call id. As middleware it stamps trace context, which is no credential, so it declares none.
     """
 
     credential_headers: ClassVar = frozenset[str]()
@@ -182,8 +198,8 @@ class OpenTelemetryObserver:
     async def __call__(self, request: httpx2.Request, call_next: Next) -> httpx2.Response:
         """Send one attempt of *request* with its call's span current and its trace context in the headers.
 
-        A request of no call this observer saw (an auth flow's token mint, a client that has this as middleware but
-        not as an observer) carries the caller's current context instead, if there is one.
+        A request of no call this observer saw (a token mint's hop, an auth flow's own request) carries the caller's
+        current context instead, if there is one.
         """
         # Named for the cache, which leaves them out of what identical GETs must agree on to share a download.
         request.extensions[TRACE_HEADERS] = self._propagator.fields
@@ -199,3 +215,23 @@ class OpenTelemetryObserver:
             return await call_next(request)
         finally:
             otel_context.detach(token)
+
+
+def check_halves(observers: Sequence[object], middleware: Sequence[object]) -> None:
+    """Refuse an :class:`OpenTelemetryObserver` given in a client's *observers* or *middleware* alone.
+
+    As an observer it opens each call's span, and as a middleware it writes that span's trace context onto every
+    attempt, so either alone half-works: spans whose trace context no server is sent, or no span of the call's to send
+    the context of, only the caller's. An instance is looked for by identity, since another instance in the other place
+    holds none of its spans.
+
+    :raises ValueError: naming the half that is missing.
+    """
+    as_observer = {id(hook) for hook in observers if isinstance(hook, OpenTelemetryObserver)}
+    as_middleware = {id(hook) for hook in middleware if isinstance(hook, OpenTelemetryObserver)}
+    if as_observer - as_middleware:
+        msg = _OBSERVER_ALONE
+        raise ValueError(msg)
+    if as_middleware - as_observer:
+        msg = _MIDDLEWARE_ALONE
+        raise ValueError(msg)

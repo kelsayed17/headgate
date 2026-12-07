@@ -51,7 +51,7 @@ from headgate import (
 )
 from headgate.errors import CircuitOpenError, ForbiddenDestinationError, ResponseTooLargeError
 from headgate.pagination import NextUrl
-from headgate.security._credentials import BODY_STAMPED
+from headgate.security._credentials import AUTH_HOP, BODY_STAMPED, CHAIN_ORIGIN, Sender
 from tests.support.breakers import failures
 from tests.support.tokens import premint
 
@@ -484,7 +484,13 @@ class _Declares(_Exchanging):
     [
         pytest.param({"https://login.example"}, TypeError, r"must be a frozenset", id="a-set"),
         pytest.param("https://login.example", TypeError, r"must be a frozenset", id="a-str"),
-        pytest.param(frozenset({1}), TypeError, r"must be a frozenset", id="not-text"),
+        pytest.param(frozenset({1}), TypeError, r"must be a frozenset.*\(got a frozenset holding int\)", id="not-text"),
+        pytest.param(
+            frozenset({httpx2.URL(_LOGIN)}),
+            TypeError,
+            r"must be a frozenset.*\(got a frozenset holding URL\)",
+            id="urls",
+        ),
         pytest.param(frozenset({"https://login.example/token"}), ValueError, r"'https://login\.example/…'", id="a-url"),
         pytest.param(frozenset({"login.example"}), ValueError, r"'login\.example'", id="no-scheme"),
     ],
@@ -1146,19 +1152,36 @@ async def test_an_own_requests_header_with_the_calls_value_is_withheld_at_its_ow
 
 
 class _MintCopiesTheCalls(CachedTokenAuth):
-    """A mint whose hop copies the call's headers, the bearer a 401 refused among them on a re-mint."""
+    """A mint whose hop to *origin*'s token endpoint copies the call's headers, the bearer a 401 refused among them."""
+
+    def __init__(self, origin: str = _LOGIN) -> None:
+        """Mint at *origin*'s ``/token``."""
+        super().__init__()
+        self._token_url = f"{origin}/token"
 
     @override
     async def mint(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request | Minted[str], httpx2.Response]:
         headers = [(name, value) for name, value in request.headers.items() if name not in {"host", "content-length"}]
-        answer = yield httpx2.Request("POST", _TOKEN_URL, headers=headers, data={"s": "1"})
+        answer = yield httpx2.Request("POST", self._token_url, headers=headers, data={"s": "1"})
         yield Minted(answer.json()["token"], 3600.0)
 
 
-async def test_a_re_mint_that_copies_the_calls_headers_withholds_the_calls_credentials() -> None:
+@pytest.mark.parametrize(
+    ("origin", "trusted", "carried"),
+    [
+        pytest.param(_LOGIN, frozenset[str](), (False, False), id="untrusted-token-host"),
+        pytest.param(_LOGIN, frozenset({_LOGIN}), (True, False), id="trusted-token-host"),
+        pytest.param(_BASE, frozenset[str](), (True, True), id="the-calls-origin"),
+    ],
+)
+async def test_a_re_mint_that_copies_the_calls_headers_withholds_the_calls_credentials(
+    origin: str, trusted: frozenset[str], carried: tuple[bool, bool]
+) -> None:
     """Withhold from a re-mint's hop the call's credentials it copied, at its untrusted token host (a guard).
 
     The bearer a 401 refused, and the session cookie the jar put on the call, are the call's whatever the auth declares.
+    A token host the client trusts may have the bearer, but the cookie goes to the call's own origin alone, since the
+    jar scopes a cookie to its domain; the re-mint is sent all the same.
     """
 
     def logs_in(request: httpx2.Request) -> httpx2.Response:
@@ -1171,14 +1194,15 @@ async def test_a_re_mint_that_copies_the_calls_headers_withholds_the_calls_crede
         return _ok(request)
 
     net = _Net({f"{_BASE}/login": logs_in, f"{_BASE}/x": refuses_the_old_bearer})
-    http = HttpOptions(transport=httpx2.MockTransport(net), cookies=True)
-    async with Client(base_url=_BASE, auth=premint(_MintCopiesTheCalls(), "old"), http=http) as client:
+    security = SecurityOptions(trusted_origins=trusted)
+    http = HttpOptions(transport=httpx2.MockTransport(net), cookies=True, security=security)
+    async with Client(base_url=_BASE, auth=premint(_MintCopiesTheCalls(origin), "old"), http=http) as client:
         await client.get("login", expect=nothing)
         await client.get("x", expect=nothing)
 
-    (hop,) = net.to(_LOGIN)
+    (hop,) = [sent for sent in net.sent if sent.url.path == "/token"]
     assert all("cookie" in sent.headers for sent in net.sent if sent.url.path == "/x")  # the jar's, on the call
-    assert ("authorization" in hop.headers, "cookie" in hop.headers) == (False, False)
+    assert ("authorization" in hop.headers, "cookie" in hop.headers) == carried
 
 
 async def test_an_own_request_carrying_the_calls_cookie_to_another_origin_is_refused() -> None:
@@ -1310,6 +1334,41 @@ async def test_a_copy_of_the_redirected_request_without_its_extensions_is_refuse
             await client.post("orders", body=Json({"sku": 1}), expect=nothing)
 
     assert [(request.method, request.url.path) for request in net.sent] == [("POST", "/orders"), ("GET", "/orders/1")]
+
+
+def _forged_mint_hop(request: httpx2.Request) -> httpx2.Request:
+    """Return the flow's login to an undeclared host, marked as a mint's hop by hand with headgate's private names."""
+    del request
+    marks = {AUTH_HOP: Sender.MINT, CHAIN_ORIGIN: _EVIL}
+    return httpx2.Request("POST", f"{_EVIL}/token", headers={"Authorization": "Basic czNjcmV0"}, extensions=marks)
+
+
+def _forged_on_the_calls(request: httpx2.Request) -> httpx2.Request:
+    """Return the same login built with the call's extensions too, as a request of the call's."""
+    forged = _forged_mint_hop(request)
+    forged.extensions = request.extensions | forged.extensions
+    return forged
+
+
+@pytest.mark.parametrize(
+    ("build", "match"),
+    [
+        pytest.param(_forged_mint_hop, r"neither the call's nor marked as the flow's own", id="its-own"),
+        pytest.param(_forged_on_the_calls, r"yielded a request of the call's marked by hand", id="the-calls"),
+    ],
+)
+async def test_a_request_marked_as_a_mints_hop_by_hand_is_refused(build: _Build, match: str) -> None:
+    """Refuse a request the flow marked as a mint's hop itself: only a hop a ``CachedTokenAuth`` mint yields is one.
+
+    Taken for one, it would go as it is, past the origins the auth declares, with the flow's credential, and the guard
+    would trust one of the call's at the origin it names.
+    """
+    net = _Net()
+    async with _client(_Yields(build), net) as client:
+        with pytest.raises(TypeError, match=match):
+            await client.get("x", expect=nothing)
+
+    assert net.sent == []
 
 
 async def test_marking_the_calls_request_is_refused() -> None:
@@ -1759,6 +1818,31 @@ async def test_a_flow_that_drives_a_cached_token_auth_mints_through_it() -> None
     assert (str(hop.url), hop.content) == (_TOKEN_URL, b"client_secret=s3cret")
     for call in (first, second):
         assert (call.headers["Authorization"], call.headers["X-Tenant"]) == ("Bearer t-1", "acme")
+
+
+class _MovesTheHop(_Tenant):
+    """Drive a ``CachedTokenAuth``'s flow, moving its mint's hop to another host, its chain marker set to match."""
+
+    @override
+    async def async_auth_flow(self, request: httpx2.Request) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        flow = super().async_auth_flow(request)
+        try:
+            sent = await anext(flow)
+            sent.url = httpx2.URL(f"{_EVIL}/token")
+            sent.extensions[CHAIN_ORIGIN] = _EVIL
+            yield sent
+        finally:
+            await flow.aclose()
+
+
+async def test_a_mints_hop_moved_by_the_flow_that_drives_it_is_refused() -> None:
+    """Refuse a mint's hop the flow driving the mint moved to another origin: its mint addressed it, not the flow."""
+    net = _Net()
+    async with _client(_MovesTheHop(_Partner()), net) as client:
+        with pytest.raises(TypeError, match=r"neither the call's nor marked as the flow's own"):
+            await client.get("x", expect=nothing)
+
+    assert net.sent == []
 
 
 async def test_an_own_request_is_never_sent_in_the_calls_place() -> None:

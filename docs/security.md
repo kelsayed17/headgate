@@ -76,15 +76,15 @@ a [`CachedTokenAuth`](auth.md#cachedtokenauth) mint yields goes to the token hos
 declaration, since a mint addresses its token endpoint from its own configuration. Each is trusted at the origin it goes
 to for itself alone: it carries there what its auth put on it, and nothing anyone else stamped, so a middleware's
 credentials, and what it carries with the call's values (a copy of the call's headers: the client's, the view's, the
-call's own; of a mint's hop, the call's credentials alone), are withheld there unless that origin is trusted. One
-carrying a credential of the call's with the call's value raises `TypeError` where its flow yields it, unless its origin
-is trusted with the call's credentials; one carrying the call's `Cookie` raises it at any origin but the call's own,
-trusted or not, since the jar scopes a cookie to its domain. A redirect off that origin, a trusted one's included, is
-refused before it is sent, as `ForbiddenDestinationError` named for the auth, rather than followed unsigned: its own
-headers and form body (a client secret) are credentials the guard cannot tell apart, and httpx2 sends the body again on
-a 307 or 308. The trusted origins are trusted with the call's credentials, not with an auth's own, so the token host
-need not be among them, and trusting it would hand it the call's: a next page the API names there would carry the call's
-bearer.
+call's own; of a mint's hop, the call's credentials alone), are withheld there unless that origin is trusted. A request
+of the flow's own carrying a credential of the call's with the call's value raises `TypeError` where its flow yields it,
+unless its origin is trusted with the call's credentials; one carrying the call's `Cookie` raises it at any origin but
+the call's own, trusted or not, since the jar scopes a cookie to its domain, and a mint's hop that copies the call's
+`Cookie` goes without it there. A redirect off that origin, a trusted one's included, is refused before it is sent, as
+`ForbiddenDestinationError` named for the auth, rather than followed unsigned: its own headers and form body (a client
+secret) are credentials the guard cannot tell apart, and httpx2 sends the body again on a 307 or 308. The trusted
+origins are trusted with the call's credentials, not with an auth's own, so the token host need not be among them, and
+trusting it would hand it the call's: a next page the API names there would carry the call's bearer.
 
 A body an auth's hook or flow rewrote goes to a trusted origin only, for the same reason. A flow that writes a
 credential into the call's body (a JSON-RPC `auth` field) has a hop that would carry it to an origin you do not trust, a
@@ -227,7 +227,11 @@ an f-string or any other computed `str`; mypy reads `LiteralString` as `str` and
 a `str`: a computed one is sent as written, `../admin` and all, so build a path from values as a t-string. A relative
 `httpx2.URL` raises `TypeError`, since all it could do is skip the escaping (`httpx2.URL(f"items/{uid}")` with
 `uid = "../admin"` reaches `/admin`), and a URL of any other kind (`None`, `bytes`) raises `TypeError` rather than being
-sent as its text.
+sent as its text. A URL with a scheme and no host (`mailto:ops@api.example`, `ops:cancel`), or a host and no scheme
+(`//evil.example/x`), a `str`'s or a t-string's, raises `ValueError` before anything is sent: httpx2 joined it onto
+`base_url` less its scheme or its host, so `ops:cancel` reached `base_url`'s `cancel`. Write a literal path whose first
+segment holds a `:` after `./` (`"./ops:cancel"`). A t-string's scheme is its literal text's alone: a value never makes
+one, so `t"{operation}:cancel"` is joined as a path whatever `operation` holds.
 
 ## Redaction
 
@@ -236,7 +240,10 @@ Nothing headgate raises or reports carries a credential in clear:
 - every URL in an error message or event has its userinfo and secret query values replaced with `***`. Secret names
   are the well-known ones (`api_key`, `token`, `access_token`, `otp`, `signature`, `X-Amz-Signature`, `session`, and
   more, compared ignoring case, `_` and `-`), one-time codes under the channel or the factor they come by among them
-  (`sms_otp`, `email_otp`, `totp_code`, `2fa_code`, `mfa_token`, AWS STS's `TokenCode`, Firebase's `oobCode`), plus
+  (`sms_otp`, `email_otp`, `totp_code`, `2fa_code`, `mfa_token`, AWS STS's `TokenCode`, Firebase's `oobCode`), and
+  an app's or a client's own secret, key or token (`api_secret`, `app_secret`, `consumer_secret`, `secret_key`,
+  `access_key_secret`, `client_key`, `x-api-key`, `subscription-key`, `hapikey`, `application_key`, `app_key`,
+  `auth_key`, `private_token`, `api_token`), and OAuth 1.0's `oauth_signature` and `oauth_token`, plus
   every query parameter a client's auth or middleware declares in `credential_params` (a `QueryParamAuth`'s names
   among them), registered when the client is built. Each name is listed, never matched in part, so `footprint` keeps
   its value;

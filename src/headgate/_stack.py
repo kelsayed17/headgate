@@ -66,7 +66,7 @@ from headgate.security._downgrade import refuse_https_downgrade
 from headgate.security._transport import PinnedHTTPTransport, address_hook
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from headgate._core import Timing
     from headgate._curl import GuardBinding
@@ -82,6 +82,7 @@ __all__ = [
     "UnmatchedRequestError",
     "build_http_client",
     "build_transport_stack",
+    "check_halves",
     "sends_on_the_network",
 ]
 
@@ -271,6 +272,18 @@ def _guard_binding(transport: httpx2.AsyncBaseTransport) -> GuardBinding | None:
     """
     curl = sys.modules.get("headgate._curl")
     return None if curl is None else cast("GuardBinding | None", curl.guard_binding(transport))
+
+
+def check_halves(observers: Sequence[object], middleware: Sequence[object]) -> None:
+    """Refuse a hook that is an observer and a middleware at once, an ``OpenTelemetryObserver``, given as one alone.
+
+    Its module needs the otel extra, so it is read only once something imported it, which building one does, as
+    :func:`_guard_binding` reads the curl extra's.
+
+    :raises ValueError: naming the half that is missing (:func:`headgate._otel.check_halves`).
+    """
+    if (otel := sys.modules.get("headgate._otel")) is not None:
+        otel.check_halves(observers, middleware)
 
 
 def _address_guard(http: HttpOptions) -> AddressGuard | None:

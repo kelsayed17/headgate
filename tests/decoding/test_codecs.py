@@ -464,17 +464,66 @@ def test_an_encoder_that_builds_no_synchronous_function_is_refused_where_it_is_b
     gc.collect()
 
 
-@pytest.mark.parametrize(("type_", "read"), [(bytes, b"42"), (int, 42), (float, 42.0)], ids=["bytes", "int", "float"])
+@pytest.mark.parametrize(
+    ("type_", "read"),
+    [(bytes, b"42"), (bytearray, b"42"), (memoryview, b"42"), (int, 42), (float, 42.0)],
+    ids=["bytes", "bytearray", "memoryview", "int", "float"],
+)
 def test_a_class_that_takes_the_bytes_is_a_function_of_them(type_: type, read: object) -> None:
-    """Take a class that takes a body's bytes, ``bytes``, ``int`` or ``float``, as a decoder's or an encoder's function.
+    """Take a builtin class whose call reads a body's bytes as its value as a decoder's or an encoder's function.
 
-    A refusal of every class a member returned refused these too, though each read every body: ``int(b"42")`` is ``42``.
+    That is ``bytes`` and its views, and ``int`` and ``float``, which read the number the bytes spell: ``int(b"42")``
+    is ``42``. A refusal of every class a member returned refused these too, though each read every body.
     """
     codec = _breaking("_Plain", decoder=_builds_its_type, encoder=_builds_its_type)
 
     assert decode_with(codec, b"42", type_) == read
     assert reader_for(codec, type_)(response(b"42")) == read
     assert writer_for(codec, bytes)(b"42").content == b"42"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda codec: reader_for(codec, dict[str, int]),
+        lambda codec: decode_with(codec, b'{"a": 1}', dict[str, int]),
+        check_codec,
+    ],
+    ids=["reader-for", "decode-with", "check-codec"],
+)
+@pytest.mark.parametrize(
+    ("kind", "got"),
+    [
+        (str, "the class str"),
+        (list, "the class list"),
+        (tuple, "the class tuple"),
+        (dict, "the class dict"),
+        (set, "the class set"),
+        (bool, "the class bool"),
+        (list[int], "the type list[int]"),
+    ],
+    ids=["str", "list", "tuple", "dict", "set", "bool", "parametrized"],
+)
+def test_a_decoder_that_returns_a_builtin_class_that_misreads_bytes_is_refused(
+    build: Callable[[Codec], object], kind: object, got: str
+) -> None:
+    """Refuse a builtin class in the function's place whose call does not read bytes as its value, naming the member.
+
+    Each was taken once only a model class was refused, and misread every body: ``str(b"{}")`` is ``"b'{}'"``,
+    ``list(b"ab")`` is ``[97, 98]``, ``bool(b"false")`` is ``True``, and ``dict(b"{}")`` raised its own ``TypeError``
+    at the first body.
+    """
+
+    def decoder(self: object, type_: object, /) -> object:
+        del self, type_
+        return kind
+
+    with pytest.raises(TypeError) as raised:
+        build(_breaking("_Misreads", decoder=decoder))
+    assert str(raised.value) == (
+        f"_Misreads.decoder(dict[str, int]) returns {_DECODES} (got {got}, a builtin class whose call does not read "
+        f"the bytes as its value): {_NOT_THE_TYPE}"
+    )
 
 
 def _describes_nothing(self: object, error: Exception, /) -> None:
@@ -622,10 +671,13 @@ _UNSENDABLE_CONTENT_TYPES: Final = pytest.mark.parametrize(
         ("application/json\n", ValueError, r"takes header values with no CR, LF or NUL \(got one under 'Content-Type'"),
         ("application/json\0", ValueError, r"takes header values with no CR, LF or NUL"),
         ("application/jsön", ValueError, r"takes header values in ASCII, as httpx2 writes them"),
+        ("application/json; charset=é", ValueError, r"takes header values in ASCII, as httpx2 writes them"),
+        ("application/json;\0", ValueError, r"takes header values with no CR, LF or NUL"),
+        ("application/json; a=\r", ValueError, r"takes header values with no CR, LF or NUL"),
         ("", ValueError, r"takes a media type, such as 'application/json' \(got ''\)$"),
         (" ", ValueError, r"takes a media type, such as 'application/json' \(got ' '\)$"),
     ],
-    ids=["crlf", "lf", "nul", "not-ascii", "empty", "blank"],
+    ids=["crlf", "lf", "nul", "not-ascii", "parameter-not-ascii", "parameter-nul", "parameter-cr", "empty", "blank"],
 )
 
 
@@ -649,6 +701,20 @@ def test_a_writer_refuses_a_codecs_media_type_no_header_can_carry(
     """Refuse such a ``media_type`` where the writer is built, naming the codec's member, not ``content_type=``."""
     with pytest.raises(error, match=rf"^_Unsendable\.media_type {says}"):
         writer_for(_breaking("_Unsendable", media_type=content_type), dict[str, int])
+
+
+@_UNSENDABLE_CONTENT_TYPES
+def test_the_conformance_check_refuses_a_media_type_no_header_can_carry(
+    content_type: str, error: type[Exception], says: str
+) -> None:
+    """Raise what a writer raises for such a ``media_type``, as for every member that breaks the protocol.
+
+    The check matched it against the media type pattern alone, which takes any parameters, so it passed a codec whose
+    ``media_type`` holds a character outside ASCII, a NUL or a CR after its ``;``, and failed an empty one with an
+    ``AssertionError`` of its own words.
+    """
+    with pytest.raises(error, match=rf"^_Unsendable\.media_type {says}"):
+        check_codec(_breaking("_Unsendable", media_type=content_type))
 
 
 def test_a_writer_refuses_a_codecs_media_type_that_is_no_text() -> None:
@@ -687,6 +753,24 @@ def test_a_writer_refuses_a_codecs_media_type_that_is_no_type_and_subtype(media_
     ) as raised:
         writer_for(_breaking("_Shapeless", media_type=media_type), dict[str, int])
     assert str(raised.value).endswith(f"(got {media_type!r})")
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    ["json", "application/", "/json", "application json", "application/json/x", "application/json "],
+    ids=["no-subtype", "empty-subtype", "empty-type", "space", "two-slashes", "trailing-space"],
+)
+def test_an_encoded_body_and_the_conformance_check_refuse_what_a_writer_refuses(content_type: str) -> None:
+    """Refuse a content type that is not ``type/subtype`` where the body is built, and in ``check_codec``, alike.
+
+    An ``EncodedBody`` took ``"json"``, which a writer refuses as a codec's ``media_type``, and sent it as the call's
+    ``Content-Type``; ``check_codec`` failed it with an ``AssertionError`` of its own words, not the writer's.
+    """
+    message = rf"takes a media type, a type/subtype such as 'application/json' \(got {re.escape(repr(content_type))}\)$"
+    with pytest.raises(ValueError, match=rf"^content_type= {message}"):
+        EncodedBody(b"{}", content_type)
+    with pytest.raises(ValueError, match=rf"^_Shapeless\.media_type {message}"):
+        check_codec(_breaking("_Shapeless", media_type=content_type))
 
 
 def test_a_writer_sends_a_media_type_with_parameters() -> None:
@@ -857,10 +941,6 @@ def test_both_flavors_to_builtins_refuse_a_class_they_cannot_convert_alike() -> 
 # --- The conformance check refuses a codec that breaks a promise ---
 
 
-class _BadMediaType(MsgspecCodec):
-    media_type: ClassVar[str] = "json"
-
-
 class _ForgetsValues(MsgspecCodec):
     @override
     def decoder[T](self, type_: TypeForm[T], /) -> Callable[[bytes], T]:
@@ -1027,7 +1107,6 @@ class _ReadsRecordsAsObjects(MsgspecCodec):
 @pytest.mark.parametrize(
     ("codec", "message"),
     [
-        (_BadMediaType(), r"^_BadMediaType\.media_type 'json' is not a media type"),
         (_ForgetsValues(), r"^_ForgetsValues wrote \{'a': 1\} and read back \{\}"),
         (_IgnoresTypes(), r"^_IgnoresTypes accepted a string where an int is declared"),
         (_CoercesStrings(), r"^_CoercesStrings accepted a string where an int is declared as \{'a': 0\}"),
@@ -1063,7 +1142,6 @@ class _ReadsRecordsAsObjects(MsgspecCodec):
         ),
     ],
     ids=[
-        "media-type",
         "round-trip",
         "strict",
         "coercing",
@@ -1090,6 +1168,24 @@ def test_the_conformance_check_names_the_promise_a_codec_breaks(codec: Codec, me
 def test_the_unknown_field_promise_needs_a_record() -> None:
     """Check every other promise when no record type is given."""
     check_codec(_RejectsUnknownFields())
+
+
+@pytest.mark.parametrize(
+    ("codec", "flavor"),
+    [(msgspec_flavor.CODEC, "msgspec"), (pydantic_flavor.CODEC, "pydantic")],
+    ids=["msgspec", "pydantic"],
+)
+def test_a_record_given_by_its_name_is_told_to_write_the_check_with_the_type(codec: Codec, flavor: str) -> None:
+    """Say to write ``check_codec(..., record=Row)`` for a record given as its name: the call that was made.
+
+    The refusal said to write ``decode_with(..., Row)``, the call the check makes inside, which the caller never wrote.
+    """
+    with pytest.raises(TypeError) as raised:
+        check_codec(codec, record=cast("Any", "Row"))
+    assert str(raised.value) == (
+        f"headgate.{flavor} cannot decode 'Row', a string: write the type itself, check_codec(..., record=Row), not "
+        "its name"
+    )
 
 
 class _EndsInANewline(MsgspecCodec):

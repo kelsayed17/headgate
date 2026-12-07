@@ -8,7 +8,8 @@ their own subpackage and ``headgate._core``; never the client, the stack, the ca
 may import only the standard library, ``httpx2`` and itself. So any of them could ship as a distribution of its own,
 and coordination between them has to go through the core's protocols, wired together in ``headgate._stack``.
 
-Every import counts, those under ``if TYPE_CHECKING:`` included, and a relative import is resolved first.
+Every import counts, those under ``if TYPE_CHECKING:`` included, and a relative import is resolved first. So does a
+module looked up by its name in ``sys.modules`` (``sys.modules.get("headgate._otel")``), which reaches it as surely.
 """
 
 from __future__ import annotations
@@ -47,7 +48,22 @@ def _imported(tree: ast.Module, module: str) -> list[tuple[int, str]]:
                 base = node.module or ""
             # ``from headgate import retry`` imports a module of headgate's as surely as ``import headgate.retry``.
             found.extend((node.lineno, f"{base}.{alias.name}") for alias in node.names)
+        elif isinstance(node, ast.expr) and (name := _looked_up(node)) is not None:
+            found.append((node.lineno, name))
     return found
+
+
+def _looked_up(node: ast.expr) -> str | None:
+    """Return the module *node* looks up by name in ``sys.modules``, ``.get("x")`` or ``["x"]``, or ``None``."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+        holder, key = node.func.value, node.args[0] if node.args else None
+    elif isinstance(node, ast.Subscript):
+        holder, key = node.value, node.slice
+    else:
+        return None
+    if ast.unparse(holder) == "sys.modules" and isinstance(key, ast.Constant) and isinstance(key.value, str):
+        return key.value
+    return None
 
 
 def _within(name: str, package: str) -> bool:
@@ -101,6 +117,8 @@ def test_a_bounded_package_imports_only_what_its_boundary_allows(package: str) -
         pytest.param("from ... import errors\n", id="a-relative-import-out"),
         pytest.param("if TYPE_CHECKING:\n    from headgate.ratelimit import Rate\n", id="a-type-checking-import"),
         pytest.param("import msgspec\n", id="an-undeclared-dependency"),
+        pytest.param("import sys\nsys.modules.get('headgate._otel')\n", id="a-module-looked-up-by-name"),
+        pytest.param("import sys\nsys.modules['headgate._client']\n", id="a-module-indexed-by-name"),
     ],
 )
 def test_the_check_catches_a_crossing(source: str) -> None:
@@ -113,5 +131,7 @@ def test_the_check_allows_what_the_boundary_does() -> None:
     source = (
         "from __future__ import annotations\nimport asyncio\nimport httpx2\nfrom headgate._core import CallContext\n"
         "from headgate.retry._policy import RetryPolicy\nfrom . import _policy\nfrom ._policy import NO_RETRY\n"
+        # A lookup by a name held elsewhere (the core's rehome does one), and one in another mapping, name no module.
+        "import sys\nsys.modules.get(module)\noptions.get('headgate._otel')\noptions['headgate._otel']\nqueue.get()\n"
     )
     assert violations("headgate.retry", "headgate.retry._transport", source) == []

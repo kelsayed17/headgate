@@ -67,13 +67,31 @@ CallUrl = LiteralString | Template | httpx2.URL
 #: ignored).
 SECRET_QUERY_PARAMS: Final = frozenset(
     {
-        # API keys and generic secrets
+        # API keys and generic secrets: an API's, an app's or a consumer's secret, a secret key and Alibaba Cloud's
+        # access key secret, a client's key, the key an API gateway takes as x-api-key, Azure API Management's
+        # subscription-key, HubSpot's hapikey, Datadog's application_key and an app's key, GitLab's private_token, an
+        # API's token and an auth key. Each is listed, never matched in part: an access key id (access_key_id) is no
+        # secret.
         "apikey",
         "key",
         "accesskey",
         "privatekey",
         "secret",
         "clientsecret",
+        "apisecret",
+        "appsecret",
+        "consumersecret",
+        "secretkey",
+        "accesskeysecret",
+        "clientkey",
+        "xapikey",
+        "subscriptionkey",
+        "hapikey",
+        "applicationkey",
+        "appkey",
+        "authkey",
+        "privatetoken",
+        "apitoken",
         "auth",
         "password",
         "passwd",
@@ -124,9 +142,12 @@ SECRET_QUERY_PARAMS: Final = frozenset(
         "actortoken",
         "devicecode",
         "codeverifier",
-        # signatures, including AWS SigV4 and Google Cloud Storage signed URLs
+        # signatures, including AWS SigV4, Google Cloud Storage signed URLs and OAuth 1.0's, which carries the
+        # consumer's secret itself under PLAINTEXT; and OAuth 1.0's token, sent beside it
         "sig",
         "signature",
+        "oauthsignature",
+        "oauthtoken",
         "xamzsignature",
         "xamzcredential",
         "xamzsecuritytoken",
